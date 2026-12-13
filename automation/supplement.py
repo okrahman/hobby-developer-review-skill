@@ -155,5 +155,4 @@ def collect(get, send, config, pr, mode, files, patches, nearby, summary, read_j
             allowlist=config.get("WORKFLOW_REPOSITORY_ALLOWLIST", ""),
             read_json=read_json,
         )
-    extra.report(summary)
     return extra

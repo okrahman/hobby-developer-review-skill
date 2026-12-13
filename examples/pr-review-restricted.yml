@@ -44,6 +44,10 @@ jobs:
     with:
       pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
       budget_preview: ${{ inputs.budget_preview || false }}
+      # Optional estimated input budget. Choose values for your provider.
+      # max_input_tokens: 80000
+      # context_window_tokens: 128000
+      # reserved_output_tokens: 8192
       model: ${{ vars.REVIEW_MODEL }}
     secrets:
       REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}

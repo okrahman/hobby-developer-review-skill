@@ -121,7 +121,8 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(patch.count("\n"), raw.count("\n") + 1)
         clipped = ctx.select([item], 1, patch.index("+after") + 2)
         self.assertEqual(clipped.locations["fmt.py"], {11, 12})
-        self.assertIn("Incomplete patch", clipped.gaps)
+        self.assertEqual(clipped.gaps, ["Diff limit reached"])
+        self.assertNotIn("@@ -30", clipped.patches[0])
 
     def test_multiline_credentials_keep_line_boundaries(self):
         text = "password: |\n  hidden-one\n  hidden-two\npublic\nBearer\n\nhidden-three"

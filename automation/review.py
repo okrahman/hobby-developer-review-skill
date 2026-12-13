@@ -13,8 +13,8 @@ from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .budget import InputBudget
 from .context import (
-    evidence,
     extra_context,
     instructions,
     redact,
@@ -106,7 +106,7 @@ CHECK_LABELS = {
 }
 
 
-def checks_for(get, sha):
+def checks_for(get, sha, repo=None):
     try:
         page = get(f"/commits/{sha}/check-runs?per_page=100")
         runs = page["check_runs"]
@@ -130,10 +130,49 @@ def checks_for(get, sha):
                     "result": result if result in CHECK_LABELS else "other",
                 }
             )
+            check_id = check.get("id")
+            if repo and type(check_id) is int and check_id > 0:
+                url = f"https://github.com/{repo}/runs/{check_id}"
+                if check.get("html_url") == url:
+                    items[-1]["url"] = url
+                elif re.fullmatch(
+                    rf"https://github.com/{re.escape(repo)}/actions/runs/[0-9]+/job/{check_id}",
+                    str(check.get("html_url")),
+                ):
+                    items[-1]["url"] = check["html_url"]
         truncated = len(matches) > 30 or page.get("total_count", len(runs)) > len(runs)
-        return {"runs": items, "truncated": truncated}
+        return {"runs": items, "truncated": truncated, "head_sha": sha}
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None
+
+
+def configured_commands(patches, supplement):
+    """Recognize common test invocations in supplied workflows, never shell output."""
+    sources = []
+    for patch in patches:
+        header, _, body = patch.partition("\n")
+        if re.search(r" \.github/workflows/[^/]+\.ya?ml$", header):
+            sources.extend(row[1:] for row in body.splitlines() if row.startswith(("+", " ")))
+    if supplement:
+        for item in supplement.related:
+            if item["kind"] == "workflow":
+                sources.extend(item["text"].splitlines())
+    commands = []
+    for line in sources:
+        command = re.sub(r"^(?:-\s*)?run:\s*", "", line.strip())
+        if (
+            re.fullmatch(
+                r"(?:(?:/usr/bin/)?python3? -m (?:unittest|pytest)|pytest|node --test|"
+                r"npm (?:run )?test|go test|cargo test)(?: [a-zA-Z0-9_./-]+)*",
+                command,
+            )
+            and len(command) <= 120
+            and command not in commands
+        ):
+            commands.append(command)
+            if len(commands) == 5:
+                break
+    return commands
 
 
 def ci_report(checks):
@@ -149,6 +188,13 @@ def ci_report(checks):
     for result, label in CHECK_LABELS.items():
         if counts[result] or result in ("success", "failure", "skipped", "cancelled", "pending"):
             rows.append(f"- {label}: {counts[result]}")
+    if checks.get("head_sha"):
+        rows.append(f"Check revision: `{checks['head_sha'][:12]}`")
+    for run in runs:
+        label = clean(run["name"].strip() or "Unnamed check")
+        if "url" in run:
+            label = f"[{label}]({run['url']})"
+        rows.append(f"- {label} — {run['result']}")
     return "\n".join(rows)
 
 
@@ -206,7 +252,9 @@ def verdict(findings, gaps):
     return "INCOMPLETE" if gaps else "CLEAR"
 
 
-def render(mode, sha, result, locations, gaps, checks, supplement=None, *, assessed=True):
+def render(
+    mode, sha, result, locations, gaps, checks, supplement=None, *, assessed=True, coverage=""
+):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
         raise ValueError("invalid review")
@@ -263,9 +311,31 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None, *, asses
         parts.append("No actionable defects found in the supplied changes.")
     if missing:
         parts.append("**Coverage** — " + " · ".join(missing))
+    if coverage:
+        parts.append(coverage)
     parts.append(ci_report(checks))
     parts.append("Static review · no tests executed by this reviewer.")
     return decision, "\n\n".join(parts)
+
+
+def coverage_report(budget, private, commands=()):
+    rows = []
+    if commands:
+        rows.append(
+            "Configured commands (execution unverified): "
+            + ", ".join(f"`{command}`" for command in commands)
+        )
+    for path, reason in budget.exclusions[:12]:
+        label = TICKET.sub("[ticket]", path) if private else path
+        rows.append(f"- {clean(label[:140].strip() or 'Unnamed file')} — {reason}")
+    if len(budget.exclusions) > 12:
+        rows.append(f"- {len(budget.exclusions) - 12} more exclusions")
+    for row in rows:
+        summary(row)
+    details = ["**Review coverage** — " + budget.details()]
+    if budget.tokens:
+        details.append(budget.tokens)
+    return "  \n".join(details + rows)
 
 
 def analyze(get, pr, config):
@@ -273,23 +343,27 @@ def analyze(get, pr, config):
     preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
     deprecation(config, summary)
     mode, gaps, checks, supplement = "auto", [], None, None
+    coverage = ""
     category = "UNKNOWN_ERROR"
     try:
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
         category = "CONFIGURATION_ERROR"
-        budget = select(
+        limits = InputBudget.load(config)
+        selection = (
             files,
             pr["changed_files"],
             int(config.get("MAX_DIFF_CHARS", 150000)),
             config["REVIEW_MODE"],
             str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
         )
+        budget = select(*selection)
         mode, gaps = budget.mode, budget.gaps
         category = "UNKNOWN_ERROR"
         if not budget.patches:
             budget.report(summary, 0, preview)
+            coverage = coverage_report(budget, False)
             raise ReviewFailure("NO_USABLE_PATCH")
-        checks = checks_for(get, pr["head"]["sha"])
+        checks = checks_for(get, pr["head"]["sha"], config["GITHUB_REPOSITORY"])
         extra = extra_context(get, pr, budget.locations)
         supplement = collect(
             get, request, config, pr, mode, files, budget.patches, extra, summary, read_json
@@ -298,18 +372,43 @@ def analyze(get, pr, config):
         if supplement:
             extra["supplement"] = supplement.payload()
             criteria = sum(len(t["criteria"]) for t in supplement.tickets)
+        prompt = instructions(config["GITHUB_REPOSITORY"], mode) + (CONTRACT if supplement else "")
+        prompt += budget.guidance(criteria)
+        commands = configured_commands(budget.patches, supplement)
+        if commands:
+            extra["configured_test_commands_unverified"] = commands
+        budget, data = limits.fit(
+            budget,
+            prompt,
+            extra,
+            checks,
+            supplement,
+            lambda remaining: select(*selection, patch_bytes=remaining),
+        )
+        gaps = budget.gaps
+        if supplement:
+            supplement.report(summary)
         budget.report(summary, criteria, preview)
+        coverage = coverage_report(
+            budget,
+            supplement and supplement.private,
+            extra.get("configured_test_commands_unverified", ()),
+        )
         if preview:
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
             return None
-        prompt = instructions(config["GITHUB_REPOSITORY"], mode) + (CONTRACT if supplement else "")
-        data = evidence(mode, budget.patches, extra, checks)
         category = "INVALID_REVIEW_SCHEMA"
-        result = provider(
-            config, prompt + budget.guidance(criteria), data, sum(map(len, budget.patches))
-        )
+        result = provider(config, prompt, data, sum(map(len, budget.patches)))
+        coverage += "  \nInference requests: 1"
         decision, body = render(
-            mode, pr["head"]["sha"], result, budget.locations, gaps, checks, supplement
+            mode,
+            pr["head"]["sha"],
+            result,
+            budget.locations,
+            gaps,
+            checks,
+            supplement,
+            coverage=coverage,
         )
         if len(body.encode()) > 45_000:
             raise ReviewFailure("OVERSIZED_REVIEW")
@@ -346,6 +445,7 @@ def analyze(get, pr, config):
             checks,
             supplement,
             assessed=False,
+            coverage=coverage,
         )
         return body
     finally:

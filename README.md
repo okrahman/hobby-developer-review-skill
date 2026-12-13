@@ -57,6 +57,20 @@ In Actions, `adaptive_budgets` defaults to true. The requested depth and risk cl
 
 The default `max_diff_chars` is now 150,000. An explicit lower value still caps submitted evidence, even after escalation. Coverage is the character share of eligible patches selected. Unavailable, sensitive or incomplete patches can leave overall coverage partial even if every eligible character fits.
 
+The selector visits files in risk order. A complete patch that no longer fits leaves room for smaller patches. For a file larger than the whole budget, the selector can keep complete hunks, preserving original citation lines. The report separates GitHub patch gaps from character and input-budget exclusions. It lists up to 12 non-sensitive exclusions and counts sensitive omissions without naming them.
+
+**Optional input budgeting in v2.2.0.** Set `max_input_tokens` to a positive integer for a local estimate. Zero (default) keeps character-only selection. The reviewer does no model lookup. Choose values for your model and account. For example, use these inputs under the reusable workflow's `with` block if the provider has confirmed a 128,000-token window.
+
+```yaml
+max_input_tokens: 80000
+context_window_tokens: 128000
+reserved_output_tokens: 8192
+```
+
+The effective input target is 90% of the smaller of the configured maximum and the context window minus the output reserve. This example allows 72,000 estimated input tokens. Omit the window (default zero) to apply the margin to the maximum alone. The reserve defaults to 8,192 and only applies to a declared window. It places no limit on the response. A positive window requires a positive maximum and must exceed the reserve.
+
+The estimate divides the combined UTF-8 byte length of the instructions and serialized user evidence by three and rounds up. Actual tokenization, message framing and cost vary by provider. The margin cannot guarantee that the request fits. Set spending limits with your provider. Both character ceilings and any configured input budget apply even with automatic escalation disabled. Optional excerpts and ticket descriptions yield before patches. Explicit acceptance criteria and sampled checks stay in the request. If the required evidence and a complete hunk cannot fit, the reviewer skips inference and reports the problem.
+
 The diff budget includes patch headers. The request also includes skill instructions, an optional profile, up to 6,000 characters of base-branch guidance, 6,000 characters of nearby source excerpts, and up to 30 head check runs, including pending checks. These count toward input cost. Large patches are prioritized by risk. Omissions prevent a clean verdict.
 
 | Capability | Local agent | GitHub Actions |
@@ -102,6 +116,8 @@ Critical means catastrophic or irreversible impact. High means a serious reachab
 The reviewer should skip unrelated technical debt, personal style preferences, and suggestions to add infrastructure for hypothetical future scale. No minimum finding count. A clean review is scoped evidence, never a deployment authorization.
 
 ### Reading CI status
+
+Check names, outcomes and validated GitHub run links refer to the check's associated head SHA. The reviewer can show up to five common test commands found in supplied workflow patches or excerpts. These are configuration evidence only. A passing check alone cannot confirm the checkout revision, individual test cases or commands executed. Review does not fetch raw job logs.
 
 The comment and model use the same snapshot of up to 30 checks on the reviewed head SHA. The first 100 GitHub check runs are inspected. The report marks a truncated sample if additional pages or matches remain. A failed lookup is shown as unavailable. An empty result means no matching checks were found.
 
@@ -170,7 +186,7 @@ The updater requires an immutable release before it creates or advances `advisor
 
 Copy an updated caller and use **Actions → Review PR → Run workflow** on the default branch. Enter a PR number and check **Preview review budget only**. Custom callers can pass `budget_preview: true` to the shared workflow. The preview runs the same eligibility checks and evidence selection as a live review. It skips model invocation and publication, leaving any existing comment alone. Runner time and optional evidence services may incur charges. No inference key is needed for preview.
 
-Open the run summary to compare the initial and selected modes, configured and effective diff budgets, full, partial and omitted files, eligible coverage, criteria and response suggestion. Live reviews also show the submitted diff size, duration, status and available token usage, including reasoning tokens when reported.
+Preview and live review use the same selection and estimation logic. Open the run summary to compare the initial and selected modes, configured and effective diff budgets, full, partial and omitted files, eligible coverage, criteria and response suggestion. Live reviews also show the submitted diff size, duration, status and available token usage, including reasoning tokens when reported.
 
 ### Provider settings
 
@@ -292,6 +308,7 @@ INCOMPLETE reviews raise an Actions warning while the workflow stays advisory. T
 |---|---|
 | `AUTHENTICATION_FAILED`, `CONFIGURATION_ERROR` | Check credentials, endpoint, model and workflow inputs. |
 | `RATE_LIMITED`, `PROVIDER_UNAVAILABLE`, `REQUEST_TIMEOUT` | Check provider availability and quota. Verify an uncertain request before manually rerunning. |
+| `INPUT_BUDGET_TOO_SMALL` | Increase the estimated input budget or confirm the model window and output reserve. Use preview before requesting another review. |
 | `OUTPUT_TOKEN_LIMIT`, `CONTEXT_LIMIT` | The provider explicitly reported truncation or a context limit. Reduce input or choose a model with more capacity. |
 | `MODEL_REFUSAL`, `MISSING_RESPONSE`, `INVALID_JSON`, `INVALID_REVIEW_SCHEMA` | Check the provider response format and model compatibility. |
 | `OVERSIZED_REVIEW`, `NO_USABLE_PATCH` | Check publication size or patch availability. Consider a focused local review. |

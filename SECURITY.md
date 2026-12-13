@@ -93,3 +93,9 @@ none, open a public issue asking only for a private contact method. Send
 the affected revision, workflow or installation path, impact and a minimal
 sanitized example privately. Omit credentials, private source, ticket text
 and raw logs. Keep vulnerability details out of public issues and PRs.
+
+## Evidence limits and review costs
+
+The hosted reviewer treats both sides of a patch separately when masking multiline credentials. YAML block scalars can include indentation, chomping indicators and comments. Redaction is best effort, especially where a diff lacks the declaration. Keep credentials out of source files. Sensitive omissions appear as counts. Non-sensitive excluded paths, sampled check names, validated same-repository GitHub links and selected configured test commands may appear in the comment and summary. Workflow text is untrusted. The reviewer neither runs those commands nor reads CI logs.
+
+An optional input budget estimates the full message contents locally. It never sends code to a separate tokenizer service. The output reserve is planning headroom only. Use provider-side controls for actual spending limits. Preview skips inference and comment publication while retaining enabled evidence reads.

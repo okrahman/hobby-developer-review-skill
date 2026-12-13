@@ -44,7 +44,20 @@ on:
         description: Calculate coverage without inference or publication
         type: boolean
         default: false
+      max_input_tokens:
+        description: Estimated total input tokens before the 10% margin. Zero uses character limits only.
+        type: number
+        default: 0
+      context_window_tokens:
+        description: Optional model capacity. Requires max_input_tokens when positive.
+        type: number
+        default: 0
+      reserved_output_tokens:
+        description: Space reserved in a declared window. Does not cap API output.
+        type: number
+        default: 8192
       max_diff_chars:
+        description: Maximum redacted patch characters including file headers.
         type: number
         default: 150000
       max_output_tokens:
@@ -115,6 +128,9 @@ jobs:
           REVIEW_MODE: ${{ inputs.review_mode }}
           ADAPTIVE_BUDGETS: ${{ inputs.adaptive_budgets }}
           BUDGET_PREVIEW: ${{ inputs.budget_preview }}
+          MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens }}
+          CONTEXT_WINDOW_TOKENS: ${{ inputs.context_window_tokens }}
+          RESERVED_OUTPUT_TOKENS: ${{ inputs.reserved_output_tokens }}
           MAX_DIFF_CHARS: ${{ inputs.max_diff_chars }}
           MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
           REVIEW_API_KEY: ${{ !inputs.budget_preview && secrets.REVIEW_API_KEY || '' }}
