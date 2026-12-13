@@ -130,7 +130,7 @@ class WorkflowContext(unittest.TestCase):
     def test_unavailable_redaction_and_budgets(self):
         self.assertFalse(self.read([REMOTE], "org/tools", public=Mock(side_effect=OSError())))
         self.assertIn("Reusable workflow unavailable", self.notes)
-        self.assertFalse(self.read(["./" + LOCAL], content="-----BEGIN PRIVATE KEY-----"))
+        self.assertFalse(self.read(["./" + LOCAL], content="-----BEGIN " + "PRIVATE KEY-----"))
         self.assertFalse(self.read(["./" + LOCAL], limit=1))
         self.assertIn("Workflow read limit reached", self.notes)
         self.assertTrue(

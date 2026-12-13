@@ -90,7 +90,7 @@ def discover(get, pr, files, patches, nearby, limit, chars, notes, *, allowlist=
         if not source or KEY.search(source) or "\x00" in source:
             notes.add("Related source unavailable")
             continue
-        lines = source.splitlines()
+        lines = redact(source).splitlines()
         hit = next(
             (n for n, line in enumerate(lines) if any(term in line for term in symbols)), None
         )
@@ -107,7 +107,6 @@ def discover(get, pr, files, patches, nearby, limit, chars, notes, *, allowlist=
             break
         # Keep complete lines for verifiable source citations.
         for line in lines[start : start + 80]:
-            line = redact(line)
             cost = size(line)  # JSON quotes cost as much as the escaped newline.
             if cost > cap:
                 notes.add("Related context truncated")

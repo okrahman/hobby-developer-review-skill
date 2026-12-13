@@ -35,21 +35,51 @@ PRIVATE = re.compile(
     r"\.(?:pem|key|p12|pfx|jks|keystore|tfstate|db|sqlite3?|dump|log|csv|jsonl)$",
     re.I,
 )
+ASSIGNMENT = (
+    r"(?:api[_-]?key|password|passwd|authorization|access[_-]?token|secret|"
+    r"private[_-]?key|token)['\"]?[ \t]*[:=][ \t]*"
+)
+CONTINUATION = re.compile(
+    rf"(?:{ASSIGNMENT}(?:[|>][-+]?)?|\bbearer)$", re.IGNORECASE
+)
 SENSITIVE = re.compile(
-    r"(?i)lin_api_[a-z0-9_-]{8,}|(?:api[_-]?key|password|passwd|authorization|access[_-]?token|secret|"
-    r"private[_-]?key|token)['\"]?\s*[:=]\s*[^\n]+|"
+    rf"(?i)lin_api_[a-z0-9_-]{{8,}}|{ASSIGNMENT}[^\n]+|"
     r"\b(?:gh[pousr]_|github_pat_|sk-|AKIA|xox[baprs]-)[a-z0-9_-]{8,}|"
-    r"\bbearer\s+\S+|[\w.+-]{1,96}@[\w.-]{1,255}\.\w+|"
+    r"\bbearer[ \t]+\S+|[\w.+-]{1,96}@[\w.-]{1,255}\.\w+|"
     r"\b\d{3}-\d{2}-\d{4}\b|(?<!\w)\+?\d[\d ().-]{8,}\d(?!\w)|"
     r"[a-z]{1,16}://[^\s/]+:[^\s/]+@[^\s]+"
 )
 KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
-def redact(text):
+def redact(text, *, diff=False):
     if KEY.search(text):
         return "[REDACTED]"
-    return SENSITIVE.sub("[REDACTED]", text)
+    # Track both sides separately so a deletion cannot consume the new value.
+    pending = {}
+    output = []
+    for row in text.split("\n"):
+        if diff and row.startswith("@@"):
+            pending.clear()
+        prefix = row[:1] if diff and row.startswith((" ", "-", "+")) else ""
+        value = row[len(prefix):]
+        sides = prefix if prefix in ("+", "-") else "+-"
+        indent = len(value) - len(value.lstrip(" \t"))
+        hide = False
+        if value.strip() and (not diff or prefix):
+            continues = CONTINUATION.search(value.rstrip())
+            for side in sides:
+                if side in pending:
+                    parent, first = pending[side]
+                    if first or indent > parent:
+                        hide = True
+                        pending[side] = (parent, False)
+                    else:
+                        del pending[side]
+                if continues and side not in pending:
+                    pending[side] = (indent, True)
+        output.append(prefix + ("[REDACTED]" if hide else SENSITIVE.sub("[REDACTED]", value)))
+    return "\n".join(output)
 
 
 def profile(repo):
@@ -172,7 +202,7 @@ def select(files, count, limit, requested="auto", adaptive=True):
             continue
         label = path if old == path else f"{old} -> {path}"
         header = f"{file['status']} {label}\n"
-        patch = redact(raw)
+        patch = redact(raw, diff=True)
         result.eligible += len(header) + len(patch)
         eligible.append((file, header, patch))
 
@@ -193,7 +223,12 @@ def select(files, count, limit, requested="auto", adaptive=True):
             patch = patch[:available].rpartition("\n")[0]
             if not patch:
                 continue
-        lines, changes = changed_lines(patch)
+        # Redaction preserves rows. Only count original rows included in the budget.
+        raw = file["patch"]
+        if clipped:
+            rows = patch.count("\n") + 1
+            raw = "\n".join(raw.split("\n", rows)[:rows])
+        lines, changes = changed_lines(raw)
         if clipped or changes != file["changes"]:
             gaps.add("Incomplete patch")
             result.partial += 1
@@ -228,8 +263,8 @@ def extra_context(get, pr, locations):
         source = read_source(get, path, pr["head"]["sha"])
         if source and not KEY.search(source):
             start = max(0, min(lines) - 11)
-            excerpt = "\n".join(source.splitlines()[start : start + 22])
-            result[f"{path} from L{start + 1}"] = redact(excerpt)[:2000]
+            excerpt = "\n".join(redact(source).splitlines()[start : start + 22])
+            result[f"{path} from L{start + 1}"] = excerpt[:2000]
     return result
 
 

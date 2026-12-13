@@ -102,9 +102,50 @@ class ContextTests(unittest.TestCase):
         ]:
             self.assertEqual(ctx.select([file(name)], 1, 500).patches, [])
         self.assertFalse(ctx.select([dict(file(), previous_filename=".env")], 1, 500).patches)
-        self.assertFalse(ctx.select([file(code="-----BEGIN PRIVATE KEY-----")], 1, 500).patches)
+        self.assertFalse(ctx.select([file(code="-----BEGIN " + "PRIVATE KEY-----")], 1, 500).patches)
         self.assertTrue(ctx.select([dict(file(), changes=200)], 1, 500).gaps)
         self.assertTrue(ctx.select([dict(file(), patch=None)], 1, 500).gaps)
+
+    def test_redacted_diff_preserves_both_sides_and_citations(self):
+        raw = (
+            "@@ -10,3 +10,4 @@\n API_KEY:\n-  old-value\n+  new-value\n"
+            "+password = another-value\n unchanged\n@@ -30 +31 @@\n-before\n+after"
+        )
+        item = dict(file(), patch=raw, changes=5)
+        budget = ctx.select([item], 1, 1000)
+        self.assertEqual(budget.gaps, [])
+        self.assertEqual(budget.locations["fmt.py"], {11, 12, 31})
+        patch = budget.patches[0]
+        self.assertIn("-[REDACTED]\n+[REDACTED]\n+[REDACTED]", patch)
+        self.assertNotIn("-value", patch)
+        self.assertEqual(patch.count("\n"), raw.count("\n") + 1)
+        clipped = ctx.select([item], 1, patch.index("+after") + 2)
+        self.assertEqual(clipped.locations["fmt.py"], {11, 12})
+        self.assertIn("Incomplete patch", clipped.gaps)
+
+    def test_multiline_credentials_keep_line_boundaries(self):
+        text = "password: |\n  hidden-one\n  hidden-two\npublic\nBearer\n\nhidden-three"
+        safe = ctx.redact(text)
+        self.assertNotIn("hidden", safe)
+        self.assertIn("public", safe)
+        self.assertEqual(safe.count("\n"), text.count("\n"))
+
+    def test_fixture_source_reviewable_and_runtime_key_omitted(self):
+        source = 'key = "-----BEGIN " + "PRIVATE KEY-----"'
+        fixture = file("tests/test_example.py", source)
+        self.assertEqual(ctx.select([fixture], 1, 500).gaps, [])
+        runtime = file("tests/test_example.py", "-----BEGIN " + "PRIVATE KEY-----")
+        self.assertEqual(ctx.select([runtime], 1, 500).gaps, ["Sensitive file omitted"])
+
+    @patch("automation.review.request", return_value=completion())
+    def test_missing_changes_cannot_be_clear(self, send):
+        def fetch(path):
+            return [dict(file(), changes=3)] if "/files?" in path else get(path)
+
+        body = review.analyze(fetch, PR, CONFIG)
+        self.assertIn("**INCOMPLETE**", body)
+        self.assertIn("Incomplete patch", body)
+        send.assert_called_once()
 
     def test_context_uses_base_instructions(self):
         fetch = Mock(side_effect=get)

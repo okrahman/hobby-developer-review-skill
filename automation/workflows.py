@@ -57,8 +57,9 @@ def excerpt(source, label, budget, notes):
     item = dict(kind="workflow", path=label, start=1, text="")
     # Prefer complete files. For long workflows keep a contiguous, line-numbered
     # window around the permissions/concurrency and job declarations.
+    source = redact(source)
     lines = source.splitlines()
-    if size(dict(item, text=redact(source))) > budget:
+    if size(dict(item, text=source)) > budget:
         notes.add("Reusable workflow truncated")
         anchor = next(
             (
@@ -71,7 +72,6 @@ def excerpt(source, label, budget, notes):
         item["start"] = max(1, anchor - 2)
     remaining = budget - size(item)
     for line in lines[item["start"] - 1 :]:
-        line = redact(line)
         remaining -= size(line)
         if remaining < 0:
             notes.add("Reusable workflow truncated")
