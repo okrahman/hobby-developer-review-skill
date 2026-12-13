@@ -25,6 +25,7 @@ from .supplement import CATEGORIES, CONTRACT, collect
 from .tickets import LINEAR_GRAPHQL, TICKET
 
 MARKER = "<!-- hobby-project-review:v2 -->"
+RUN_MARKER = re.compile(r"<!-- hobby-run:([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->")
 SEVERITY = ("Critical", "High", "Medium", "Low")
 
 
@@ -399,20 +400,32 @@ def publish(api, config):
     ):
         summary("Skipped publication because the pull request changed.")
         return
+
+    published_runs = {}
+    if existing:
+        for line in reversed(existing["body"].rstrip().splitlines()):
+            marker = RUN_MARKER.fullmatch(line)
+            if marker is None:
+                break
+            scope, run_number, reviewed_head, reviewed_base = marker.groups()
+            if (reviewed_head, reviewed_base) == (head, base):
+                published_runs[scope] = max(published_runs.get(scope, 0), int(run_number))
+
     # Replays keep their original run number, but manual replays can review new commits.
     if config.get("GITHUB_RUN_NUMBER") and config.get("GITHUB_WORKFLOW_REF"):
         workflow = config["GITHUB_WORKFLOW_REF"].split("@", 1)[0]
         scope = hashlib.sha256(workflow.encode()).hexdigest()[:16]
-        prefix = f"<!-- hobby-run:{scope}:"
-        suffix = f":{head}:{base} -->"
         run_number = int(config["GITHUB_RUN_NUMBER"])
-        if existing:
-            pattern = r"^" + re.escape(prefix) + r"(\d+)" + re.escape(suffix) + r"$"
-            match = re.search(pattern, existing["body"], re.M)
-            if match and int(match[1]) > run_number:
-                summary("Skipped publication because a newer run already reviewed these commits.")
-                return
-        body += f"\n\n{prefix}{run_number}{suffix}"
+        if published_runs.get(scope, 0) > run_number:
+            summary("Skipped publication because a newer run already reviewed these commits.")
+            return
+        published_runs[scope] = run_number
+    if published_runs:
+        footer = "\n".join(
+            f"<!-- hobby-run:{scope}:{run_number}:{head}:{base} -->"
+            for scope, run_number in sorted(published_runs.items())
+        )
+        body += f"\n\n{footer}"
     if existing is None:
         api(path, body={"body": body}, method="POST")
     else:

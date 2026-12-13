@@ -190,6 +190,36 @@ class Publishing(unittest.TestCase):
         self.assertEqual(api.call_args.args[0], "/issues/comments/77")
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
 
+    def test_review_preserves_run_order_across_callers(self):
+        first = self.published_comment()
+        first_marker = first["body"].splitlines()[-1]
+        second_config = dict(
+            self.cfg, GITHUB_WORKFLOW_REF=f"{REPO}/.github/workflows/other.yml@refs/heads/main",
+            GITHUB_RUN_NUMBER="5",
+        )
+        api = Mock(side_effect=[[first], PR, {}])
+        review.publish(api, second_config)
+        self.assertEqual(api.call_args.args, ("/issues/comments/77",))
+        self.assertEqual(api.call_args.kwargs["method"], "PATCH")
+        shared_body = api.call_args.kwargs["body"]["body"]
+        self.assertIn(first_marker, shared_body)
+        shared = dict(first, body=shared_body)
+        second_marker = next(line for line in shared_body.splitlines() if f":5:{HEAD}:{BASE} -->" in line)
+
+        api = Mock(side_effect=[[shared], PR])
+        review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
+        self.assertEqual(api.call_count, 2)
+
+        api = Mock(side_effect=[[shared], PR, {}])
+        review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="23"))
+        self.assertEqual(api.call_args.args, ("/issues/comments/77",))
+        self.assertEqual(api.call_args.kwargs["method"], "PATCH")
+        updated = api.call_args.kwargs["body"]["body"]
+        self.assertIn(second_marker, updated)
+        self.assertIn(f":23:{HEAD}:{BASE} -->", updated)
+        self.assertNotIn(first_marker, updated)
+        self.assertEqual(updated.count("<!-- hobby-run:"), 2)
+
     def test_replay_replaces_newer_result_for_an_old_head_or_base(self):
         for changed_ref in ("head", "base"):
             with self.subTest(changed_ref=changed_ref):
@@ -199,7 +229,9 @@ class Publishing(unittest.TestCase):
                 review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
                 self.assertEqual(api.call_args.args, ("/issues/comments/77",))
                 self.assertEqual(api.call_args.kwargs["method"], "PATCH")
-                self.assertIn(f":21:{HEAD}:{BASE} -->", api.call_args.kwargs["body"]["body"])
+                body = api.call_args.kwargs["body"]["body"]
+                self.assertIn(f":21:{HEAD}:{BASE} -->", body)
+                self.assertEqual(body.count("<!-- hobby-run:"), 1)
 
     def test_replay_replaces_legacy_marker_without_commit_pair(self):
         bot = self.published_comment()
