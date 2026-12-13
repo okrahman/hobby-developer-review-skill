@@ -23,9 +23,10 @@ jobs:
       checks: read
       issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.1.0
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.0
     with:
       pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      api_base_url: ${{ vars.REVIEW_API_BASE_URL }}
       model: ${{ vars.REVIEW_MODEL }}
     secrets:
       REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
