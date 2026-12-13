@@ -46,6 +46,11 @@ jobs:
       # max_input_tokens: 80000
       # context_window_tokens: 128000
       # reserved_output_tokens: 8192
+      # After pinning a reviewed revision supporting Responses, use an OpenAI
+      # model and matching key with these settings for outbound polling.
+      # api_base_url: https://api.openai.com/v1
+      # api_format: responses
+      # background: true
       model: ${{ vars.REVIEW_MODEL }}
     secrets:
       REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}

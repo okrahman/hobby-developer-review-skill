@@ -4,7 +4,7 @@
 
 ## Automated GitHub Actions reviews
 
-The [shared workflow](../.github/workflows/review.yml) defaults to **Deep review in three sequential model requests** and publishes one advisory comment. It never executes proposed code or retries inference.
+The [shared workflow](../.github/workflows/review.yml) defaults to **Deep review in three sequential model requests** and publishes one advisory comment. It never executes proposed code. With [optional fallback](automation.md#optional-fallback), each pass can make one additional submission after a confirmed rate-limit rejection.
 
 1. Review the selected evidence, requirements and caller behavior.
 2. Look independently for bugs and failure paths using the same evidence. This request cannot see the first response.
@@ -12,7 +12,7 @@ The [shared workflow](../.github/workflows/review.yml) defaults to **Deep review
 
 The [example caller](../examples/pr-review.yml) pins v2.3.0. The three-pass default and the `review_turns` input apply to this checkout. See the [migration guide](migrations.md) before upgrading.
 
-| Mode | Mode-specific diff allowance | Suggested visible tokens per pass | Maximum inference requests |
+| Mode | Mode-specific diff allowance | Suggested visible tokens per pass | Maximum accepted passes |
 |---|---|---:|---:|
 | Quick | Unlimited | 1,000 | 3 |
 | Risk | Unlimited | 2,000 | 3 |
@@ -89,7 +89,7 @@ budget_preview: true
 - **Model capacity.** Direct OpenAI `gpt-6.2-sol` uses a verified 1,050,000-token window and 922,000 input maximum. Other endpoints and models use caller settings. Without known capacity the reviewer warns and attempts the full eligible diff subject to explicit limits.
 - **Response guidance.** Adaptive guidance adds 128 suggested tokens per criterion, up to an explicit output cap. Disabling guidance leaves capacity and review depth unchanged.
 
-The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` to other compatible endpoints. Confirm support for the selected model. A tight cap can truncate a response before the model finishes its JSON. A rejected or truncated request never triggers an uncapped retry.
+Responses uses `max_output_tokens` including reasoning. For Chat Completions the reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` to other compatible endpoints. Confirm support for the selected model. A tight cap can truncate a response before the model finishes its JSON. A rejected or truncated request never triggers an uncapped retry.
 
 ## Understanding API costs
 

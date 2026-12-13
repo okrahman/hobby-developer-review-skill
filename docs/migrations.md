@@ -4,6 +4,10 @@
 
 Check the revision in the calling workflow before upgrading. The [current settings](costs.md) describe this checkout. Each section below describes a specific version transition.
 
+## Opting into Responses
+
+Existing callers keep synchronous Chat Completions without new permissions, inputs or secrets. After pinning the reviewed revision, use [Responses and polling](automation.md#responses-and-background-polling) to opt in. The original draft's callback inputs and receiver are deferred. Fallback now requires an explicit `fallback_enabled: true` and separate credentials. Existing output caps still apply.
+
 ## Adopting finding history and unchanged-review skips
 
 The first review on this revision initializes history. Existing callers need no new secrets, permissions or outputs. The [examples](../examples/pr-review.yml) still call v2.3.0. After pinning a reviewed revision that supports the new input, add `force_review: true` under the reusable job's `with` block to run every time. For an on-demand override, add a boolean `force_review` dispatch input defaulting to false and pass `force_review: ${{ inputs.force_review || false }}`. Earlier versions reject that workflow input. Preview always skips inference and publication.

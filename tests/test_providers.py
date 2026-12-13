@@ -1,0 +1,385 @@
+"""No network access. Exercise the real reviewer with synthetic provider boundaries."""
+
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+
+import yaml
+from test_review import CONFIG, EMPTY, PR, completion, get
+from test_three_pass import finding
+
+from automation import review
+from automation.diagnostics import ReviewFailure
+from automation.pass_journal import pass_journal
+
+RESP = dict(CONFIG, API_FORMAT="responses")
+BG = dict(RESP, BACKGROUND="true")
+BACKUP = {
+    "FALLBACK_ENABLED": "true",
+    "FALLBACK_API_BASE_URL": "https://backup.example/v1",
+    "FALLBACK_MODEL": "backup",
+    "FALLBACK_REVIEW_API_KEY": "other-key",
+}
+QUEUED = {"status": "queued", "id": "resp_1", "model": "demo"}
+
+
+def completed(job="resp_1", data=EMPTY, model="demo"):
+    text = json.dumps(data)
+    return {
+        "id": job,
+        "model": model,
+        "status": "completed",
+        "output": [
+            {"type": "reasoning"},
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": s} for s in (text[:6], text[6:])],
+            },
+        ],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 3},
+        },
+    }
+
+
+def http(status=429, body=None, headers=None):
+    if body is None:
+        body = {"error": {"code": "rate_limit_exceeded", "message": "private detail"}}
+    return HTTPError(
+        "https://example.com",
+        status,
+        "private detail",
+        headers or {},
+        io.BytesIO(json.dumps(body).encode()),
+    )
+
+
+class Providers(unittest.TestCase):
+    def setUp(self):
+        self.sleep = patch("automation.providers.time.sleep").start()
+        self.logs = patch.object(review, "summary").start()
+        self.addCleanup(patch.stopall)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "pass.db"
+
+    def analyze(self, config=BG, *, resume=False):
+        with pass_journal(self.path, resume=resume) as journal:
+            return review.analyze(get, PR, config, journal=journal)
+
+    def rows(self):
+        with pass_journal(self.path, resume=True) as journal:
+            return journal.db.execute(
+                "SELECT turn, fallback, response_id FROM passes ORDER BY turn"
+            ).fetchall()
+
+    def test_workflow_defaults_and_secret_scope(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/review.yml"
+        spec = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+        contract = spec["on"]["workflow_call"]
+        for name in ("background", "fallback_enabled", "fallback_background"):
+            self.assertEqual(contract["inputs"][name]["default"], "false")
+            self.assertEqual(contract["inputs"][name]["type"], "boolean")
+        self.assertEqual(contract["inputs"]["api_format"]["default"], "chat_completions")
+        self.assertEqual(contract["secrets"]["FALLBACK_REVIEW_API_KEY"]["required"], "false")
+        for job in spec["jobs"].values():
+            for step in job["steps"]:
+                env = step.get("env", {})
+                if "REVIEW_API_KEY" in env:
+                    self.assertIn("inputs.background", env["BACKGROUND"])
+                    self.assertIn(
+                        "inputs.fallback_enabled && !inputs.budget_preview",
+                        env["FALLBACK_REVIEW_API_KEY"],
+                    )
+                else:
+                    self.assertNotIn("FALLBACK_REVIEW_API_KEY", str(step))
+        self.assertNotIn("webhook", workflow.read_text())
+
+    def test_sync_responses_and_dormant_fallback(self):
+        config = dict(RESP, **BACKUP)
+        del config["FALLBACK_ENABLED"]
+        with patch.object(review, "request", return_value=completed()) as send:
+            body = review.analyze(get, PR, config)
+        self.assertIn("CLEAR", body)
+        self.assertIn("Cached: 3", body)
+        url, key, payload = send.call_args.args
+        self.assertEqual((url, key), (CONFIG["API_BASE_URL"] + "/responses", "fake"))
+        self.assertEqual(set(payload), {"model", "instructions", "input", "store"})
+        self.assertFalse(payload["store"])
+        self.assertIn("return 2", payload["input"][0]["content"])
+        with patch.object(review, "request", side_effect=http()) as send:
+            self.assertIn("RATE_LIMITED", review.analyze(get, PR, config))
+            send.assert_called_once()
+
+    def test_preview_and_bad_config_never_submit(self):
+        for overrides in (
+            {"BACKGROUND": "true"},
+            {"BACKGROUND": "on"},
+            {"API_FORMAT": "bad"},
+            {"FALLBACK_ENABLED": "true"},
+            {"FALLBACK_ENABLED": "1"},
+            dict(BACKUP, FALLBACK_API_BASE_URL="http://example.com"),
+            dict(BACKUP, FALLBACK_BACKGROUND="true"),
+            dict(BACKUP, FALLBACK_REVIEW_API_KEY=""),
+            dict(BG, **BACKUP, BUDGET_PREVIEW="true", REVIEW_API_KEY=""),
+        ):
+            with self.subTest(overrides=overrides), patch.object(review, "request") as send:
+                result = review.analyze(get, PR, dict(CONFIG, **overrides))
+                if overrides.get("BUDGET_PREVIEW"):
+                    self.assertIsNone(result)
+                else:
+                    self.assertIn("CONFIGURATION_ERROR", result)
+                send.assert_not_called()
+
+    def test_only_explicit_rate_rejection_can_fall_back_once(self):
+        cfg = dict(BG, **BACKUP, MAX_OUTPUT_TOKENS="512")
+        with patch.object(review, "request", side_effect=[http(), completion()]) as send:
+            body = review.analyze(get, PR, cfg)
+        self.assertIn("CLEAR", body)
+        self.assertIn("Fallback provider used", body)
+        primary, backup = send.call_args_list
+        self.assertEqual(
+            backup.args[:2], ("https://backup.example/v1/chat/completions", "other-key")
+        )
+        self.assertEqual(primary.args[2]["input"], backup.args[2]["messages"][1:])
+        self.assertEqual(primary.args[2]["max_output_tokens"], 512)
+        self.assertEqual(backup.args[2]["max_tokens"], 512)
+        with patch.object(review, "request", side_effect=[http(), http()]) as send:
+            self.assertIn("RATE_LIMITED", review.analyze(get, PR, cfg))
+            self.assertEqual(send.call_count, 2)
+        with (
+            patch.object(review, "review_current", side_effect=[True, False]),
+            patch.object(review, "request", side_effect=http()) as send,
+        ):
+            self.assertIsNone(review.analyze(get, PR, cfg))
+            send.assert_called_once()
+
+    def test_ambiguous_or_accepted_never_fail_over(self):
+        for reply in (
+            http(400),
+            http(401),
+            http(500),
+            http(503),
+            http(429, {}),
+            http(429, dict(QUEUED, error={"code": "rate_limit_exceeded"})),
+            TimeoutError(),
+            ConnectionResetError(),
+            URLError(TimeoutError()),
+            {},
+            dict(QUEUED, id="../other"),
+            dict(QUEUED, model="foreign"),
+            dict(QUEUED, status="failed", error={"code": "server_error"}),
+            dict(QUEUED, status="incomplete"),
+            dict(QUEUED, status="cancelled"),
+            dict(QUEUED, status="unknown"),
+            dict(completed(), error={}),
+            dict(completed(), incomplete_details={"reason": "max_output_tokens"}),
+            dict(completed(), output=[{"type": "function_call"}]),
+            dict(completed(), output=[]),
+            completed(data={"gaps": []}),
+        ):
+            with (
+                self.subTest(reply=reply),
+                patch.object(review, "request", side_effect=[reply]) as send,
+            ):
+                result = review.analyze(get, PR, dict(BG, **BACKUP))
+                self.assertTrue(result.endswith(review.FALLBACK))
+                self.assertNotIn("private detail", result + str(self.logs.call_args_list))
+                send.assert_called_once()
+
+    def test_reject_partial_or_refused_text(self):
+        for field in (
+            {"role": "user"},
+            {"status": "in_progress"},
+            {"content": [{"type": "refusal", "refusal": "private detail"}]},
+            {"content": [{"type": "output_text", "text": "{"}]},
+        ):
+            result = completed()
+            result["output"][1].update(field)
+            with patch.object(review, "request", return_value=result) as send:
+                self.assertTrue(review.analyze(get, PR, BG).endswith(review.FALLBACK))
+                send.assert_called_once()
+
+    def test_only_get_retries_are_bounded(self):
+        replies = [
+            QUEUED,
+            http(headers={"Retry-After": "13"}),
+            TimeoutError(),
+            dict(QUEUED, status="in_progress"),
+            completed(),
+        ]
+        with patch.object(review, "request", side_effect=replies) as send:
+            self.assertIn("CLEAR", review.analyze(get, PR, dict(BG, **BACKUP)))
+        self.assertEqual(self.sleep.call_args_list[1].args, (13,))
+        for call in send.call_args_list[1:]:
+            self.assertEqual(call.args, (CONFIG["API_BASE_URL"] + "/responses/resp_1", "fake"))
+            self.assertLessEqual(call.kwargs["timeout"], 10)
+        for failures in (
+            [http(503), TimeoutError(), http(502)],
+            [QUEUED] * 60,
+            [http(404)],
+            [http(headers={"Retry-After": "601"})],
+            [completed("wrong")],
+            [completed(model="other")],
+        ):
+            with patch.object(review, "request", side_effect=[QUEUED, *failures]) as send:
+                self.assertTrue(
+                    review.analyze(get, PR, dict(BG, **BACKUP)).endswith(review.FALLBACK)
+                )
+                self.assertEqual(send.call_count, len(failures) + 1)
+                self.assertTrue(all(len(call.args) == 2 for call in send.call_args_list[1:]))
+
+    def test_resume_three_pass_synthesis_and_cache_without_duplicate_create(self):
+        model = "gpt-6.2-sol"
+        cfg = dict(BG, REVIEW_TURNS="3", MODEL=model, API_BASE_URL="https://api.openai.com/v1")
+        a = completed("resp_1", {"gaps": [], "findings": [finding("only-first")]}, model)
+        b = completed("resp_2", model=model)
+        c = completed("resp_3", model=model)
+        queued = dict(QUEUED, id="resp_2", model=model)
+        with (
+            patch.object(review, "request", side_effect=[a, queued, KeyboardInterrupt()]) as first,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze(cfg)
+        self.assertEqual(self.rows(), [(1, 0, "resp_1"), (2, 0, "resp_2")])
+        with patch.object(review, "request", side_effect=[a, b, c]) as restart:
+            body = self.analyze(cfg, resume=True)
+        self.assertIn("CLEAR", body)
+        self.assertIn("Cache reads: 9", body)
+        calls = first.call_args_list + restart.call_args_list
+        self.assertEqual(
+            [c.args[0].split("/")[-1] for c in calls if len(c.args) == 2],
+            ["resp_2", "resp_1", "resp_2"],
+        )
+        one, two, three = [c.args[2] for c in calls if len(c.args) == 3]
+        for payload in (one, two, three):
+            self.assertTrue(payload["background"])
+            self.assertFalse(payload["store"])
+            self.assertEqual(payload["prompt_cache_options"], {"mode": "explicit"})
+            self.assertEqual(payload["input"][0], one["input"][0])
+            (block,) = payload["input"][0]["content"]
+            self.assertEqual(block["type"], "input_text")
+            self.assertEqual(block["prompt_cache_breakpoint"], {"mode": "explicit"})
+        self.assertNotIn("only-first", str(two))
+        self.assertIn("only-first", str(three))
+        self.assertEqual(self.rows()[-1], (3, 0, "resp_3"))
+        self.assertNotIn("resp_2", body + str(self.logs.call_args_list))
+        self.assertNotIn(b"return 2", self.path.read_bytes())
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_missing_ack_and_write_failure_hold_after_restart(self):
+        with patch.object(review, "request", side_effect=TimeoutError()) as send:
+            with self.assertRaises(ReviewFailure):
+                self.analyze()
+            with self.assertRaisesRegex(ReviewFailure, "UNKNOWN_SPEND"):
+                self.analyze(resume=True)
+            send.assert_called_once()
+        self.assertEqual(self.rows(), [(1, 0, None)])
+
+    def test_failed_id_commit_or_lost_journal_never_grants_another_create(self):
+        with patch.object(review, "request", return_value=completed()) as send:
+            with self.assertRaises(sqlite3.OperationalError):
+                self.analyze(resume=True)
+            with (
+                patch(
+                    "automation.pass_journal.PassJournal.accepted",
+                    side_effect=sqlite3.OperationalError(),
+                ),
+                self.assertRaisesRegex(ReviewFailure, "JOURNAL_ERROR"),
+            ):
+                self.analyze()
+            with self.assertRaises(FileExistsError):
+                self.analyze()
+            with self.assertRaisesRegex(ReviewFailure, "UNKNOWN_SPEND"):
+                self.analyze(resume=True)
+            send.assert_called_once()
+
+    def test_resumed_fallback_id_uses_alternate_only_and_expires(self):
+        cfg = dict(BG, **BACKUP, FALLBACK_API_FORMAT="responses", FALLBACK_BACKGROUND="true")
+        with (
+            patch.object(
+                review,
+                "request",
+                side_effect=[http(), dict(QUEUED, model="backup"), KeyboardInterrupt()],
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze(cfg)
+        self.assertEqual(self.rows(), [(1, 1, "resp_1")])
+        with patch.object(review, "request", side_effect=http(404)) as send:
+            with self.assertRaises(ReviewFailure):
+                self.analyze(cfg, resume=True)
+            self.assertEqual(
+                send.call_args.args, ("https://backup.example/v1/responses/resp_1", "other-key")
+            )
+            send.assert_called_once()
+
+    def test_restart_cannot_change_identity_evidence_or_deadline(self):
+        with patch.object(review, "request", return_value=completed()):
+            self.analyze()
+        with patch.object(review, "request") as send:
+            for override in (
+                {"MODEL": "other"},
+                {"MAX_OUTPUT_TOKENS": "300"},
+                {"REVIEW_TURNS": "3"},
+                {"API_BASE_URL": "https://other.example/v1"},
+                {"MODEL_TIMEOUT_SECONDS": "900"},
+            ):
+                with self.assertRaisesRegex(ReviewFailure, "REVIEW_MISMATCH"):
+                    self.analyze(dict(BG, **override), resume=True)
+            with (
+                patch("automation.pass_journal.time.time", return_value=10**10),
+                self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"),
+            ):
+                self.analyze(resume=True)
+            send.assert_not_called()
+
+    def test_failed_reads_and_retry_after_survive_restart(self):
+        with (
+            patch.object(
+                review,
+                "request",
+                side_effect=[
+                    QUEUED,
+                    http(503),
+                    http(headers={"Retry-After": "24"}),
+                    KeyboardInterrupt(),
+                ],
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze()
+        self.sleep.reset_mock()
+        with (
+            patch.object(review, "request", side_effect=http(503)) as read,
+            self.assertRaisesRegex(ReviewFailure, "PROVIDER_UNAVAILABLE"),
+        ):
+            self.analyze(resume=True)
+        self.assertEqual(read.call_count, 1)
+        self.assertGreater(self.sleep.call_args.args[0], 22)
+        with (
+            patch.object(review, "request") as send,
+            self.assertRaisesRegex(ReviewFailure, "POLL_LIMIT"),
+        ):
+            self.analyze(resume=True)
+        send.assert_not_called()
+
+    def test_second_supervisor_cannot_resubmit_an_inflight_pass(self):
+        def submit(*args, **kwargs):
+            self.assertEqual(self.rows(), [(1, 0, None)])
+            with self.assertRaisesRegex(ReviewFailure, "UNKNOWN_SPEND"):
+                self.analyze(resume=True)
+            return completed()
+
+        with patch.object(review, "request", side_effect=submit) as send:
+            self.assertIn("CLEAR", self.analyze())
+            send.assert_called_once()

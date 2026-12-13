@@ -7,17 +7,18 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import sys
 import time
 from collections import Counter
 from http.client import HTTPException
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from scripts.c3d_deadline import parse_deadline
 
-from . import models, recovery
+from . import models, providers, recovery
 from .budget import InputBudget
 from .context import (
     OMIT_CHECKS,
@@ -28,8 +29,9 @@ from .context import (
     risk_paths,
     select,
 )
-from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
+from .diagnostics import ReviewFailure, warn
 from .memory import MARKER, RUN_MARKER, Memory, normalized_failure, own_comment
+from .pass_journal import PassJournal
 from .redaction import YamlReadLimit, redact
 from .supplement import CATEGORIES, CONTRACT, collect, expanded_context
 from .tickets import LINEAR_GRAPHQL, TICKET
@@ -354,53 +356,8 @@ def candidate_findings(result, locations, gaps, capacity):
     return "[" + ",".join(rows) + "]"
 
 
-def provider(config, prompt, data, suffix, output_limit, timeout):
-    base = config.get("API_BASE_URL", "").rstrip("/")
-    try:
-        parts = urlsplit(base)
-        port = parts.port
-    except ValueError:
-        raise ReviewFailure("CONFIGURATION_ERROR") from None
-    if (
-        parts.scheme != "https"
-        or not parts.hostname
-        or port == 0
-        or any(c.isspace() for c in base)
-        or parts.username is not None
-        or parts.query
-        or parts.fragment
-        or not config.get("MODEL", "").strip()
-        or not config.get("REVIEW_API_KEY", "").strip()
-    ):
-        raise ReviewFailure("CONFIGURATION_ERROR")
-    body = {
-        "model": config["MODEL"],
-        "messages": [
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": data},
-        ],
-    }
-    if suffix:
-        if (
-            str(config.get("REVIEW_TURNS", "3")) == "3"
-            and base == "https://api.openai.com/v1"
-            and config["MODEL"] == "gpt-6.2-sol"
-        ):
-            # End the reusable prefix before the task and synthesis candidates vary.
-            body["prompt_cache_options"] = {"mode": "explicit"}
-            body["messages"][1]["content"] = [
-                {"type": "text", "text": data, "prompt_cache_breakpoint": {"mode": "explicit"}}
-            ]
-        body["messages"].append({"role": "user", "content": suffix})
-    if output_limit:
-        field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
-        body[field] = output_limit
-    try:
-        return request(
-            base + "/chat/completions", config["REVIEW_API_KEY"], body, timeout=timeout
-        )
-    except (OSError, ValueError) as exc:
-        raise ReviewFailure(provider_error(exc)) from None
+def provider(route, prompt, data, suffix, output_limit, timeout):
+    return route.submit(request, prompt, data, suffix, output_limit, timeout)
 
 
 def clean(value):
@@ -682,7 +639,7 @@ def review_current(get, pr, config):
     return current
 
 
-def analyze(get, pr, config):
+def analyze(get, pr, config, *, journal: PassJournal | None = None):
     started = time.monotonic()
     preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
     mode, gaps, checks, supplement = "auto", [], None, None
@@ -715,10 +672,24 @@ def analyze(get, pr, config):
         summary(f"- Diff retrieval: {time.monotonic() - started:.1f}s")
         category = "CONFIGURATION_ERROR"
         limits = InputBudget.load(config)
-        turns = str(config.get("REVIEW_TURNS", "3"))
-        if turns not in ("1", "3"):
+        fallback = providers.flag(config, "FALLBACK_ENABLED")
+        if fallback:
+            alternate = InputBudget.load(
+                dict(
+                    config,
+                    MODEL=config.get("FALLBACK_MODEL"),
+                    API_BASE_URL=config.get("FALLBACK_API_BASE_URL", ""),
+                )
+            )
+            # Fit once to the stricter route. Never shrink the evidence on failover.
+            if (alternate.maximum or alternate.window) and (
+                not (limits.maximum or limits.window) or alternate.effective < limits.effective
+            ):
+                limits = alternate
+        raw_turns = str(config.get("REVIEW_TURNS", "3"))
+        if raw_turns not in ("1", "3"):
             raise ReviewFailure("CONFIGURATION_ERROR: review_turns must be 1 or 3")
-        turns = int(turns)
+        turns = int(raw_turns)
         recovery.recover(files, pr, get)
         selection = (
             files,
@@ -729,7 +700,7 @@ def analyze(get, pr, config):
         )
         # Check whole setup files and reconstruct ambiguous YAML fragments.
         # Cache failures too, so re-selection for token limits cannot double the reads.
-        snapshots = {}
+        snapshots: dict[str, str] = {}
 
         def snapshot(path):
             if path not in snapshots:
@@ -753,7 +724,7 @@ def analyze(get, pr, config):
         )
         window = DiscoveryWindow()
         optional_get = window.guard(get)
-        sources = {}
+        sources: dict = {}
         extra = extra_context(
             optional_get,
             pr,
@@ -857,15 +828,33 @@ def analyze(get, pr, config):
             history = memory.prepare(files, budget.locations, space)
             summary(f"- Prior finding context for final pass: {len(history)} bytes")
         category = "INVALID_REVIEW_SCHEMA"
-        metrics, candidates = [], []
+        metrics: list[str] = []
+        candidates: list[str] = []
         totals = models.UsageTotals()
         timeout = int(config.get("MODEL_TIMEOUT_SECONDS", 600))
+        routes = [providers.Provider.read(config)]
+        if fallback:
+            routes.append(providers.Provider.read(config, "FALLBACK_"))
+        duration = float(timeout)
+        if journal is not None:
+            if not all(route.background for route in routes):
+                raise ReviewFailure("CONFIGURATION_ERROR")
+            identity = (
+                config["GITHUB_REPOSITORY"], pr["number"], pr["head"]["sha"],
+                pr["base"]["sha"], pr["base"]["ref"], config.get("REVIEWER_REVISION"),
+                [route.settings for route in routes], turns, timeout, history,
+            )
+            duration = journal.start(identity, timeout)
         inference = time.monotonic()
-        deadline = inference + timeout
+        deadline = inference + duration
+
+        def fresh():
+            return review_current(get, pr, config) and (turn > 1 or c3d_startup_open(config))
+
         previous = signal.signal(signal.SIGALRM, deadline_expired)
         try:
             # Bound the whole sequence, including blocking GitHub freshness reads.
-            signal.setitimer(signal.ITIMER_REAL, timeout)
+            signal.setitimer(signal.ITIMER_REAL, duration)
             for turn in range(1, turns + 1):
                 suffix = ""
                 if turn < turns:
@@ -876,21 +865,27 @@ def analyze(get, pr, config):
                     suffix += history
                 if time.monotonic() >= deadline:
                     raise ReviewFailure("REQUEST_TIMEOUT")
-                if not review_current(get, pr, config):
-                    return None
                 summary(f"- Inference pass {turn} of {turns} · Submitted diff: {sum(map(len, budget.patches)):,} characters")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise ReviewFailure("REQUEST_TIMEOUT")
-                if turn == 1 and not c3d_startup_open(config):
+                if not fresh():
                     return None
                 metrics.append(f"Pass {turn}/{turns}")
-                response = provider(config, prompt, data, suffix, limits.output_limit, remaining)
+                generated = providers.generate(
+                    routes, provider, request, prompt, data, suffix, limits.output_limit,
+                    deadline, turn, journal,
+                    fresh,
+                )
+                if generated is None:
+                    return None
+                route, response = generated
+                if route is not routes[0]:
+                    metrics.append("Fallback provider used")
                 if isinstance(response, dict):
                     metrics.append(
-                        models.usage_report(config, response.get("usage"), summary, totals=totals)
+                        models.usage_report(
+                            route.settings, response.get("usage"), summary, totals=totals
+                        )
                     )
-                result = parse_chat(response, summary)
+                result = route.parse(response, summary)
                 if turn < turns:
                     candidates.append(candidate_findings(result, budget.locations, gaps, capacity))
         except TimeoutError:
@@ -930,6 +925,8 @@ def analyze(get, pr, config):
             warn("Review incomplete. Check coverage and acceptance criteria.", summary)
         summary("- Status: " + decision)
         return body
+    except sqlite3.Error:
+        raise ReviewFailure("JOURNAL_ERROR") from None
     except (
         OSError,
         ValueError,
@@ -949,6 +946,9 @@ def analyze(get, pr, config):
                 summary,
             )
             return None
+        if journal is not None:
+            # A supervisor must never mistake a failure diagnostic for a publishable result.
+            raise ReviewFailure(category) from None
         warn(f"Review INCOMPLETE ({category}).", summary)
         _, body = render(
             mode,
