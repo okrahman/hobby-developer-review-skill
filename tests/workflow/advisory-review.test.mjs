@@ -152,3 +152,36 @@ test('review rechecks the rerun actor even with a successful preflight result', 
     assert.equal(evaluate(review.if, { needs, github }), String(triggeringActor !== outsider));
   }
 });
+
+test('manual review accepts only the full ref of the default branch', () => {
+  const workflows = [
+    ['.github/workflows/review.yml', 'analyze'],
+    ['examples/pr-review.yml', 'review'],
+    ['examples/pr-review-github.yml', 'review'],
+    ['examples/pr-review-linear.yml', 'review'],
+    ['examples/pr-review-restricted.yml', 'review'],
+  ];
+  for (const [path, job] of workflows) {
+    const { jobs } = parse(readFileSync(new URL('../../' + path, import.meta.url), 'utf8'));
+    for (const [ref, refName, expected] of [
+      ['refs/heads/main', 'main', 'true'],
+      ['refs/tags/main', 'main', 'false'],
+      ['refs/heads/feature', 'feature', 'false'],
+    ]) {
+      const github = {
+        event_name: 'workflow_dispatch',
+        ref,
+        ref_name: refName,
+        actor: maintainer,
+        triggering_actor: maintainer,
+        event: { repository: { default_branch: 'main' } },
+      };
+      const context = {
+        github,
+        inputs: { pr_number: 7 },
+        vars: { REVIEW_ALLOWED_ACTORS: JSON.stringify([maintainer]) },
+      };
+      assert.equal(evaluate(jobs[job].if, context), expected, [path, ref].join(' '));
+    }
+  }
+});

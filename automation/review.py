@@ -390,27 +390,29 @@ def publish(api, config):
         ),
         None,
     )
-    # The publisher is serialized per PR. Replays retain the original workflow
-    # run number, even when a newer run reviewed exactly the same pair of SHAs.
+    pr = api(f"/pulls/{number}")
+    head, base = config["HEAD_SHA"], config["BASE_SHA"]
+    if (
+        not eligible(pr, config["GITHUB_REPOSITORY"])
+        or pr["head"]["sha"] != head
+        or pr["base"]["sha"] != base
+    ):
+        summary("Skipped publication because the pull request changed.")
+        return
+    # Replays keep their original run number, but manual replays can review new commits.
     if config.get("GITHUB_RUN_NUMBER") and config.get("GITHUB_WORKFLOW_REF"):
         workflow = config["GITHUB_WORKFLOW_REF"].split("@", 1)[0]
         scope = hashlib.sha256(workflow.encode()).hexdigest()[:16]
         prefix = f"<!-- hobby-run:{scope}:"
+        suffix = f":{head}:{base} -->"
         run_number = int(config["GITHUB_RUN_NUMBER"])
         if existing:
-            match = re.search(r"^" + re.escape(prefix) + r"(\d+) -->$", existing["body"], re.M)
+            pattern = r"^" + re.escape(prefix) + r"(\d+)" + re.escape(suffix) + r"$"
+            match = re.search(pattern, existing["body"], re.M)
             if match and int(match[1]) > run_number:
-                summary("Skipped publication because a newer run already published.")
+                summary("Skipped publication because a newer run already reviewed these commits.")
                 return
-        body += f"\n\n{prefix}{run_number} -->"
-    pr = api(f"/pulls/{number}")
-    if (
-        not eligible(pr, config["GITHUB_REPOSITORY"])
-        or pr["head"]["sha"] != config["HEAD_SHA"]
-        or pr["base"]["sha"] != config["BASE_SHA"]
-    ):
-        summary("Skipped publication because the pull request changed.")
-        return
+        body += f"\n\n{prefix}{run_number}{suffix}"
     if existing is None:
         api(path, body={"body": body}, method="POST")
     else:

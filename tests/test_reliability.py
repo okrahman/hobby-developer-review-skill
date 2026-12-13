@@ -173,18 +173,42 @@ class Publishing(unittest.TestCase):
             GITHUB_RUN_NUMBER="22",
         )
 
-    def test_replay_cannot_replace_newer_result(self):
-        api = Mock(side_effect=[[], PR, {}])
-        review.publish(api, self.cfg)
+    def published_comment(self, pr=PR):
+        api = Mock(side_effect=[[], pr, {}])
+        config = dict(self.cfg, HEAD_SHA=pr["head"]["sha"], BASE_SHA=pr["base"]["sha"])
+        review.publish(api, config)
         body = api.call_args.kwargs["body"]["body"]
-        bot = dict(id=77, user=dict(login="github-actions[bot]"), body=body)
-        api = Mock(side_effect=[[bot]])
+        return dict(id=77, user=dict(login="github-actions[bot]"), body=body)
+
+    def test_replay_cannot_replace_newer_result_for_same_commits(self):
+        bot = self.published_comment()
+        api = Mock(side_effect=[[bot], PR])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
-        api.assert_called_once()
+        self.assertEqual(api.call_count, 2)
         api = Mock(side_effect=[[bot], PR, {}])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="23"))
         self.assertEqual(api.call_args.args[0], "/issues/comments/77")
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
+
+    def test_replay_replaces_newer_result_for_an_old_head_or_base(self):
+        for changed_ref in ("head", "base"):
+            with self.subTest(changed_ref=changed_ref):
+                old_pr = dict(PR, **{changed_ref: dict(PR[changed_ref], sha="d" * 40)})
+                bot = self.published_comment(old_pr)
+                api = Mock(side_effect=[[bot], PR, {}])
+                review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
+                self.assertEqual(api.call_args.args, ("/issues/comments/77",))
+                self.assertEqual(api.call_args.kwargs["method"], "PATCH")
+                self.assertIn(f":21:{HEAD}:{BASE} -->", api.call_args.kwargs["body"]["body"])
+
+    def test_replay_replaces_legacy_marker_without_commit_pair(self):
+        bot = self.published_comment()
+        bot["body"] = bot["body"].replace(f":22:{HEAD}:{BASE} -->", ":22 -->")
+        api = Mock(side_effect=[[bot], PR, {}])
+        review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
+        self.assertEqual(api.call_args.args, ("/issues/comments/77",))
+        self.assertEqual(api.call_args.kwargs["method"], "PATCH")
+        self.assertIn(f":21:{HEAD}:{BASE} -->", api.call_args.kwargs["body"]["body"])
 
     def test_refresh_both_shas_and_eligibility(self):
         for changed in (
