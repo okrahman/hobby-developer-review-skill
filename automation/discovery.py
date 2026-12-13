@@ -97,14 +97,22 @@ def discover(
     sha = pr["head"]["sha"]
     try:
         listing = get(f"/git/trees/{sha}?recursive=1")
-        if listing["truncated"] or len(listing["tree"]) > 20_000:
+        truncated = listing["truncated"] or len(listing["tree"]) > 20_000
+        if truncated:
             notes.add("Repository tree truncated")
         changed = {f["filename"] for f in files}
         code = "\n".join(patches + [v for k, v in nearby.items() if k != "base_guidance_excerpt"])
         priority_paths = [f["filename"] for f in sorted(files, key=priority, reverse=True)]
-        allowed = {e["path"] for e in listing["tree"][:20_000] if eligible(e, changed)}
+        # Filtering before resolution can make an ambiguous target look unique.
+        tree = listing["tree"][:20_000]
         ambiguous = set()
-        direct = references(sources or {}, allowed, ambiguous=ambiguous)
+        resolved = (
+            {}
+            if truncated
+            else references(sources or {}, {entry["path"] for entry in tree}, ambiguous=ambiguous)
+        )
+        allowed = {entry["path"] for entry in tree if eligible(entry, changed)}
+        direct = {path: names for path, names in resolved.items() if path in allowed}
         if ambiguous:
             notes.add("Ambiguous dependency skipped")
         stats["resolved"] = len(direct)
@@ -134,12 +142,23 @@ def discover(
             notes.add("Related source unavailable")
             continue
         lines = safe.splitlines()
-        if path in direct:
-            spans = definitions(path, source, direct[path])
-            if not spans:
-                notes.add("Referenced definition unavailable")
-                continue
-        else:
+        spans = definitions(path, source, direct[path]) if path in direct else []
+        exact = bool(spans)
+        if path in direct and not exact:
+            # Reuse this read. A mention can provide context but cannot establish a definition.
+            notes.add("Referenced definition unavailable")
+            names = direct[path]
+            hit = next(
+                (
+                    n
+                    for n, row in enumerate(lines)
+                    if any(word in names for word in re.findall(r"\w+", row))
+                ),
+                None,
+            )
+            if hit is not None:
+                spans = [(hit, hit + 50)]
+        if not spans:
             hit = next(
                 (n for n, line in enumerate(lines) if any(term in line for term in symbols)), None
             )
@@ -157,9 +176,9 @@ def discover(
                 continue
             stop = min(end, start + 100, len(lines))
             item = {"path": path, "kind": kind, "start": start + 1, "text": ""}
-            if path in direct:
+            if exact:
                 item["direct"] = True
-            cap = min(6500 if path in direct else 4000, chars - size(excerpts) - size(item) - 2)
+            cap = min(6500 if exact else 4000, chars - size(excerpts) - size(item) - 2)
             # Spend space on the requested declaration first. Spare space can
             # include adjacent helpers without following another import.
             for n in range(start, stop):

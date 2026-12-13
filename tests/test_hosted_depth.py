@@ -306,3 +306,89 @@ jobs:
             body = review.analyze(fetch, PR, dict(CONFIG, EXPANDED_CONTEXT=False))
         self.assertEqual(reads, [f"/contents/{CALLER}?ref={HEAD}"])
         self.assertIn("Configured commands (execution unverified): `npm test`", body)
+
+    def test_changed_or_ineligible_package_cannot_disambiguate_import(self):
+        main = "from .lib import run\nrun()"
+        module = dict(type="blob", mode="100644", path="pkg/lib.py", size=40)
+        package = dict(module, path="pkg/lib/__init__.py")
+        for changed, mode in [(True, "100644"), (False, "120000")]:
+            files = [file("pkg/main.py")]
+            if changed:
+                files.append(file(package["path"]))
+            fetch = Mock(
+                return_value=dict(truncated=False, tree=[module, dict(package, mode=mode)])
+            )
+            notes = set()
+            items = discovery.discover(
+                fetch,
+                PR,
+                files,
+                [main],
+                {},
+                2,
+                6000,
+                notes,
+                sources={"pkg/main.py": (main, {2})},
+            )
+            self.assertFalse(items)
+            self.assertIn("Ambiguous dependency skipped", notes)
+            fetch.assert_called_once_with(f"/git/trees/{HEAD}?recursive=1")
+
+    def test_constants_and_approximate_excerpts_share_one_read(self):
+        main = "from .lib import LIMIT\nprint(LIMIT)"
+        entry = dict(type="blob", mode="100644", path="pkg/lib.py", size=1800)
+        for declaration, exact in [
+            ("LIMIT = 50", True),
+            ("LIMIT: int = 50", True),
+            ("LIMIT, unit = config()", False),
+        ]:
+            text = "LIMITED = 1\n" * 100 + "password = 'hide-this'\n" + declaration
+            fetch = Mock(side_effect=[dict(truncated=False, tree=[entry]), source(text)])
+            items = discovery.discover(
+                fetch,
+                PR,
+                [file("pkg/main.py")],
+                [main],
+                {},
+                2,
+                6000,
+                set(),
+                sources={"pkg/main.py": (main, {2})},
+                caps=(1, 1),
+            )
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(bool(items[0].get("direct")), exact)
+            self.assertIn(declaration, items[0]["text"])
+            self.assertNotIn("hide-this", str(items))
+            self.assertLessEqual(tickets.size(items), 6000)
+
+    def test_changed_js_use_outranks_earlier_unchanged_use(self):
+        code = """import { first } from './a'
+import { second as run } from './b'
+first()
+run()
+run()"""
+        for ext in ("ts", "js"):
+            paths = [f"a.{ext}", f"b.{ext}"]
+            for changed, expected in [({5}, paths[::-1]), ({1}, paths)]:
+                refs = dependencies.references({f"main.{ext}": (code, changed)}, set(paths))
+                self.assertEqual(list(refs), expected)
+
+    def test_inherited_cmd_continuation_is_not_a_test_command(self):
+        workflow = """defaults:
+  run:
+    shell: cmd
+jobs:
+  check:
+    steps:
+      - run: |
+          echo ^
+          npm test
+      - run: pytest
+      - shell: CMD
+        run: |
+          echo ^
+          node --test
+"""
+        self.assertEqual(workflows.run_commands(workflow), ["pytest"])

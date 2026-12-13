@@ -188,6 +188,13 @@ def run_commands(source):
                     or effective.value.lower() not in {"sh", "bash", "pwsh", "powershell", "cmd"}
                 ):
                     continue
+                # A cmd caret can continue the previous command onto a test-looking line.
+                if (
+                    effective is not None
+                    and effective.value.lower() == "cmd"
+                    and any(line.rstrip().endswith("^") for line in run.value.splitlines())
+                ):
+                    continue
                 # Avoid treating quoted text or a here-document as a separate command.
                 if any(mark in run.value for mark in ("<<", "'", '"', "\\", "`")):
                     continue

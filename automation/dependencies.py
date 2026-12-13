@@ -63,7 +63,16 @@ def python_imports(path, source, changed):
                 yield line, posixpath.join(module, name.name.replace(".", "/")), attr
 
 
-def js_imports(path, source):
+def js_imports(path, source, changed):
+    # Index changed occurrences once. An import's own binding is not a use.
+    changed_uses = {}
+    offset = 0
+    for line, text in enumerate(source.split("\n"), 1):
+        if line in changed:
+            for word in re.finditer(r"\w+", text):
+                changed_uses[word.group()] = (offset + word.start(), line)
+        offset += len(text) + 1
+
     for match in islice(IMPORT.finditer(source), 32):
         names, ref = match.groups()
         module = posixpath.normpath(posixpath.join(str(path.parent), ref))
@@ -74,16 +83,16 @@ def js_imports(path, source):
             if not name:
                 continue
             local = name[2] or name[1]
-            use = re.compile(r"\b" + re.escape(local) + r"\b").search(source, match.end())
-            if use:
-                yield (
-                    source.count("\n", 0, use.start()) + 1,
-                    module,
-                    name[1] if names.startswith("{") else "default",
-                )
+            position, line = changed_uses.get(local, (-1, None))
+            if position < match.end():
+                use = re.compile(r"\b" + re.escape(local) + r"\b").search(source, match.end())
+                if not use:
+                    continue
+                line = source.count("\n", 0, use.start()) + 1
+            yield line, module, name[1] if names.startswith("{") else "default"
 
 
-def references(sources, eligible, *, ambiguous=None):
+def references(sources, head_paths, *, ambiguous=None):
     """Rank imports used in changed regions first. Never guess among multiple matches."""
     hits = []
     for order, (filename, (source, changed)) in enumerate(sources.items()):
@@ -92,7 +101,7 @@ def references(sources, eligible, *, ambiguous=None):
             imports = python_imports(path, source, changed)
             suffixes = (".py", "/__init__.py")
         elif path.suffix in JS:
-            imports = js_imports(path, source)
+            imports = js_imports(path, source, changed)
             suffixes = (*JS, *("/index" + ext for ext in JS))
         else:
             continue
@@ -102,7 +111,7 @@ def references(sources, eligible, *, ambiguous=None):
                 if path.suffix in JS and base.endswith(JS)
                 else [base + ext for ext in suffixes]
             )
-            matches = [target for target in candidates if target in eligible]
+            matches = [target for target in candidates if target in head_paths]
             if len(matches) > 1 and ambiguous is not None:
                 ambiguous.update(matches)
             if len(matches) == 1:
@@ -120,6 +129,11 @@ def definitions(path, source, names):
         for node in python_body(source):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 found.setdefault(node.name, []).append((node.lineno - 1, node.end_lineno))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        found.setdefault(target.id, []).append((node.lineno - 1, node.end_lineno))
     else:
         for start, line in enumerate(source.splitlines()):
             if match := DECLARATION.match(line):
