@@ -42,6 +42,8 @@ def review_update(release):
 
     remote_ref = git("ls-remote", "--refs", "origin", STABLE_REF)
     current = remote_ref.split("\t")[0]
+    if target != current and release.get("immutable") is not True:
+        raise ValueError("Publishing to advisory-stable requires a GitHub release marked immutable.")
     if current and not is_ancestor(current, target):
         raise ValueError("Updating advisory-stable would move it backward or sideways.")
 
