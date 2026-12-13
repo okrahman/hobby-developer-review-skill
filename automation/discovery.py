@@ -3,7 +3,8 @@
 import re
 from pathlib import PurePosixPath
 
-from .context import KEY, PRIVATE, priority, read_source, redact
+from .context import priority, read_source
+from .redaction import private_path, safe_source
 from .tickets import UNAVAILABLE, size
 from .workflows import workflows
 
@@ -34,8 +35,7 @@ def candidates(tree, changed, code, priority_paths):
             or path in changed
             or not 0 < entry["size"] <= 200_000
             or SKIP.search(path)
-            or PRIVATE.search(path)
-            or redact(path) != path
+            or private_path(path)
             or len(path) > 300
             or not path.isprintable()
         ):
@@ -87,10 +87,11 @@ def discover(get, pr, files, patches, nearby, limit, chars, notes, *, allowlist=
         notes.add("Related file selection limited")
     for _, path, kind in ranked[: limit - spent]:
         source = read_source(get, path, sha)
-        if not source or KEY.search(source) or "\x00" in source:
+        safe = safe_source(path, source)
+        if not safe:
             notes.add("Related source unavailable")
             continue
-        lines = redact(source).splitlines()
+        lines = safe.splitlines()
         hit = next(
             (n for n, line in enumerate(lines) if any(term in line for term in symbols)), None
         )

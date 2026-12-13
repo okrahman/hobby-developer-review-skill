@@ -5,7 +5,7 @@ import re
 from itertools import zip_longest
 from urllib.parse import urlsplit
 
-from .context import redact
+from .redaction import redact
 
 GITHUB_GRAPHQL = "https://api.github.com/graphql"
 LINEAR_GRAPHQL = "https://api.linear.app/graphql"

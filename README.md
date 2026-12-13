@@ -167,7 +167,7 @@ The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub r
 
 ### Reruns and restricted callers
 
-In v2.2.0, automatic first attempts for the same PR can cancel superseded work. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and verifies the live PR head and base before posting. For the same caller and commit pair, a review from a higher-numbered run takes precedence.
+In v2.2.0, automatic first attempts for the same PR and caller workflow ref can cancel superseded work. When migrating existing callers, include `github.workflow_ref` alongside the PR number in the automatic group. This separates workflows with identical display names and prevents a restricted caller from canceling a different review before its actor check runs. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and verifies the live PR head and base before posting. For the same caller and commit pair, a review from a higher-numbered run takes precedence.
 
 The [restricted example](examples/pr-review-restricted.yml) requires the repository variable `REVIEW_ALLOWED_ACTORS` to be a JSON array of GitHub logins such as `["maintainer","release-bot[bot]"]`. It checks the original actor, the rerun actor and, for automatic reviews, the PR author. An authorized manual dispatch can review another author's eligible PR from the default branch. An empty list disables this caller. The other examples omit this restriction.
 
@@ -229,7 +229,7 @@ with:
 
 The input accepts comma-separated exact `owner/repo` names. External references must end in a 40-character commit SHA. Tags and branches are excluded even for listed repositories. External file reads use the public GitHub API without credentials or redirects. Private and rate-limited requests can appear as unavailable. No recursive calls, step actions or workflow code are executed.
 
-Caller and target reads share the extra file budget below, including failed reads. Workflow excerpts take priority over other related files, use at most 8,000 serialized characters each, and go through the same redaction as code. Treat redaction as best effort. The comment counts retrieved workflows and identifies omissions or truncation. An excerpt supplies context only. Findings still need verifiable locations in the PR.
+Caller and target reads share the extra file budget below, including failed reads. Workflow excerpts take priority over other related files, use at most 8,000 serialized characters each, and go through the same redaction as code. Before taking an excerpt, the reviewer uses PyYAML source positions to mask sensitive YAML values, including multiline quotes, nested values and block scalars. If parsing or safe span mapping fails, it omits the excerpt and reports a context limitation. A missing optional excerpt alone does not change the verdict. The comment counts retrieved workflows and identifies omissions or truncation. An excerpt supplies context only. Findings still need verifiable locations in the PR.
 
 ### Upgrade from v2.0.0
 
@@ -281,6 +281,12 @@ A review might include these rows.
 Satisfied, partial, and missing assessments require an added line or a line in a supplied related code or test excerpt. Missing or invalid evidence in a completed review yields Unverified. When no usable model review was returned, criteria are marked Not assessed. The host checks the location. A human should still confirm the interpretation. Criteria needing follow-up prevent CLEAR. Demonstrated findings take precedence. An unavailable optional lookup alone is a context note. A material gap warrants INCOMPLETE.
 
 **Private input.** The configured model provider receives selected titles, descriptions, requirements, and extra source excerpts. Enable this only where sharing that data is appropriate. Redaction is best effort. A PR author can select any allowed ticket by referencing its ID. Use narrowly scoped keys. Linear criteria are numbered in source order. When Linear data reaches the model, public findings use fixed categories and checked code locations in place of free-form model text. The Actions summary reports counts and limits without private text. Review locally for detailed follow-up.
+
+### YAML patches and coverage
+
+For a YAML diff with gaps before or between hunks, the reviewer can read the changed file at the exact PR head to reconstruct the two sides locally. This uses up to 12 distinct changed-file reads per analysis, including failed reads, independent of the optional related-file budget. Preview uses the same path. No unchanged lines from these snapshots are added to the patch. Token-budget reselection reuses the snapshots. If the reviewer cannot verify the redaction boundaries, it withholds the patch and records a coverage gap. A gap prevents `CLEAR`.
+
+The Actions summary counts masked diff rows and uncertain patches. Comment-only labels do not start multiline masking. Actual sensitive values in comments still receive text filtering. Redaction remains best effort.
 
 ### Additional context budgets
 

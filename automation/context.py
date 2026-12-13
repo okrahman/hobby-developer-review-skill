@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
+from .redaction import KEY, private_path, redact, redact_patch, safe_source
+
 SKILL = Path(__file__).resolve().parents[1] / "hobby-project-review"
 # Maximum diff characters and suggested visible response length.
 BUDGETS = {
@@ -29,59 +31,6 @@ RISK = re.compile(
     r"model.output|concurren|lock\(|async |requests\.|fetch\(|https?://",
     re.I,
 )
-PRIVATE = re.compile(
-    r"(^|/)(\.env(?:\..*)?|\.ssh|\.aws|\.npmrc|\.netrc|secrets?|credentials?|"
-    r"id_rsa|id_ed25519|\.pypirc)([./_-]|$)|"
-    r"\.(?:pem|key|p12|pfx|jks|keystore|tfstate|db|sqlite3?|dump|log|csv|jsonl)$",
-    re.I,
-)
-ASSIGNMENT = (
-    r"(?:api[_-]?key|password|passwd|authorization|access[_-]?token|secret|"
-    r"private[_-]?key|token)['\"]?[ \t]*[:=][ \t]*"
-)
-CONTINUATION = re.compile(
-    rf"(?:{ASSIGNMENT}(?P<block>[|>](?:[1-9][-+]?|[-+][1-9]?)?[ \t]*)?|\bbearer[ \t]*)"
-    r"(?:#.*)?$",
-    re.IGNORECASE,
-)
-SENSITIVE = re.compile(
-    rf"(?i)lin_api_[a-z0-9_-]{{8,}}|{ASSIGNMENT}[^\n]+|"
-    r"\b(?:gh[pousr]_|github_pat_|sk-|AKIA|xox[baprs]-)[a-z0-9_-]{8,}|"
-    r"\bbearer[ \t]+\S+|[\w.+-]{1,96}@[\w.-]{1,255}\.\w+|"
-    r"\b\d{3}-\d{2}-\d{4}\b|(?<!\w)\+?\d[\d ().-]{8,}\d(?!\w)|"
-    r"[a-z]{1,16}://[^\s/]+:[^\s/]+@[^\s]+"
-)
-KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-
-
-def redact(text, *, diff=False):
-    if KEY.search(text):
-        return "[REDACTED]"
-    # Track both sides separately so a deletion cannot consume the new value.
-    pending = {}
-    output = []
-    for row in text.split("\n"):
-        if diff and row.startswith("@@"):
-            pending.clear()
-        prefix = row[:1] if diff and row.startswith((" ", "-", "+")) else ""
-        value = row[len(prefix) :]
-        sides = prefix if prefix in ("+", "-") else "+-"
-        indent = len(value) - len(value.lstrip(" \t"))
-        hide = False
-        if value.strip() and (not diff or prefix):
-            continues = CONTINUATION.search(value.rstrip())
-            for side in sides:
-                if side in pending:
-                    parent, first = pending[side]
-                    if first or indent > parent:
-                        hide = True
-                        pending[side] = (parent, False)
-                    else:
-                        del pending[side]
-                if continues and side not in pending:
-                    pending[side] = (indent, not continues["block"])
-        output.append(prefix + ("[REDACTED]" if hide else SENSITIVE.sub("[REDACTED]", value)))
-    return "\n".join(output)
 
 
 def profile(repo):
@@ -137,6 +86,8 @@ class ReviewBudget:
     locations: dict = field(default_factory=dict)
     gaps: list = field(default_factory=list)
     sensitive: int = 0
+    masked_rows: int = 0
+    uncertain: int = 0
     exclusions: list = field(default_factory=list)
     tokens: str = ""
 
@@ -177,6 +128,9 @@ class ReviewBudget:
             f"- Initial mode: {self.initial.title()} · Selected mode: {self.mode.title()} ({reason})"
         )
         summary("- " + self.details())
+        summary(
+            f"- Masked diff rows: {self.masked_rows} · Uncertain patches withheld: {self.uncertain}"
+        )
         if self.tokens:
             summary("- " + self.tokens)
         summary(
@@ -190,12 +144,12 @@ class ReviewBudget:
         summary("- API output limit: Provider default")
 
 
-def complete_hunks(raw):
+def complete_hunks(raw, sanitized):
     """Keep original and redacted rows aligned, even for incomplete GitHub patches."""
     original, safe = [], []
     missing = False
     for hunk, masked in zip(
-        re.split(r"\n(?=@@ )", raw), re.split(r"\n(?=@@ )", redact(raw, diff=True)), strict=True
+        re.split(r"\n(?=@@ )", raw), re.split(r"\n(?=@@ )", sanitized), strict=True
     ):
         header, _, body = hunk.partition("\n")
         counts = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", header)
@@ -216,7 +170,9 @@ def wire_size(text):
     return len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
 
 
-def select(files, count, limit, requested="auto", adaptive=True, *, patch_bytes=None):
+def select(
+    files, count, limit, requested="auto", adaptive=True, *, patch_bytes=None, yaml_head=None
+):
     if limit <= 0:
         raise ValueError("invalid diff limit")
     initial = choose_mode(files, requested)
@@ -229,7 +185,7 @@ def select(files, count, limit, requested="auto", adaptive=True, *, patch_bytes=
         path = file["filename"]
         old = file.get("previous_filename", path)
         raw = file.get("patch") or ""
-        if any(PRIVATE.search(p) or redact(p) != p for p in (path, old)) or KEY.search(raw):
+        if any(private_path(p) for p in (path, old)) or KEY.search(raw):
             result.sensitive += 1
             gaps.add("Sensitive file omitted")
             continue
@@ -239,7 +195,16 @@ def select(files, count, limit, requested="auto", adaptive=True, *, patch_bytes=
             continue
         label = path if old == path else f"{old} -> {path}"
         header = f"{file['status']} {label}\n"
-        raw, patch, missing = complete_hunks(raw)
+        sanitized = redact_patch(path, old, raw, yaml_head)
+        if sanitized is None:
+            gaps.add("Patch withheld: uncertain redaction")
+            result.uncertain += 1
+            continue
+        result.masked_rows += sum(
+            row != original and "[REDACTED]" in row
+            for original, row in zip(raw.split("\n"), sanitized.split("\n"), strict=True)
+        )
+        raw, patch, missing = complete_hunks(raw, sanitized)
         lines, changes = changed_lines(raw)
         incomplete = missing or changes != file["changes"]
         if incomplete:
@@ -324,9 +289,10 @@ def extra_context(get, pr, locations):
         ):
             continue
         source = read_source(get, path, pr["head"]["sha"])
-        if source and not KEY.search(source):
+        safe = safe_source(path, source)
+        if safe:
             start = max(0, min(lines) - 11)
-            excerpt = "\n".join(redact(source).splitlines()[start : start + 22])
+            excerpt = "\n".join(safe.splitlines()[start : start + 22])
             result[f"{path} from L{start + 1}"] = excerpt[:2000]
     return result
 

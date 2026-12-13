@@ -3,7 +3,8 @@
 import re
 from urllib.request import Request
 
-from .context import KEY, PRIVATE, read_source, redact
+from .context import read_source
+from .redaction import UnsafeYaml, private_path, safe_source, yaml_tree
 from .tickets import UNAVAILABLE, size
 
 PATH = r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml"
@@ -12,23 +13,24 @@ LOCAL = re.compile(rf"\./({PATH})")
 
 
 def calls(source, notes):
-    # BaseLoader only constructs strings, lists and mappings, including for tagged scalars.
-    try:
-        import yaml
-    except ImportError:
-        notes.add("Workflow parser unavailable")
-        return
-
-    if not source or len(source) > 200_000 or KEY.search(source):
+    if not source:
         notes.add("Workflow caller unavailable")
         return
     try:
-        jobs = yaml.load(source, Loader=yaml.BaseLoader)["jobs"]
-        for job in jobs.values():
-            if isinstance(job, dict) and isinstance(job.get("uses"), str):
-                yield job["uses"]
-    except (yaml.YAMLError, RecursionError, TypeError, KeyError, AttributeError):
+        root = yaml_tree(source)
+    except UnsafeYaml:
         notes.add("Workflow caller unreadable")
+        return
+    if root is None or root.id != "mapping":
+        notes.add("Workflow caller unreadable")
+        return
+    for key, jobs in root.value:
+        if key.value == "jobs" and jobs.id == "mapping":
+            for _, job in jobs.value:
+                if job.id == "mapping":
+                    for name, value in job.value:
+                        if name.value == "uses" and value.id == "scalar":
+                            yield value.value
 
 
 def resolve(ref, repo, head, allowed):
@@ -45,19 +47,19 @@ def resolve(ref, repo, head, allowed):
             return None
     else:
         return None
-    if PRIVATE.search(path) or redact(path) != path or redact(owner) != owner:
+    if private_path(path) or private_path(owner):
         return None
     return owner, path, sha.lower()
 
 
 def excerpt(source, label, budget, notes):
-    if not source or KEY.search(source) or "\x00" in source:
+    source = safe_source(label, source)
+    if not source:
         notes.add("Reusable workflow unavailable")
         return None
     item = dict(kind="workflow", path=label, start=1, text="")
     # Prefer complete files. For long workflows keep a contiguous, line-numbered
     # window around the permissions/concurrency and job declarations.
-    source = redact(source)
     lines = source.splitlines()
     if size(dict(item, text=source)) > budget:
         notes.add("Reusable workflow truncated")
@@ -93,12 +95,7 @@ def workflows(get, read_json, pr, files, allowlist, limit, chars, notes):
     reads = 0
     for file in files:
         path = file["filename"]
-        if (
-            file.get("status") == "removed"
-            or not re.fullmatch(PATH, path)
-            or PRIVATE.search(path)
-            or redact(path) != path
-        ):
+        if file.get("status") == "removed" or not re.fullmatch(PATH, path) or private_path(path):
             continue
         if reads >= limit:
             notes.add("Workflow read limit reached")

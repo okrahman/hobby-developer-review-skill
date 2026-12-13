@@ -17,10 +17,11 @@ from .budget import InputBudget
 from .context import (
     extra_context,
     instructions,
-    redact,
+    read_source,
     select,
 )
 from .diagnostics import ReviewFailure, deprecation, parse_chat, provider_error, warn
+from .redaction import redact
 from .supplement import CATEGORIES, CONTRACT, collect
 from .tickets import LINEAR_GRAPHQL, TICKET
 
@@ -356,7 +357,17 @@ def analyze(get, pr, config):
             config["REVIEW_MODE"],
             str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
         )
-        budget = select(*selection)
+        # Only changed YAML fragments with missing context need a pinned head read.
+        # Cache failures too, so re-selection for token limits cannot double the reads.
+        snapshots = {}
+
+        def yaml_head(path):
+            if path not in snapshots and len(snapshots) < 12:
+                source = read_source(get, path, pr["head"]["sha"])
+                snapshots[path] = source if len(source) <= 200_000 else ""
+            return snapshots.get(path, "")
+
+        budget = select(*selection, yaml_head=yaml_head)
         mode, gaps = budget.mode, budget.gaps
         category = "UNKNOWN_ERROR"
         if not budget.patches:
@@ -383,7 +394,7 @@ def analyze(get, pr, config):
             extra,
             checks,
             supplement,
-            lambda remaining: select(*selection, patch_bytes=remaining),
+            lambda remaining: select(*selection, patch_bytes=remaining, yaml_head=yaml_head),
         )
         gaps = budget.gaps
         if supplement:

@@ -96,6 +96,11 @@ and raw logs. Keep vulnerability details out of public issues and PRs.
 
 ## Evidence limits and review costs
 
-The hosted reviewer treats both sides of a patch separately when masking multiline credentials. YAML block scalars can include indentation, chomping indicators and comments. Redaction is best effort, especially where a diff lacks the declaration. Keep credentials out of source files. Sensitive omissions appear as counts. Non-sensitive excluded paths, sampled check names, validated same-repository GitHub links and selected configured test commands may appear in the comment and summary. Workflow text is untrusted. The reviewer neither runs those commands nor reads CI logs.
+The shared redaction module maps YAML scalar and collection values to source spans before excerpting. PyYAML composes nodes without constructing application objects. The parser rejects aliases, multiple documents, more than 200,000 characters, more than 20,000 nodes or nesting beyond 64 levels. Missing parser support, malformed YAML and ambiguous spans cause omission. Optional evidence omissions are reported separately from gaps in changed files.
+
+The reviewer treats both diff sides separately. For changed YAML with missing context it may make up to 12 additional contents reads pinned to the head SHA. It reconstructs the old side using the patch and checks that the new side matches the snapshot. These reads require no new permissions. Comment labels do not arm continuation masking. Redaction is best effort, especially where a diff lacks the declaration. Keep credentials out of source files. Sensitive omissions appear as counts. Non-sensitive excluded paths, sampled check names, validated same-repository GitHub links and selected configured test commands may appear in the comment and summary. Workflow text is untrusted. The reviewer neither runs those commands nor reads CI logs.
 
 An optional input budget estimates the full message contents locally. It never sends code to a separate tokenizer service. The output reserve is planning headroom only. Use provider-side controls for actual spending limits. Preview skips inference and comment publication while retaining enabled evidence reads.
+
+
+Automatic caller and analysis groups use separate prefixes plus repository, caller workflow ref and PR number. Different callers can run independently and can each incur inference costs. Manual runs and retries use run and attempt IDs. Publication continues to share one queue per repository and PR, with revision and replay checks before writing.

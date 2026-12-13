@@ -75,7 +75,8 @@ concurrency:
   group: >-
     hobby-review-${{ github.repository }}-${{
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
-      github.event.pull_request.number || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+      format('{0}-{1}', github.workflow_ref, github.event.pull_request.number) ||
+      format('run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:

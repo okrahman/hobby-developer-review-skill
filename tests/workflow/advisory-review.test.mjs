@@ -185,3 +185,70 @@ test('manual review accepts only the full ref of the default branch', () => {
     }
   }
 });
+
+function groupKey(group, github) {
+  return group.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, expression) =>
+    evaluate(expression, { github, inputs: {} }));
+}
+
+const loadWorkflow = path => parse(readFileSync(new URL('../../' + path, import.meta.url), 'utf8'));
+const shared = loadWorkflow('.github/workflows/review.yml');
+const callers = ['pr-review', 'pr-review-linear', 'pr-review-github', 'pr-review-restricted']
+  .map(name => [name, loadWorkflow(`examples/${name}.yml`)]);
+function runContext(name, overrides = {}) {
+  const github = githubContext();
+  github.event.pull_request.number = 7;
+  return {
+    ...github, workflow: 'Review PR', event_name: 'pull_request',
+    workflow_ref: `${repository}/.github/workflows/${name}.yml@refs/pull/7/merge`,
+    run_id: '501', run_attempt: '1', ...overrides,
+  };
+}
+
+test('same display names isolate callers and analysis while all publications share one queue', () => {
+  const groups = new Set();
+  const publish = shared.jobs.publish.concurrency;
+  for (const [name, caller] of callers) {
+    const github = runContext(name);
+    for (const scope of [caller, shared]) {
+      const {group, 'cancel-in-progress': cancel} = scope.concurrency;
+      const key = groupKey(group, github);
+      assert.equal(groupKey(group, {...github, run_id: '502'}), key);
+      assert.equal(evaluate(cancel, {github}), 'true');
+      groups.add(key);
+    }
+    assert.equal(groupKey(publish.group, github), `hobby-publish-${repository}-7`);
+  }
+  assert.equal(groups.size, 2 * callers.length);
+  assert.equal(publish.queue, 'max');
+});
+
+test('an ineligible restricted caller cannot cancel the unrestricted review', () => {
+  const [basic, unrestricted] = callers[0];
+  const [name, restricted] = callers.at(-1);
+  const github = runContext(name);
+  assert.equal(evaluate(restricted.jobs.review.if, {
+    github, vars: { REVIEW_ALLOWED_ACTORS: JSON.stringify([outsider]) },
+  }), 'false');
+  assert.equal(evaluate(unrestricted.jobs.review.if, { github: runContext(basic) }), 'true');
+  assert.notEqual(groupKey(restricted.concurrency.group, github),
+    groupKey(unrestricted.concurrency.group, runContext(basic)));
+});
+
+test('manual and retried runs are isolated by run and attempt', () => {
+  for (const [name, caller] of callers) {
+    for (const scope of [caller, shared]) {
+      const {group, 'cancel-in-progress': cancel} = scope.concurrency;
+      const keys = new Set([groupKey(group, runContext(name))]);
+      for (const options of [
+        {event_name: 'workflow_dispatch'}, {event_name: 'workflow_dispatch', run_id: '502'},
+        {run_attempt: '2'}, {run_attempt: '3'},
+      ]) {
+        const github = runContext(name, options);
+        assert.equal(evaluate(cancel, {github}), 'false');
+        keys.add(groupKey(group, github));
+      }
+      assert.equal(keys.size, 5);
+    }
+  }
+});
