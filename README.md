@@ -130,9 +130,11 @@ Edit the canonical checkout. The full offline suite requires Python’s `cryptog
 3. Open a ready PR from a branch in the same repository, or mark a draft ready. Expect one advisory summary comment. The workflow never approves a PR or merges changes.
 4. To refresh the comment after pushing fixes, use **Actions → Review PR → Run workflow** on the default branch and enter the PR number. This resolves the latest head. Reopening and pushing alone do not trigger reviews. The comment identifies the reviewed commit.
 
-The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. Examples target `@v2.2.0`. Until that tag is published, replace it in every workflow reference with the full reviewed commit SHA. Review changes before updating the pin. The workflow loads the skill from its own revision.
+The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. Examples target `@v2.3.0`. Until that tag is published, replace it in every workflow reference with the full reviewed commit SHA. Review changes before updating the pin. The workflow loads the skill from its own revision.
 
 ### Provider settings
+
+**Upgrade from v2.2.0.** The reliability release comes first. To opt into v2.3.0, update the workflow pin and keep your existing synchronous settings. For webhook completion, pin both workflows to the same revision.
 
 Choose one complete caller. Each uses a trusted HTTPS base URL including any version prefix, for example `https://api.openai.com/v1`. Omit the request path. Both endpoints must accept bearer authentication and return one review JSON object as text.
 
@@ -174,7 +176,7 @@ Use `auto`, `quick`, `risk`, `release` or `deep` for `review_mode`. Both attempt
 
 ### Upgrade from v2.0.0
 
-In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.0`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
+In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.3.0`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
 
 ```yaml
 with:
