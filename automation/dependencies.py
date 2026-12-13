@@ -30,22 +30,74 @@ def python_body(source):
         return []
 
 
+def module_uses(body):
+    """Collect bindings for a whole scope before attributing any load to an import."""
+    scopes = [(body, set(), set(), True)]
+    while scopes:
+        pending, inherited, bound, module = scopes.pop()
+        pending = list(pending)
+        loads, nested = [], []
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                if not isinstance(node, ast.Lambda):
+                    bound.add(node.name)
+                    pending.extend(node.decorator_list)
+                # Defaults are evaluated in the enclosing scope.
+                args = node.args
+                pending.extend(args.defaults)
+                pending.extend(value for value in args.kw_defaults if value is not None)
+                params = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)}
+                nested.append(([node.body] if isinstance(node, ast.Lambda) else node.body, params))
+                continue
+            if isinstance(node, ast.ClassDef):
+                bound.add(node.name)
+                pending.extend(node.decorator_list + node.bases + node.keywords)
+                nested.append((node.body, set()))
+                continue
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                # Only the outermost iterable is evaluated outside the comprehension.
+                pending.append(node.generators[0].iter)
+                inner = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+                for index, generator in enumerate(node.generators):
+                    inner.extend([generator.target, *generator.ifs])
+                    if index:
+                        inner.append(generator.iter)
+                nested.append((inner, set()))
+                continue
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if not module:
+                    bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+                continue
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load):
+                    loads.append((node.id, node))
+                else:
+                    bound.add(node.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                loads.append((node.value.id, node))
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                bound.add(node.name)
+            pending.extend(ast.iter_child_nodes(node))
+        hidden = inherited | bound if bound else inherited
+        for name, node in loads:
+            if name not in hidden:
+                yield name, node
+        scopes.extend((children, hidden, params, False) for children, params in nested)
+
+
 def python_imports(path, source, changed):
     body = python_body(source)
     uses = {}
     attrs = defaultdict(dict)
-    for node in body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            continue
-        for part in ast.walk(node):
-            if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load):
-                uses.setdefault(part.id, part.lineno)
-                if part.lineno in changed:
-                    uses[part.id] = part.lineno
-            elif isinstance(part, ast.Attribute) and isinstance(part.value, ast.Name):
-                attrs[part.value.id].setdefault(part.attr, part.lineno)
-                if part.lineno in changed:
-                    attrs[part.value.id][part.attr] = part.lineno
+    for name, part in module_uses(body):
+        table, key = (attrs[name], part.attr) if isinstance(part, ast.Attribute) else (uses, name)
+        prior = table.get(key)
+        if prior is None or (part.lineno not in changed, part.lineno) < (
+            prior not in changed,
+            prior,
+        ):
+            table[key] = part.lineno
     for node in body:
         if not isinstance(node, (ast.ImportFrom, ast.Import)):
             continue
@@ -122,6 +174,63 @@ def references(sources, head_paths, *, ambiguous=None):
     return result
 
 
+def js_code_lines(source):
+    """Mask comments and strings without changing offsets. Decline uncertain input."""
+    if len(source) > 200_000:
+        return []
+    state = None
+    masked = list(source)
+    i = 0
+    while i < len(source):
+        ch = source[i]
+        pair = source[i : i + 2]
+        if ch in "\r\n\u2028\u2029":
+            if state == "//":
+                state = None
+            elif state in ("'", '"'):
+                return []
+            i += 1
+            continue
+        if state is None:
+            if pair in ("//", "/*"):
+                state = pair
+                masked[i : i + 2] = "  "
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                state = ch
+            elif ch == "/":
+                # Division and regular expressions need more grammar to distinguish.
+                return []
+            else:
+                i += 1
+                continue
+        elif state == "/*":
+            if pair == "*/":
+                state = None
+                masked[i : i + 2] = "  "
+                i += 2
+                continue
+        elif state != "//":
+            if ch == "\\":
+                masked[i] = " "
+                i += 1
+                if i < len(source):
+                    if source.startswith("\r\n", i):
+                        i += 1
+                    elif source[i] not in "\r\n":
+                        masked[i] = " "
+                i += 1
+                continue
+            if state == "`" and pair == "${":
+                return []
+            if ch == state:
+                state = None
+        masked[i] = " "
+        i += 1
+    return "".join(masked).splitlines() if state in (None, "//") else []
+
+
 def definitions(path, source, names):
     """Return unique declaration spans, never source text or parser diagnostics."""
     found = {}
@@ -135,7 +244,7 @@ def definitions(path, source, names):
                     if isinstance(target, ast.Name):
                         found.setdefault(target.id, []).append((node.lineno - 1, node.end_lineno))
     else:
-        for start, line in enumerate(source.splitlines()):
+        for start, line in enumerate(js_code_lines(source)):
             if match := DECLARATION.match(line):
                 key = "default" if match[1] else match[2]
                 found.setdefault(key, []).append((start, start + 50))

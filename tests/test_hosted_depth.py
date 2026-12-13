@@ -392,3 +392,97 @@ jobs:
           node --test
 """
         self.assertEqual(workflows.run_commands(workflow), ["pytest"])
+
+    def test_js_declarations_inside_comments_and_literals(self):
+        fake = "export function run() {}"
+        for source_text in (
+            "/*\n" + fake + "\n*/",
+            "// " + fake,
+            "const example = `escaped \\`\n" + fake + "\n`",
+            "const example = 'continued\\\n" + fake + "\\\n'",
+            'const example = "continued\\\n' + fake + '\\\n"',
+            "const example = `${nested(`\n" + fake + "\n`)}`",
+            "/* unfinished\n" + fake,
+        ):
+            with self.subTest(source=source_text):
+                self.assertFalse(dependencies.definitions("lib.ts", source_text, ["run"]))
+
+    def test_js_real_exports_keep_original_line_numbers(self):
+        text = """/* export function hidden() {}
+export function run() {}
+*/
+const msg = `
+export type Config = number
+`
+export function run() {}
+export class Task {}
+export const count = 1
+export type Config = string"""
+        for ext in ("ts", "js"):
+            spans = dependencies.definitions("lib." + ext, text, ["run", "Task", "count", "Config"])
+            self.assertEqual([start for start, _ in spans], [6, 7, 8, 9])
+
+    def test_ambiguous_js_falls_back_to_approximate_context(self):
+        main = "import {run} from './lib'\nrun()"
+        entry = dict(type="blob", mode="100644", path="lib.js", size=100)
+        fetch = Mock(
+            side_effect=[
+                dict(truncated=False, tree=[entry]),
+                source("const doc = `\nexport function run() {}"),
+            ]
+        )
+        items = discovery.discover(
+            fetch, PR, [file("app.js")], [main], {}, 2, 6000, set(), sources={"app.js": (main, {2})}
+        )
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0].get("direct"))
+
+    def test_shadowed_python_calls_do_not_resolve_to_module_import(self):
+        for local in (
+            "def f(run): return run()",
+            "def f():\n    run = callback\n    return run()",
+            "def f():\n    from other import run\n    return run()",
+            "def f():\n    def run(): pass\n    return run()",
+            "def f(run):\n    def nested(): return run()",
+            "callbacks = [run() for run in functions]",
+            "cb = lambda run: run()",
+        ):
+            with self.subTest(local=local):
+                text = "from lib import start as run\n" + local
+                self.assertFalse(dependencies.references({"app.py": (text, {2, 3, 4})}, {"lib.py"}))
+
+    def test_python_module_alias_and_unshadowed_closures(self):
+        text = "import lib as api\ndef f(api): return api.wrong()\ndef g():\n    def inner(): return api.right()"
+        refs = dependencies.references({"app.py": (text, {2, 4})}, {"lib.py"})
+        self.assertEqual(list(refs["lib.py"]), ["right"])
+        text = "from lib import run\ndef f():\n    def inner(): return run()"
+        self.assertIn("lib.py", dependencies.references({"app.py": (text, {3})}, {"lib.py"}))
+
+    def test_powershell_block_comments_are_not_commands(self):
+        for shell in ("pwsh", "PowerShell"):
+            workflow = f"""defaults:
+  run:
+    shell: {shell}
+jobs:
+  win:
+    steps:
+      - run: |
+          <#
+          npm test
+          #>
+      - run: pytest
+  other:
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - shell: {shell}
+        run: |
+          <#
+          node --test
+          #>
+      - run: go test
+"""
+            with self.subTest(shell=shell):
+                self.assertEqual(workflows.run_commands(workflow), ["pytest", "go test"])

@@ -188,6 +188,12 @@ def run_commands(source):
                     or effective.value.lower() not in {"sh", "bash", "pwsh", "powershell", "cmd"}
                 ):
                     continue
+                if (
+                    effective is not None
+                    and effective.value.lower() in {"pwsh", "powershell"}
+                    and ("<#" in run.value or "#>" in run.value)
+                ):
+                    continue
                 # A cmd caret can continue the previous command onto a test-looking line.
                 if (
                     effective is not None
