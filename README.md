@@ -56,6 +56,7 @@ Start with [budget preview](#preview-without-inference) to see which changes fit
 
 | Workflow input | Default | What it controls |
 |---|---:|---|
+| `expanded_context` | `true` | Include selected related source, test, documentation and workflow excerpts |
 | `adaptive_budgets` | `true` | Escalation by diff size and suggested response length |
 | `max_diff_chars` | `150000` | Redacted patch characters, including file headers |
 | `max_input_tokens` | `0` | A positive value enables estimation for the full input |
@@ -174,7 +175,7 @@ Edit the canonical checkout. The full offline suite uses PyYAML (Ubuntu package 
 3. Open a ready PR from a branch in the same repository, or mark a draft ready. Expect one advisory summary comment. The workflow never approves a PR or merges changes.
 4. To refresh the comment after pushing fixes, use **Actions → Review PR → Run workflow** on the default branch and enter the PR number. This resolves the latest head. Reopening and pushing alone do not trigger reviews. The comment identifies the reviewed commit.
 
-The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The examples target `@v2.2.0`. Before release, replace the tag with the full SHA of the reviewed implementation. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.2.0^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
+The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The examples target `@v2.2.1`. Before release, replace the tag with the full SHA of the reviewed implementation. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.2.1^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
 
 ### Reruns and restricted callers
 
@@ -223,15 +224,27 @@ For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **bef
 
 ## Context retrieval
 
-**New in v2.1.0.** Each option is off by default. The local agent can follow a caller or run a targeted test interactively. The workflow collects a limited snapshot before its single model request. It cannot ask for another file later.
+### Upgrading to v2.2.1
+
+**Expanded context is on by default.** When a caller upgrades from v2.2.0 and omits `expanded_context`, the model provider can receive redacted excerpts from unchanged files in the reviewed repository. This can increase input costs. Callers following `@advisory-stable` adopt the change at release. Callers pinned to v2.2.0 keep their current behavior.
+
+To disable related-file discovery, set this input on the reusable workflow job. This keeps the diff, base guidance, sampled head checks and smaller nearby code windows. GitHub issue and Linear retrieval remain separate opt-ins.
+
+```yaml
+with:
+  expanded_context: false
+```
+
+This repository uses `max_input_tokens: 80000` for a target of 72,000 estimated input tokens after the margin. Downstream callers still default to character limits alone. Use [preview](#preview-without-inference) to compare the evidence and input estimate before a live review.
 
 | Copy one complete caller example | What it adds to the usual diff, head checks, nearby code, and base guidance |
 |---|---|
-| [Basic](examples/pr-review.yml) | No additional sources |
-| [GitHub](examples/pr-review-github.yml) | Same-repository issues and related code |
-| [GitHub + Linear](examples/pr-review-linear.yml) | Both issue sources and related code |
+| [Basic](examples/pr-review.yml) | Related code, tests, documentation and local reusable workflows |
+| [Restricted](examples/pr-review-restricted.yml) | Basic context with an actor allowlist |
+| [GitHub](examples/pr-review-github.yml) | Basic context plus same-repository issues |
+| [GitHub + Linear](examples/pr-review-linear.yml) | Basic context plus both issue sources |
 
-### Reusable workflow evidence in v2.2.0
+### Reusable workflow evidence
 
 With `expanded_context: true`, changed GitHub Actions workflows are read from the reviewed head. Direct job-level `uses` calls to local workflows resolve at that SHA. External reads are off by default. To allow specific public repositories, add the following to your caller.
 
@@ -247,7 +260,7 @@ Caller and target reads share the extra file budget below, including failed read
 
 ### Upgrade from v2.0.0
 
-In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.0`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
+In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.1`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
 
 ```yaml
 with:
@@ -264,7 +277,7 @@ secrets:
 
 - **GitHub Issues** uses the caller's built-in token. [Link an issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue) in the sidebar, or include `Fixes #42`, `#42`, or a same-repository issue URL in the PR title or body. The reviewer checks up to 20 native closing links. Other repositories and PR records are excluded.
 - **Linear** requires a [personal API key](https://linear.app/docs/api-and-webhooks) restricted to Read and the relevant teams. Save it as the caller's `LINEAR_API_KEY` secret. Replace the team keys with your comma-separated allowlist. A branch like `feature/her-42-retry`, an ID in the PR title or body, or a Linear issue URL can select a ticket. Only matching IDs are queried at Linear's API. There are no issue writes, attachment downloads, or ticket comment lookups.
-- **Expanded code** uses one bounded head tree and targeted file reads to find likely callers, imports, tests, and README or runbook excerpts. Dynamic registrations, large trees, and unrelated filenames can hide consumers. Base-branch AGENTS.md remains the source of project guidance.
+- **Expanded code** follows one level of imports against the reviewed head. It uses Python syntax trees and simple relative JavaScript and TypeScript imports to find referenced declarations. Other languages rely on filename and symbol matches. Ambiguous targets, dynamic loading, package aliases and truncated trees can leave gaps. The reviewer reads selected definitions and surrounding lines without executing the code. Base-branch AGENTS.md remains the source of project guidance.
 
 ### How to write reviewable requirements
 
@@ -292,7 +305,7 @@ A review might include these rows.
 > | Criterion 1 | Missing | export.py:44 |
 > | Criterion 2 | Unverified | — |
 
-Satisfied, partial, and missing assessments require an added line or a line in a supplied related code or test excerpt. Missing or invalid evidence in a completed review yields Unverified. When no usable model review was returned, criteria are marked Not assessed. The host checks the location. A human should still confirm the interpretation. Criteria needing follow-up prevent CLEAR. Demonstrated findings take precedence. An unavailable optional lookup alone is a context note. A material gap warrants INCOMPLETE.
+Satisfied, partial, and missing assessments require an added line or a line in a supplied related code or test excerpt. Missing or invalid evidence in a completed review yields Unverified. When no usable model review was returned, criteria are marked Not assessed. The host checks the location. A human should still confirm the interpretation. Criteria needing follow-up prevent CLEAR. Demonstrated findings take precedence. An unavailable optional lookup alone is a context note. Material gaps prevent `CLEAR`. The model must explain which behavior remains uncertain and how that could affect the verdict. Informational limitations such as missing background docs appear separately. A configured command remains unverified. The reviewer skips command claims for Python, custom or unresolved step shells, including inherited defaults.
 
 **Private input.** The configured model provider receives selected titles, descriptions, requirements, and extra source excerpts. Enable this only where sharing that data is appropriate. Redaction is best effort. A PR author can select any allowed ticket by referencing its ID. Use narrowly scoped keys. Linear criteria are numbered in source order. When Linear data reaches the model, public findings use fixed categories and checked code locations in place of free-form model text. The Actions summary reports counts and limits without private text. Review locally for detailed follow-up.
 
@@ -304,14 +317,18 @@ The Actions summary counts masked diff rows and uncertain patches. Comment-only 
 
 ### Additional context budgets
 
-| Mode | Total tickets | Ticket characters | Extra code, workflow and doc characters | Extra file reads |
-|---|---:|---:|---:|---:|
-| Quick | 1 | 2,000 | 4,000 | 2 |
-| Risk | 2 | 5,000 | 12,000 | 5 |
-| Release | 3 | 10,000 | 24,000 | 8 |
-| Deep | 5 | 15,000 | 40,000 | 12 |
+| Mode | Total tickets | Ticket characters | Extra code, workflow and doc characters | Extra file reads | Source excerpts | Test excerpts |
+|---|---:|---:|---:|---:|---:|---:|
+| Quick | 1 | 2,000 | 6,000 | 2 | 1 | 1 |
+| Risk | 2 | 5,000 | 15,000 | 5 | 3 | 2 |
+| Release | 3 | 10,000 | 25,000 | 8 | 5 | 3 |
+| Deep | 5 | 15,000 | 40,000 | 12 | 8 | 4 |
 
 Ticket sources alternate when both qualify. Explicit GitHub references lead. With one slot, an explicit Linear reference outranks a native-only link. Selected tickets split the text budget and contribute up to 12 explicit criteria each. Unavailable or shortened evidence is flagged. Extra file reads include unsuccessful candidates.
+
+The table covers related evidence. Nearby code has a separate allowance of six changed source files, up to 50 lines and 4,000 characters per window, with 20,000 characters total. Disabling expanded context reduces these limits to three files, 22 lines, 2,000 characters per window and 6,000 total. Direct definitions and tests take priority over lower-ranked related excerpts when input space runs short.
+
+Optional discovery stops starting requests after 60 seconds. An in-flight request can finish. The review continues with the evidence collected. The Actions summary reports retrieval, discovery, model and total analysis times, reads, retained excerpts and budget reductions. Preview skips the model and reports selection only. The eight-minute analysis and three-minute publication timeouts are unchanged.
 
 Additional evidence contributes to the [full input estimate](#how-the-budgets-interact). Check the job summary for provider-reported usage when available.
 

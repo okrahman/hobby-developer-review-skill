@@ -388,7 +388,7 @@ class ReportingTests(unittest.TestCase):
 
     def test_disabled_isolation(self):
         with patch("automation.review.request", return_value=completion()) as send:
-            review.analyze(get, LINKS, CONFIG)
+            review.analyze(get, LINKS, dict(CONFIG, EXPANDED_CONTEXT="false"))
         send.assert_called_once()
         self.assertNotIn("ABC-13", str(send.call_args))
         self.assertNotIn("supplement", send.call_args.args[2]["messages"][1]["content"])

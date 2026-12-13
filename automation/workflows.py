@@ -159,20 +159,34 @@ def mapping(node):
     return fields
 
 
+def default_shell(fields, inherited=None):
+    defaults = mapping(fields.get("defaults"))
+    return mapping(defaults.get("run")).get("shell", inherited)
+
+
 def run_commands(source):
     """Extract simple commands only from complete, redacted workflow documents."""
     commands = []
     try:
-        jobs = mapping(yaml_tree(source)).get("jobs")
+        root = mapping(yaml_tree(source))
+        shell = default_shell(root)
+        jobs = root.get("jobs")
         for job in mapping(jobs).values():
             fields = mapping(job)
             steps = fields.get("steps")
             if "uses" in fields or steps is None or steps.id != "sequence":
                 continue
+            job_shell = default_shell(fields, shell)
             for step in steps.value:
                 fields = mapping(step)
                 run = fields.get("run")
                 if "uses" in fields or run is None or run.id != "scalar":
+                    continue
+                effective = fields.get("shell", job_shell)
+                if effective is not None and (
+                    effective.id != "scalar"
+                    or effective.value.lower() not in {"sh", "bash", "pwsh", "powershell", "cmd"}
+                ):
                     continue
                 # Avoid treating quoted text or a here-document as a separate command.
                 if any(mark in run.value for mark in ("<<", "'", '"', "\\", "`")):

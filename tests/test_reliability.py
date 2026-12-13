@@ -138,7 +138,7 @@ class WorkflowContext(unittest.TestCase):
         )
         self.assertIn("Reusable workflow truncated", self.notes)
 
-    def test_expanded_opt_in_and_summary(self):
+    def test_expanded_opt_out_and_summary(self):
         def fetch(path):
             if "/files?" in path:
                 return [file(CALLER)]
@@ -153,9 +153,9 @@ class WorkflowContext(unittest.TestCase):
             patch("automation.review.read_json", return_value=source("jobs: {}")) as public,
             patch("automation.review.request", return_value=completion()) as send,
         ):
-            review.analyze(fetch, PR, cfg)
+            review.analyze(fetch, PR, dict(cfg, EXPANDED_CONTEXT="false"))
             public.assert_not_called()
-            body = review.analyze(fetch, PR, dict(cfg, EXPANDED_CONTEXT="true"))
+            body = review.analyze(fetch, PR, cfg)
             public.assert_called_once()
             self.assertIn("Reusable workflows: 1", body)
             self.assertIn(REMOTE, send.call_args.args[2]["messages"][1]["content"])
@@ -343,12 +343,14 @@ class Publishing(unittest.TestCase):
 
         reusable = load(ROOT / ".github/workflows/review.yml")
         contract = reusable["on"]["workflow_call"]
+        self.assertEqual(contract["inputs"]["expanded_context"]["default"], "true")
         groups = reusable["jobs"]["publish"]["concurrency"]
         self.assertEqual(groups["queue"], "max")
         for path in (ROOT / "examples").glob("*.yml"):
             caller = load(path)
             job = caller["jobs"]["review"]
-            self.assertTrue(job["uses"].endswith("@v2.2.0"))
+            self.assertEqual(job["with"]["expanded_context"], "true")
+            self.assertTrue(job["uses"].endswith("@v2.2.1"))
             for key, field in (("inputs", "with"), ("secrets", "secrets")):
                 self.assertLessEqual(job[field].keys(), contract[key].keys())
                 for name, spec in contract[key].items():

@@ -22,7 +22,7 @@ from .context import (
 )
 from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
 from .redaction import redact
-from .supplement import CATEGORIES, CONTRACT, collect
+from .supplement import CATEGORIES, CONTRACT, collect, expanded_context
 from .tickets import LINEAR_GRAPHQL, TICKET
 from .workflows import configured_commands
 
@@ -242,6 +242,9 @@ def render(
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
         raise ValueError("invalid review")
+    limitations = result.get("limitations", [])
+    if not isinstance(limitations, list) or not all(isinstance(item, str) for item in limitations):
+        raise ValueError("invalid limitations")
     missing = list(gaps)
     private = supplement and supplement.private
     if private and result["gaps"]:
@@ -295,6 +298,11 @@ def render(
         parts.append("No actionable defects found in the supplied changes.")
     if missing:
         parts.append("**Coverage** — " + " · ".join(missing))
+    if limitations:
+        note = "Optional evidence limited." if private else " · ".join(map(clean, limitations))
+        parts.append("**Informational limitations** — " + note)
+    if assessed:
+        summary(f"- Material gaps: {len(missing)} · Informational limitations: {len(limitations)}")
     if coverage:
         parts.append(coverage)
     parts.append(ci_report(checks))
@@ -322,6 +330,30 @@ def coverage_report(budget, private, commands=()):
     return "  \n".join(details + rows)
 
 
+class DiscoveryWindow:
+    """Soft deadline shared by optional reads. In-flight requests keep their own timeouts."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.expired = False
+        self.reads = 0
+        self.files = 0
+
+    def guard(self, request, *, external_file=False):
+        def fetch(*args, **kwargs):
+            if time.monotonic() - self.started >= 60:
+                self.expired = True
+                raise TimeoutError
+            self.reads += 1
+            if external_file or (
+                args and isinstance(args[0], str) and args[0].startswith("/contents/")
+            ):
+                self.files += 1
+            return request(*args, **kwargs)
+
+        return fetch
+
+
 def analyze(get, pr, config):
     started = time.monotonic()
     preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
@@ -330,6 +362,7 @@ def analyze(get, pr, config):
     category = "UNKNOWN_ERROR"
     try:
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
+        summary(f"- Diff retrieval: {time.monotonic() - started:.1f}s")
         category = "CONFIGURATION_ERROR"
         limits = InputBudget.load(config)
         selection = (
@@ -357,9 +390,38 @@ def analyze(get, pr, config):
             coverage = coverage_report(budget, False)
             raise ReviewFailure("NO_USABLE_PATCH")
         checks = checks_for(get, pr["head"]["sha"], config["GITHUB_REPOSITORY"])
-        extra = extra_context(get, pr, budget.locations)
+        window = DiscoveryWindow()
+        optional_get = window.guard(get)
+        sources = {}
+        extra = extra_context(
+            optional_get, pr, budget.locations, expanded=expanded_context(config), sources=sources
+        )
+        nearby_count = sum(" from L" in key for key in extra)
+        nearby_reads = window.files
         supplement = collect(
-            get, request, config, pr, mode, files, budget.patches, extra, summary, read_json
+            optional_get,
+            window.guard(request),
+            config,
+            pr,
+            mode,
+            files,
+            budget.patches,
+            extra,
+            summary,
+            window.guard(read_json, external_file=True),
+            sources=sources,
+        )
+        if supplement and supplement.stats:
+            # A deadline can suppress reserved reads before any request starts.
+            supplement.stats["reads"] = window.files - nearby_reads
+        if window.expired:
+            note = "Optional context discovery reached 60 seconds"
+            if supplement:
+                supplement.notes.add(note)
+            else:
+                summary("- " + note)
+        summary(
+            f"- Context discovery: {time.monotonic() - window.started:.1f}s · Optional requests: {window.reads}"
         )
         criteria = 0
         if supplement:
@@ -379,6 +441,10 @@ def analyze(get, pr, config):
             lambda remaining: select(*selection, patch_bytes=remaining, yaml_head=yaml_head),
         )
         gaps = budget.gaps
+        nearby = [value for key, value in extra.items() if " from L" in key]
+        summary(
+            f"- Nearby excerpts: {len(nearby)} · Characters: {sum(map(len, nearby)):,} · Trimmed: {nearby_count - len(nearby)}"
+        )
         if supplement:
             supplement.report(summary)
         budget.report(summary, criteria, preview, limits.output_limit)
@@ -388,10 +454,19 @@ def analyze(get, pr, config):
             extra.get("configured_test_commands_unverified", ()),
         )
         if preview:
+            summary(
+                f"- Material selection gaps: {len(gaps)} · Context notes: {len(supplement.notes) if supplement else 0}"
+            )
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
             return None
         category = "INVALID_REVIEW_SCHEMA"
-        result = provider(config, prompt, data, sum(map(len, budget.patches)), limits.output_limit)
+        inference = time.monotonic()
+        try:
+            result = provider(
+                config, prompt, data, sum(map(len, budget.patches)), limits.output_limit
+            )
+        finally:
+            summary(f"- Model request: {time.monotonic() - inference:.1f}s")
         coverage += "  \nInference requests: 1"
         decision, body = render(
             mode,

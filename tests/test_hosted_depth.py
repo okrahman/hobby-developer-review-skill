@@ -1,0 +1,308 @@
+"""Exercise discovery, input fitting and rendered evidence without live services."""
+
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+from test_review import CONFIG, EMPTY, HEAD, PR, completion, file, get
+from test_reliability import CALLER, source
+
+from automation import context, dependencies, discovery, review, tickets, workflows
+from automation.supplement import EXCERPTS, LIMITS, Supplement
+
+
+class HostedDepth(unittest.TestCase):
+    def test_windows_filter_before_counting_and_preserve_lines(self):
+        rows = [f"line {n}" for n in range(1, 181)]
+
+        def fetch(path):
+            return source("\n".join(rows)) if "AGENTS" not in path else get(path)
+
+        locations = {f"{n}.md": {1} for n in range(7)}
+        locations.update({f"{n}.py": {27, 30, 133} for n in range(8)})
+        for expanded, count, width in [(True, 6, 50), (False, 3, 22)]:
+            read = Mock(side_effect=fetch)
+            extra = context.extra_context(read, PR, locations, expanded=expanded)
+            self.assertEqual(read.call_count, 1 + count)
+            del extra["base_guidance_excerpt"]
+            self.assertEqual(len(extra), count * (2 if expanded else 1))
+            seen = set()
+            for key, value in extra.items():
+                name, start = key.split(" from L")
+                lines = value.splitlines()
+                self.assertEqual(lines[0], f"line {start}")
+                self.assertLessEqual(len(lines), width)
+                self.assertFalse(seen.intersection((name, line) for line in lines))
+                seen.update((name, line) for line in lines)
+
+    def test_default_discovers_head_definitions_once_and_never_sends_raw_cache(self):
+        main = "from .lib import first as run, second\nrun()\nsecond()"
+        lib = (
+            "from .other import cycle\npassword = 'never-display'\ndef first(): return cycle()\n"
+            + "\n" * 70
+            + "def second(): return 2"
+        )
+
+        def fetch(path):
+            if "/files?" in path:
+                return [dict(file("pkg/main.py"), patch="@@ -2 +2 @@\n-old()\n+run()")]
+            if "/git/trees/" in path:
+                self.assertIn(HEAD, path)
+                return dict(
+                    truncated=False,
+                    tree=[dict(type="blob", mode="100644", size=100, path="pkg/lib.py")],
+                )
+            if "/contents/pkg/" in path:
+                self.assertTrue(path.endswith("?ref=" + HEAD))
+                return source(main if "main.py" in path else lib)
+            return get(path)
+
+        for expanded in (None, "true", "false"):
+            read = Mock(side_effect=fetch)
+            cfg = dict(CONFIG, REVIEW_MODE="risk")
+            if expanded is not None:
+                cfg["EXPANDED_CONTEXT"] = expanded
+            with (
+                patch.object(review, "request", return_value=completion()) as send,
+                patch.object(review, "summary") as log,
+            ):
+                body = review.analyze(read, PR, cfg)
+            send.assert_called_once()
+            data = send.call_args.args[2]["messages"][1]["content"]
+            self.assertNotIn("never-display", data + body + str(log.call_args_list))
+            self.assertNotIn("other.py", str(read.call_args_list))
+            if expanded == "false":
+                self.assertNotIn("/git/trees/", str(read.call_args_list))
+                self.assertNotIn("supplement", data)
+                continue
+            self.assertEqual(str(read.call_args_list).count("/contents/pkg/lib.py"), 1)
+            items = json.loads(data)["context"]["supplement"]["related"]
+            self.assertEqual(len(items), 2)
+            self.assertIn("def first", items[0]["text"])
+            self.assertIn("def second", items[1]["text"])
+            self.assertIn("Included: 1", str(log.call_args_list))
+            self.assertIn("Model request:", str(log.call_args_list))
+
+    def test_relative_imports_ambiguity_and_cycles(self):
+        sources = {
+            "app/ui/main.ts": ("import { apply as run } from '../lib';\nrun()", {2}),
+            "app/widget.jsx": ("import Button from './button';\n<Button />", {2}),
+            "pkg/main.py": ("import pkg.worker as work\nwork.run()", {2}),
+        }
+        eligible = {"app/lib.ts", "app/button/index.jsx", "pkg/worker.py"}
+        refs = dependencies.references(sources, eligible)
+        self.assertEqual(set(refs), eligible)
+        self.assertEqual(
+            dependencies.definitions(
+                "app/lib.ts", "// hi\nexport function apply() {}", refs["app/lib.ts"]
+            ),
+            [(1, 51)],
+        )
+        self.assertTrue(
+            dependencies.definitions(
+                "app/button/index.jsx",
+                "export default function Button() {}",
+                refs["app/button/index.jsx"],
+            )
+        )
+        self.assertNotIn("app/lib.ts", dependencies.references(sources, eligible | {"app/lib.js"}))
+        for code in ["from .worker import *", "importlib.import_module('worker')", "def broken("]:
+            self.assertEqual(dependencies.references({"pkg/main.py": (code, {1})}, eligible), {})
+        self.assertEqual(
+            dependencies.definitions("worker.py", "def run(): pass\ndef run(): pass", ["run"]), []
+        )
+
+    def test_mode_caps_include_failed_reads_and_redaction(self):
+        def fetch(path):
+            if "/git/trees/" in path:
+                return dict(
+                    truncated=False,
+                    tree=[
+                        dict(type="blob", mode="100644", size=99, path=f"{prefix}{i}.py")
+                        for prefix in ("test_fmt", "fmt")
+                        for i in range(20)
+                    ],
+                )
+            if "fmt0.py" in path:
+                raise OSError()
+            if "fmt1.py" in path:
+                return source("-----BEGIN " + "PRIVATE KEY-----\nhidden")
+            return source("fmt()\n" * 200)
+
+        for mode, (_, _, chars, reads) in LIMITS.items():
+            read = Mock(side_effect=fetch)
+            stats = {}
+            items = discovery.discover(
+                read,
+                PR,
+                [file()],
+                ["fmt()"],
+                {},
+                reads,
+                chars,
+                set(),
+                caps=EXCERPTS[mode],
+                stats=stats,
+            )
+            self.assertLessEqual(tickets.size(items), chars)
+            self.assertLessEqual(read.call_count, reads + 1)
+            self.assertEqual(stats["reads"], read.call_count - 1)
+            self.assertNotIn("hidden", str(items))
+            self.assertLessEqual(sum(i["kind"] == "caller" for i in items), EXCERPTS[mode][0])
+            self.assertLessEqual(sum(i["kind"] == "test" for i in items), EXCERPTS[mode][1])
+
+    def test_tight_budget_drops_background_before_dependencies(self):
+        items = [
+            dict(kind="doc", path="README.md", start=1, text="x" * 3800),
+            dict(kind="test", path="test_lib.py", start=1, text="test()"),
+            dict(kind="dependency", path="lib.py", start=1, text="def run(): pass", direct=True),
+        ]
+
+        def mocked_discovery(*args, stats, **kwargs):
+            stats.update(reads=3, resolved=1)
+            return list(items)
+
+        def analyze(**config):
+            with (
+                patch("automation.supplement.discover", side_effect=mocked_discovery),
+                patch.object(review, "request", return_value=completion()) as send,
+                patch.object(review, "summary") as summary,
+            ):
+                review.analyze(get, PR, dict(CONFIG, REVIEW_MODE="risk", **config))
+            send.assert_called_once()
+            return send.call_args.args[2]["messages"], str(summary.call_args_list)
+
+        full, _ = analyze()
+        maximum = (sum(len(m["content"].encode()) for m in full) - 1800) * 10 // 27
+        reduced, report = analyze(MAX_INPUT_TOKENS=maximum)
+        payload = json.loads(reduced[1]["content"])
+        self.assertEqual(
+            [item["kind"] for item in payload["context"]["supplement"]["related"]],
+            ["dependency", "test"],
+        )
+        self.assertEqual(len(payload["patches"]), 1)
+        self.assertIn("Excerpts trimmed: 1", report)
+        self.assertIn("Docs: 0", report)
+
+    def test_no_external_or_ticket_requests_by_default(self):
+        remote = f"jobs:\n  build:\n    uses: other/tools/{CALLER}@{HEAD}"
+
+        def fetch(path):
+            if "/files?" in path:
+                return [file(CALLER)]
+            if CALLER in path:
+                return source(remote)
+            return get(path)
+
+        with (
+            patch.object(review, "request", return_value=completion()) as send,
+            patch.object(review, "read_json") as public,
+        ):
+            body = review.analyze(fetch, dict(PR, title="Fixes #42 and OMA-11"), CONFIG)
+        self.assertIn("Workflow reference excluded", body)
+        public.assert_not_called()
+        send.assert_called_once()
+        self.assertTrue(send.call_args.args[0].endswith("/chat/completions"))
+
+    def test_soft_deadline_preserves_available_evidence_and_preview(self):
+        for preview in (False, True):
+            now = [0]
+
+            def fetch(path):
+                if "/contents/fmt.py" in path:
+                    now[0] = 61
+                    return source("retained()")
+                self.assertNotIn("/git/trees/", path)
+                return get(path)
+
+            with (
+                patch("automation.review.time.monotonic", side_effect=lambda: now[0]),
+                patch.object(review, "request", return_value=completion()) as send,
+                patch.object(review, "summary") as summary,
+            ):
+                body = review.analyze(fetch, PR, dict(CONFIG, BUDGET_PREVIEW=preview))
+            self.assertIn("discovery reached 60 seconds", str(summary.call_args_list))
+            self.assertIn("Context discovery: 61.0s", str(summary.call_args_list))
+            if preview:
+                send.assert_not_called()
+                self.assertIsNone(body)
+            else:
+                send.assert_called_once()
+                self.assertIn("retained()", str(send.call_args))
+                self.assertIn("**CLEAR**", body)
+
+    def test_limitations_and_private_assessments(self):
+        result = dict(EMPTY, limitations=["Optional runbook missing"])
+        for gaps, expected in [([], "CLEAR"), (["Unverified retry behavior"], "INCOMPLETE")]:
+            verdict, body = review.render("risk", HEAD, dict(result, gaps=gaps), {}, [], None)
+            self.assertEqual(verdict, expected)
+            self.assertIn("Informational limitations", body)
+        extra = Supplement(
+            tickets=[dict(id="L1", criteria={"L1.1": "private"})],
+            related=[dict(path="lib.py", start=n, kind="dependency", text="code") for n in (5, 42)],
+        )
+        for line in [5, 42, 20]:
+            response = dict(
+                result, assessments=[dict(id="L1.1", status="Satisfied", path="lib.py", line=line)]
+            )
+            verdict, body = review.render("risk", HEAD, response, {}, [], None, extra)
+            self.assertEqual(verdict, "INCOMPLETE" if line == 20 else "CLEAR")
+            self.assertNotIn("runbook", body)
+        with self.assertRaises(ValueError):
+            review.render("risk", HEAD, dict(result, limitations="bad"), {}, [], None)
+
+    def test_shell_precedence_and_unsupported_interpreters(self):
+        workflow = """defaults:
+  run:
+    shell: python
+jobs:
+  python:
+    steps:
+      - run: |
+          import pytest
+          pytest
+      - shell: bash
+        run: npm test
+  shell:
+    defaults:
+      run:
+        shell: sh
+    steps:
+      - run: go test
+      - shell: python
+        run: pytest
+      - shell: custom {0}
+        run: cargo test
+      - shell: ${{ matrix.shell }}
+        run: node --test
+"""
+        self.assertEqual(workflows.run_commands(workflow), ["npm test", "go test"])
+
+    def test_truncated_patch_and_pinned_snapshot(self):
+        text = "jobs:\n  build:\n    steps:\n      - run: npm test"
+        added = dict(
+            file(CALLER),
+            status="added",
+            changes=5,
+            patch="@@ -0,0 +1,4 @@\n+" + text.replace("\n", "\n+"),
+        )
+        budget = context.select([added], 1, 10000)
+        self.assertTrue(budget.exclusions)
+        self.assertFalse(workflows.configured_commands(budget, None, {}))
+        modified = dict(
+            file(CALLER), patch="@@ -4 +4 @@\n-      - run: pytest\n+      - run: npm test"
+        )
+        reads = []
+
+        def fetch(path):
+            if "/files?" in path:
+                return [modified]
+            if CALLER in path:
+                reads.append(path)
+                return source(text)
+            return get(path)
+
+        with patch.object(review, "request", return_value=completion()):
+            body = review.analyze(fetch, PR, dict(CONFIG, EXPANDED_CONTEXT=False))
+        self.assertEqual(reads, [f"/contents/{CALLER}?ref={HEAD}"])
+        self.assertIn("Configured commands (execution unverified): `npm test`", body)

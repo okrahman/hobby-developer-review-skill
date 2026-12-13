@@ -46,6 +46,8 @@ def get(path):
         return PR
     if path.startswith("/pulls/7/files?"):
         return [file()]
+    if path.startswith("/git/trees/"):
+        return {"tree": [], "truncated": False}
     if "/check-runs" in path:
         return {
             "check_runs": [

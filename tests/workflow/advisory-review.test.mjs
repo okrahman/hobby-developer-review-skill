@@ -261,3 +261,9 @@ test('manual and retried runs are isolated by run and attempt', () => {
     }
   }
 });
+
+test('repository caller enables expanded evidence within its input budget', () => {
+  assert.equal(review.with.expanded_context, true);
+  assert.equal(review.with.max_input_tokens, 80000);
+  assert.equal(review.with.workflow_repository_allowlist, undefined);
+});

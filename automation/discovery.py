@@ -4,6 +4,7 @@ import re
 from pathlib import PurePosixPath
 
 from .context import priority, read_source
+from .dependencies import definitions, references
 from .redaction import private_path, safe_source
 from .tickets import UNAVAILABLE, size
 from .workflows import workflows
@@ -19,7 +20,21 @@ SKIP = re.compile(
 )
 
 
-def candidates(tree, changed, code, priority_paths):
+def eligible(entry, changed):
+    path = entry["path"]
+    return (
+        entry["type"] == "blob"
+        and entry["mode"] in ("100644", "100755")
+        and path not in changed
+        and 0 < entry["size"] <= 200_000
+        and len(path) <= 300
+        and path.isprintable()
+        and not SKIP.search(path)
+        and not private_path(path)
+    )
+
+
+def candidates(allowed, changed, code, priority_paths):
     modules = {PurePosixPath(path).stem.lower() for path in priority_paths[:32]}
     imports = {re.split(r"[./:]", item)[-1].lower() for item in IMPORT.findall(code)[:32]}
     imports.discard("")
@@ -27,19 +42,7 @@ def candidates(tree, changed, code, priority_paths):
     parents = {str(PurePosixPath(path).parent) for path in changed}
     terms = modules | imports | {s.lower() for s in symbols}
     ranked = []
-    for entry in tree[:20_000]:
-        path = entry["path"]
-        if (
-            entry["type"] != "blob"
-            or entry["mode"] not in ("100644", "100755")
-            or path in changed
-            or not 0 < entry["size"] <= 200_000
-            or SKIP.search(path)
-            or private_path(path)
-            or len(path) > 300
-            or not path.isprintable()
-        ):
-            continue
+    for path in allowed:
         file = PurePosixPath(path)
         stem = file.stem.lower()
         related = any(term and term in stem for term in terms)
@@ -50,6 +53,8 @@ def candidates(tree, changed, code, priority_paths):
             continue
         elif TEST.search(path):
             kind, score = "test", 10 if related else 2
+            if any(stem in (f"test_{mod}", f"{mod}.test", f"{mod}.spec") for mod in modules):
+                score = 12
         elif stem in imports:
             kind, score = "dependency", 9
         elif related or nearby or stem in ("main", "app", "worker", "routes", "handler"):
@@ -67,8 +72,26 @@ def candidates(tree, changed, code, priority_paths):
     return first + rest, symbols | modules
 
 
-def discover(get, pr, files, patches, nearby, limit, chars, notes, *, allowlist="", read_json=None):
+def discover(
+    get,
+    pr,
+    files,
+    patches,
+    nearby,
+    limit,
+    chars,
+    notes,
+    *,
+    allowlist="",
+    read_json=None,
+    sources=None,
+    caps=(8, 4),
+    stats=None,
+):
     excerpts, spent = workflows(get, read_json, pr, files, allowlist, limit, chars, notes)
+    if stats is None:
+        stats = {}
+    stats["reads"] = spent
     if spent == limit or size(excerpts) >= chars:
         return excerpts
     sha = pr["head"]["sha"]
@@ -79,42 +102,89 @@ def discover(get, pr, files, patches, nearby, limit, chars, notes, *, allowlist=
         changed = {f["filename"] for f in files}
         code = "\n".join(patches + [v for k, v in nearby.items() if k != "base_guidance_excerpt"])
         priority_paths = [f["filename"] for f in sorted(files, key=priority, reverse=True)]
-        ranked, symbols = candidates(listing["tree"], changed, code, priority_paths)
+        allowed = {e["path"] for e in listing["tree"][:20_000] if eligible(e, changed)}
+        ambiguous = set()
+        direct = references(sources or {}, allowed, ambiguous=ambiguous)
+        if ambiguous:
+            notes.add("Ambiguous dependency skipped")
+        stats["resolved"] = len(direct)
+        ranked, symbols = candidates(allowed - ambiguous, changed, code, priority_paths)
     except UNAVAILABLE:
         notes.add("Repository tree unavailable")
         return excerpts
-    if len(ranked) > limit - spent:
-        notes.add("Related file selection limited")
-    for _, path, kind in ranked[: limit - spent]:
+    # One request per path. A single file may provide several disjoint definitions.
+    queue = [(path, "test" if TEST.search(path) else "dependency") for path in direct]
+    queue.extend((path, kind) for _, path, kind in ranked if path not in direct)
+    remaining = dict(source=caps[0], test=caps[1])
+    for path, kind in queue:
+        group = "test" if kind == "test" else "source"
+        if kind != "doc" and not remaining[group]:
+            notes.add("Related file selection limited")
+            continue
+        if stats["reads"] >= limit:
+            notes.add("Related file selection limited")
+            break
+        if size(excerpts) >= chars - 2:
+            notes.add("Related context truncated")
+            break
+        stats["reads"] += 1
         source = read_source(get, path, sha)
-        safe = safe_source(path, source)
+        safe = safe_source(path, source) if len(source) <= 200_000 else None
         if not safe:
             notes.add("Related source unavailable")
             continue
         lines = safe.splitlines()
-        hit = next(
-            (n for n, line in enumerate(lines) if any(term in line for term in symbols)), None
-        )
-        if hit is None and kind == "caller":
-            continue
-        start = max(0, (hit or 0) - 5)
-        if start or len(lines) > 80:
-            notes.add("Related files excerpted")
-        item = {"path": path, "kind": kind, "start": start + 1, "text": ""}
-        remaining = chars - size(excerpts) - size(item) - 2
-        cap = min(4_000, remaining, chars // limit - size(item) - 2)
-        if cap <= 0:
-            notes.add("Related context truncated")
-            break
-        # Keep complete lines for verifiable source citations.
-        for line in lines[start : start + 80]:
-            cost = size(line)  # JSON quotes cost as much as the escaped newline.
-            if cost > cap:
-                notes.add("Related context truncated")
-                break
-            item["text"] += line + "\n"
-            cap -= cost
-        item["text"] = item["text"].rstrip("\n")
-        if item["text"].strip():
-            excerpts.append(item)
+        if path in direct:
+            spans = definitions(path, source, direct[path])
+            if not spans:
+                notes.add("Referenced definition unavailable")
+                continue
+        else:
+            hit = next(
+                (n for n, line in enumerate(lines) if any(term in line for term in symbols)), None
+            )
+            if hit is None and kind == "caller":
+                continue
+            start = max(0, (hit or 0) - 5)
+            spans = [(start, start + 80)]
+        used = set()
+        # Share scarce slots across modules when multiple targets are available.
+        if len(direct) > 1 and len(spans) > 2:
+            notes.add("Related file selection limited")
+            spans = spans[:2]
+        for start, end in spans:
+            if start in used or (kind != "doc" and not remaining[group]):
+                continue
+            stop = min(end, start + 100, len(lines))
+            item = {"path": path, "kind": kind, "start": start + 1, "text": ""}
+            if path in direct:
+                item["direct"] = True
+            cap = min(6500 if path in direct else 4000, chars - size(excerpts) - size(item) - 2)
+            # Spend space on the requested declaration first. Spare space can
+            # include adjacent helpers without following another import.
+            for n in range(start, stop):
+                cost = size(lines[n])
+                if n in used or cost > cap:
+                    notes.add("Related context truncated")
+                    stop = n
+                    break
+                cap -= cost
+            if stop <= start:
+                continue
+            if path in direct and path.endswith(".py"):
+                for n in range(start - 1, max(-1, start - 31), -1):
+                    cost = size(lines[n])
+                    if n in used or cost > cap:
+                        break
+                    cap -= cost
+                    start = n
+            item["start"] = start + 1
+            item["text"] = "\n".join(lines[start:stop]).rstrip("\n")
+            if item["text"].strip():
+                used.update(range(start, stop))
+                if start or stop < len(lines):
+                    notes.add("Related files excerpted")
+                excerpts.append(item)
+                if kind != "doc":
+                    remaining[group] -= 1
     return excerpts

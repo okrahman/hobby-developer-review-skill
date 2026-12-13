@@ -1,6 +1,5 @@
 """Optional evidence and host-controlled acceptance reporting."""
 
-from collections import Counter
 from dataclasses import dataclass, field
 
 from .discovery import discover
@@ -8,11 +7,12 @@ from .tickets import TICKET, enabled, retrieve, size
 
 # Combined issue count, issue chars, additional repository chars, additional files.
 LIMITS = {
-    "quick": (1, 2_000, 4_000, 2),
-    "risk": (2, 5_000, 12_000, 5),
-    "release": (3, 10_000, 24_000, 8),
+    "quick": (1, 2_000, 6_000, 2),
+    "risk": (2, 5_000, 15_000, 5),
+    "release": (3, 10_000, 25_000, 8),
     "deep": (5, 15_000, 40_000, 12),
 }
+EXCERPTS = {"quick": (1, 1), "risk": (3, 2), "release": (5, 3), "deep": (8, 4)}
 STATUSES = ("Satisfied", "Partially satisfied", "Missing", "Unverified")
 
 # With private input, never reflect model prose in public comments.
@@ -47,6 +47,7 @@ class Supplement:
     tickets: list = field(default_factory=list)
     related: list = field(default_factory=list)
     notes: set = field(default_factory=set)
+    stats: dict = field(default_factory=dict)
 
     @property
     def private(self):
@@ -57,12 +58,14 @@ class Supplement:
 
     def counts(self):
         github = sum(ticket["id"].startswith("G") for ticket in self.tickets)
-        kinds = Counter(item["kind"] for item in self.related)
+        kinds = {kind: set() for kind in ("caller", "dependency", "test", "doc", "workflow")}
+        for item in self.related:
+            kinds[item["kind"]].add(item["path"])
         return (
             f"GitHub issues: {github} · Linear tickets: {len(self.tickets) - github} · "
-            f"Related source files: {kinds['caller'] + kinds['dependency']} · "
-            f"Reusable workflows: {kinds['workflow']} · "
-            f"Tests: {kinds['test']} · Docs: {kinds['doc']}"
+            f"Related source files: {len(kinds['caller'] | kinds['dependency'])} · "
+            f"Reusable workflows: {len(kinds['workflow'])} · "
+            f"Tests: {len(kinds['test'])} · Docs: {len(kinds['doc'])}"
         )
 
     def report(self, summary):
@@ -72,6 +75,13 @@ class Supplement:
             f"Ticket characters: {size(self.tickets) if self.tickets else 0} · "
             f"Related file characters: {size(self.related) if self.related else 0}"
         )
+        if self.stats:
+            included = {item["path"] for item in self.related if item.get("direct")}
+            summary(
+                f"- Related reads: {self.stats['reads']}/{self.stats['limit']} · "
+                f"Direct dependency files resolved: {self.stats.get('resolved', 0)} · "
+                f"Included: {len(included)} · Excerpts trimmed: {self.stats['selected'] - len(self.related)}"
+            )
         for note in sorted(self.notes):
             summary("- " + note)
 
@@ -79,11 +89,13 @@ class Supplement:
         parts = ["**Review context** — " + self.counts()]
         if self.notes:
             parts.append("**Context limits** — " + " · ".join(sorted(self.notes)))
-        citations = dict(locations)
+        citations = {path: set(lines) for path, lines in locations.items()}
         for item in self.related:
             if item["kind"] not in ("doc", "workflow"):
                 start = item["start"]
-                citations[item["path"]] = range(start, start + len(item["text"].split("\n")))
+                citations.setdefault(item["path"], set()).update(
+                    range(start, start + len(item["text"].split("\n")))
+                )
         entries = result.get("assessments", [])
         indexed = {}
         for entry in entries if isinstance(entries, list) else []:
@@ -131,11 +143,17 @@ class Supplement:
         return parts, unresolved
 
 
-def collect(get, send, config, pr, mode, files, patches, nearby, summary, read_json):
+def expanded_context(config):
+    return str(config.get("EXPANDED_CONTEXT", "true")).lower() == "true"
+
+
+def collect(
+    get, send, config, pr, mode, files, patches, nearby, summary, read_json, *, sources=None
+):
     tickets_on = enabled(config, "LINEAR_ENABLED") or enabled(
         config, "REVIEW_GITHUB_ISSUES_ENABLED"
     )
-    expanded = enabled(config, "EXPANDED_CONTEXT")
+    expanded = expanded_context(config)
     if not (tickets_on or expanded):
         return None
     count, text, chars, reads = LIMITS[mode]
@@ -143,6 +161,7 @@ def collect(get, send, config, pr, mode, files, patches, nearby, summary, read_j
     if tickets_on:
         extra.tickets = retrieve(get, send, config, pr, count, text, extra.notes)
     if expanded:
+        extra.stats["limit"] = reads
         extra.related = discover(
             get,
             pr,
@@ -154,5 +173,12 @@ def collect(get, send, config, pr, mode, files, patches, nearby, summary, read_j
             extra.notes,
             allowlist=config.get("WORKFLOW_REPOSITORY_ALLOWLIST", ""),
             read_json=read_json,
+            sources=sources,
+            caps=EXCERPTS[mode],
+            stats=extra.stats,
         )
+        # fit() drops from the end. Preserve exact definitions and tests first.
+        rank = {"test": 1, "workflow": 2, "dependency": 3, "caller": 4, "doc": 5}
+        extra.related.sort(key=lambda item: 0 if item.get("direct") else rank[item["kind"]])
+        extra.stats["selected"] = len(extra.related)
     return extra
