@@ -1,0 +1,56 @@
+name: Advance the stable advisory reviewer
+
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisory-stable-release
+  cancel-in-progress: false
+
+jobs:
+  advance:
+    if: >-
+      github.repository == 'okrahman/hobby-developer-review-skill' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify latest stable release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
+            python3 scripts/advisory_stable.py >> "$GITHUB_OUTPUT"
+      - name: Create tag updater token
+        id: app
+        if: steps.release.outputs.target != steps.release.outputs.current
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.ADVISORY_STABLE_APP_ID }}
+          private-key: ${{ secrets.ADVISORY_STABLE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+      - name: Advance advisory-stable
+        if: steps.release.outputs.target != steps.release.outputs.current
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          CURRENT: ${{ steps.release.outputs.current }}
+          TARGET: ${{ steps.release.outputs.target }}
+        run: |
+          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' \
+            push --force-with-lease="refs/tags/advisory-stable:$CURRENT" \
+            origin "$TARGET:refs/tags/advisory-stable"
