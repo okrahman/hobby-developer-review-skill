@@ -34,7 +34,7 @@ PRIVATE = re.compile(
     re.I,
 )
 SENSITIVE = re.compile(
-    r"(?i)(?:api[_-]?key|password|passwd|authorization|access[_-]?token|secret|"
+    r"(?i)lin_api_[a-z0-9_-]{8,}|(?:api[_-]?key|password|passwd|authorization|access[_-]?token|secret|"
     r"private[_-]?key|token)['\"]?\s*[:=]\s*[^\n]+|"
     r"\b(?:gh[pousr]_|github_pat_|sk-|AKIA|xox[baprs]-)[a-z0-9_-]{8,}|"
     r"\bbearer\s+\S+|[\w.+-]{1,96}@[\w.-]{1,255}\.\w+|"
@@ -129,7 +129,7 @@ def read_source(get, path, sha):
         if data.get("type") != "file" or data.get("encoding") != "base64":
             return ""
         return base64.b64decode(data["content"]).decode()
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
         return ""
 
 

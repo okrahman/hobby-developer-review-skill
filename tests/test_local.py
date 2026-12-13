@@ -100,12 +100,17 @@ class InstallationTests(unittest.TestCase):
 
     def test_docs_limits(self):
         from automation.context import BUDGETS
+        from automation.supplement import LIMITS
 
         readme = (ROOT / "README.md").read_text()
         for mode, (minutes, checks, reviewers) in clock.LIMITS.items():
             self.assertIn(f"| {mode.title()} | {minutes} | {checks} | {reviewers} |", readme)
             self.assertIn(
                 f"| {minutes} | {checks} | {reviewers} |", (SKILL / "SKILL.md").read_text()
+            )
+            tickets, text, source, files = LIMITS[mode]
+            self.assertIn(
+                f"| {mode.title()} | {tickets} | {text:,} | {source:,} | {files} |", readme
             )
             chars, tokens = BUDGETS[mode]
             self.assertIn(f"| {mode.title()} | {chars:,} | {tokens:,} | 1 |", readme)

@@ -21,8 +21,9 @@ jobs:
     permissions:
       contents: read
       checks: read
+      issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.0.0
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.1.0
     with:
       pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
       model: ${{ vars.REVIEW_MODEL }}

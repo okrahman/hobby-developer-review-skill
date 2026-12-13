@@ -16,6 +16,22 @@ on:
       review_mode:
         type: string
         default: auto
+      github_issues_enabled:
+        description: Include linked same-repository GitHub issues
+        type: boolean
+        default: false
+      linear_enabled:
+        description: Include allowed Linear tickets as private requirements
+        type: boolean
+        default: false
+      linear_team_keys:
+        description: Comma-separated Linear team keys
+        type: string
+        default: ""
+      expanded_context:
+        description: Include related source, tests, and docs
+        type: boolean
+        default: false
       max_diff_chars:
         type: number
         default: 100000
@@ -23,6 +39,8 @@ on:
         type: number
         default: 4096
     secrets:
+      LINEAR_API_KEY:
+        required: false
       REVIEW_API_KEY:
         required: true
 
@@ -46,6 +64,7 @@ jobs:
       contents: read
       pull-requests: read
       checks: read
+      issues: read
     outputs:
       comment: ${{ steps.review.outputs.comment }}
       head: ${{ steps.review.outputs.head }}
@@ -69,6 +88,11 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEW_GITHUB_ISSUES_ENABLED: ${{ inputs.github_issues_enabled }}
+          LINEAR_ENABLED: ${{ inputs.linear_enabled }}
+          LINEAR_TEAM_KEYS: ${{ inputs.linear_team_keys }}
+          LINEAR_API_KEY: ${{ inputs.linear_enabled && secrets.LINEAR_API_KEY || '' }}
+          EXPANDED_CONTEXT: ${{ inputs.expanded_context }}
           MODEL: ${{ inputs.model }}
           API_BASE_URL: ${{ inputs.api_base_url }}
           REVIEW_MODE: ${{ inputs.review_mode }}

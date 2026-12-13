@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -18,6 +19,8 @@ from .context import (
     redact,
     select,
 )
+from .supplement import CATEGORIES, CONTRACT, collect
+from .tickets import LINEAR_GRAPHQL, TICKET
 
 MARKER = "<!-- hobby-project-review:v2 -->"
 SEVERITY = ("Critical", "High", "Medium", "Low")
@@ -28,25 +31,35 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request(url, token, body=None, method=None):
+def request(url, token, body=None, method=None, *, timeout=90, max_bytes=16_000_000):
     if not token.strip():
         raise ValueError("missing credential")
     req = Request(
         url,
         method=method,
         headers={
-            "Authorization": "Bearer " + token,
+            "Authorization": token if url == LINEAR_GRAPHQL else "Bearer " + token,
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "hobby-project-review",
         },
         data=json.dumps(body).encode() if body is not None else None,
     )
-    with build_opener(NoRedirect).open(req, timeout=90) as response:
-        return json.load(response)
+    try:
+        with build_opener(NoRedirect).open(req, timeout=timeout) as response:
+            raw = response.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError("response exceeds limit")
+            return json.loads(raw)
+    except (HTTPException, RecursionError) as exc:
+        raise ValueError("invalid response") from exc
 
 
 def github(path, **kwargs):
+    if path.startswith(("/contents/", "/git/trees/")) or re.fullmatch(r"/issues/\d+", path):
+        kwargs.update(
+            timeout=6, max_bytes=6_000_000 if path.startswith("/git/trees/") else 1_500_000
+        )
     return request(
         "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
         os.environ["GH_TOKEN"],
@@ -83,7 +96,7 @@ def checks_for(get, sha):
         return []
 
 
-def provider(config, mode, data):
+def provider(config, mode, data, *, enhanced=False):
     base = config["API_BASE_URL"].rstrip("/")
     parts = urlsplit(base)
     if (
@@ -98,11 +111,17 @@ def provider(config, mode, data):
     limit = min(int(config["MAX_OUTPUT_TOKENS"]), BUDGETS[mode][1])
     if limit <= 0:
         raise ValueError("invalid token limit")
+    # OpenAI counts reasoning and visible output against this same ceiling.
+    limit_field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
     body = {
         "model": config["MODEL"],
-        "max_tokens": limit,
+        limit_field: limit,
         "messages": [
-            {"role": "system", "content": instructions(config["GITHUB_REPOSITORY"], mode)},
+            {
+                "role": "system",
+                "content": instructions(config["GITHUB_REPOSITORY"], mode)
+                + (CONTRACT if enhanced else ""),
+            },
             {"role": "user", "content": data},
         ],
     }
@@ -138,11 +157,21 @@ def verdict(findings, gaps):
     return "INCOMPLETE" if gaps else "CLEAR"
 
 
-def render(mode, sha, result, locations, gaps, checks):
+def render(mode, sha, result, locations, gaps, checks, supplement=None):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
         raise ValueError("invalid review")
-    missing = list(gaps) + [clean(item) for item in result["gaps"]]
+    missing = list(gaps)
+    private = supplement and supplement.private
+    if private and result["gaps"]:
+        missing.append("Material evidence unavailable. Verify locally.")
+    elif not private:
+        missing.extend(clean(item) for item in result["gaps"])
+    context_rows = []
+    if supplement:
+        context_rows, unresolved = supplement.assessment_rows(result, locations, clean)
+        if unresolved:
+            missing.append("One or more explicit criteria need follow-up")
     rows, valid = [], []
     for item in findings:
         path, line = item["path"], item["line"]
@@ -156,16 +185,29 @@ def render(mode, sha, result, locations, gaps, checks):
             missing.append("A finding had an unverifiable citation or severity")
             continue
         valid.append(item)
-        location = clean(path) + (f":{line}" if line else " (deletion)")
-        row = (
-            f"**{item['severity']} · {item['confidence']}** — {location}\n\n"
-            f"{clean(item['failure'])} {clean(item['impact'])} "
-            f"**Suggested fix** — {clean(item['fix'])}"
+        location = clean(TICKET.sub("[ticket]", path) if private else path) + (
+            f":{line}" if line else " (deletion)"
         )
+        row = f"**{item['severity']} · {item['confidence']}** — {location}\n\n"
+        if private:
+            category = item.get("category")
+            row += (
+                CATEGORIES.get(category, CATEGORIES["other"])
+                if isinstance(category, str)
+                else CATEGORIES["other"]
+            )
+        else:
+            row += (
+                f"{clean(item['failure'])} {clean(item['impact'])} "
+                f"**Suggested fix** — {clean(item['fix'])}"
+            )
         rows.append((SEVERITY.index(item["severity"]), row))
     decision = verdict(valid, missing)
     parts = [MARKER, "## Hobby Developer Review", f"**{decision}** · {mode.title()} · `{sha[:12]}`"]
+    parts.extend(context_rows)
     parts.extend(row for _, row in sorted(rows))
+    if private and rows:
+        parts.append("Private context used. Finding descriptions use fixed categories.")
     if decision == "CLEAR" and not rows:
         parts.append("No actionable defects found in the supplied changes.")
     if missing:
@@ -181,7 +223,7 @@ def render(mode, sha, result, locations, gaps, checks):
 
 
 def analyze(get, pr, config):
-    mode, gaps, checks = "auto", [], []
+    mode, gaps, checks, supplement = "auto", [], [], None
     try:
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
         mode = choose_mode(files, config["REVIEW_MODE"])
@@ -191,15 +233,22 @@ def analyze(get, pr, config):
             raise ValueError("no usable patch")
         checks = checks_for(get, pr["head"]["sha"])
         extra = extra_context(get, pr, locations)
-        result = provider(config, mode, evidence(mode, patches, extra, checks))
-        body = render(mode, pr["head"]["sha"], result, locations, gaps, checks)
+        supplement = collect(get, request, config, pr, mode, files, patches, extra, summary)
+        if supplement:
+            extra["supplement"] = supplement.payload()
+        result = provider(
+            config, mode, evidence(mode, patches, extra, checks), enhanced=bool(supplement)
+        )
+        body = render(mode, pr["head"]["sha"], result, locations, gaps, checks, supplement)
         if len(body.encode()) > 45_000:
             raise ValueError("oversized review")
         return body
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
         # Exception text may contain private paths or provider data.
         gaps.append("Review unavailable or invalid. Check workflow configuration and rerun.")
-        return render(mode, pr["head"]["sha"], {"findings": [], "gaps": []}, {}, gaps, checks)
+        return render(
+            mode, pr["head"]["sha"], {"findings": [], "gaps": []}, {}, gaps, checks, supplement
+        )
 
 
 def summary(line):

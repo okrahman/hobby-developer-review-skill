@@ -6,7 +6,7 @@ I wrote this skill around three questions. **What could realistically break? How
 
 Use `$hobby-project-review` locally in an agent, or call the shared GitHub Actions workflow to post one advisory review comment on a pull request.
 
-[Modes](#review-modes) · [Costs](#keeping-ai-review-costs-under-control) · [Verdicts](#reading-a-review) · [Installation](#install-locally) · [PR automation](#automate-pr-reviews) · [Profiles](#project-profiles) · [Troubleshooting](#privacy-and-troubleshooting)
+[Modes](#review-modes) · [Costs](#keeping-ai-review-costs-under-control) · [Verdicts](#reading-a-review) · [Installation](#install-locally) · [PR automation](#automate-pr-reviews) · [Context retrieval](#context-retrieval) · [Profiles](#project-profiles) · [Troubleshooting](#privacy-and-troubleshooting)
 
 ## Review modes
 
@@ -130,7 +130,7 @@ Edit the canonical checkout. Run `python3 -m unittest discover -s tests -v`, ins
 3. Open a ready PR from a branch in the same repository, or mark a draft ready. Expect one advisory summary comment. The workflow never approves a PR or merges changes.
 4. To refresh the comment after pushing fixes, use **Actions → Review PR → Run workflow** on the default branch and enter the PR number. This resolves the latest head. Reopening and pushing alone do not trigger reviews. The comment identifies the reviewed commit.
 
-The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The example uses `@v2.0.0`. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.0.0^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
+The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The example uses `@v2.1.0`. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.1.0^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
 
 ### Provider settings
 
@@ -146,7 +146,84 @@ with:
   max_output_tokens: 2048
 ```
 
-Use `auto`, `quick`, `risk`, `release`, or `deep`. Classification uses simple path and patch signals. Override the mode upward for a subtle risk. The model must accept `max_tokens` and return a single JSON object as text. The workflow validates findings, calculates the verdict, and posts or updates the bot's comment. Provider errors and malformed reviews produce INCOMPLETE when publication is available.
+Use `auto`, `quick`, `risk`, `release`, or `deep`. Classification uses simple path and patch signals. Override the mode upward for a subtle risk. Set the model with the caller's `REVIEW_MODEL` variable. The workflow leaves reasoning effort at the provider default. Review depth is independent of that setting. The model must return a single JSON object as text.
+
+For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **before** configuring the key, and use an OpenAI Chat Completions model ID as `REVIEW_MODEL`. Otherwise the default destination is OpenRouter. For api.openai.com the workflow sends [`max_completion_tokens`](https://developers.openai.com/api/reference/go/resources/chat/subresources/completions/methods/create), which includes reasoning tokens. Other compatible providers receive `max_tokens`. The workflow validates findings, calculates the verdict, and posts or updates the bot's comment. Provider errors and malformed reviews produce INCOMPLETE when publication is available.
+
+## Context retrieval
+
+**New in v2.1.0.** Each option is off by default. The local agent can follow a caller or run a targeted test interactively. The workflow collects a limited snapshot before its single model request. It cannot ask for another file later.
+
+| Copy one complete caller example | What it adds to the usual diff, head checks, nearby code, and base guidance |
+|---|---|
+| [Basic](examples/pr-review.yml) | No additional sources |
+| [GitHub](examples/pr-review-github.yml) | Same-repository issues and related code |
+| [GitHub + Linear](examples/pr-review-linear.yml) | Both issue sources and related code |
+
+### Upgrade from v2.0.0
+
+In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.1.0`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
+
+```yaml
+with:
+  pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+  model: ${{ vars.REVIEW_MODEL }}
+  github_issues_enabled: true
+  linear_enabled: true
+  linear_team_keys: "HER,APP"
+  expanded_context: true
+secrets:
+  REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+  LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+```
+
+- **GitHub Issues** uses the caller's built-in token. [Link an issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue) in the sidebar, or include `Fixes #42`, `#42`, or a same-repository issue URL in the PR title or body. The reviewer checks up to 20 native closing links. Other repositories and PR records are excluded.
+- **Linear** requires a [personal API key](https://linear.app/docs/api-and-webhooks) restricted to Read and the relevant teams. Save it as the caller's `LINEAR_API_KEY` secret. Replace the team keys with your comma-separated allowlist. A branch like `feature/her-42-retry`, an ID in the PR title or body, or a Linear issue URL can select a ticket. Only matching IDs are queried at Linear's API. There are no issue writes, attachment downloads, or ticket comment lookups.
+- **Expanded code** uses one bounded head tree and targeted file reads to find likely callers, imports, tests, and README or runbook excerpts. Dynamic registrations, large trees, and unrelated filenames can hide consumers. Base-branch AGENTS.md remains the source of project guidance.
+
+### How to write reviewable requirements
+
+Use a Markdown checklist or a list under **Acceptance criteria**, **Requirements**, or **Definition of done**. Ordinary prose supplies background. It never creates new criteria.
+
+```markdown
+## Acceptance criteria
+- Keep the header for an empty export.
+- Preserve date formatting.
+```
+
+A review might include these rows.
+
+> **GitHub issue #42**
+>
+> | Acceptance criterion | Assessment | Evidence |
+> |---|---|---|
+> | Keep the header for an empty export. | Satisfied | export.py:41 |
+> | Preserve date formatting. | Partially satisfied | tests/test_export.py:28 |
+>
+> **Linear ticket 1**
+>
+> | Acceptance criterion | Assessment | Evidence |
+> |---|---|---|
+> | Criterion 1 | Missing | export.py:44 |
+> | Criterion 2 | Unverified | — |
+
+Satisfied, partial, and missing assessments require an added line or a line in a supplied related code or test excerpt. Missing or invalid evidence yields Unverified. The host checks the location. A human should still confirm the interpretation. Criteria needing follow-up prevent CLEAR. Demonstrated findings take precedence. An unavailable optional lookup alone is a context note. A material gap warrants INCOMPLETE.
+
+**Private input.** The configured model provider receives selected titles, descriptions, requirements, and extra source excerpts. Enable this only where sharing that data is appropriate. Redaction is best effort. A PR author can select any allowed ticket by referencing its ID. Use narrowly scoped keys. Linear criteria are numbered in source order. When Linear data reaches the model, public findings use fixed categories and checked code locations in place of free-form model text. The Actions summary reports counts and limits without private text. Review locally for detailed follow-up.
+
+### Additional context budgets
+
+| Mode | Total tickets | Ticket characters | Extra code and doc characters | Extra file reads |
+|---|---:|---:|---:|---:|
+| Quick | 1 | 2,000 | 4,000 | 2 |
+| Risk | 2 | 5,000 | 12,000 | 5 |
+| Release | 3 | 10,000 | 24,000 | 8 |
+| Deep | 5 | 15,000 | 40,000 | 12 |
+
+Ticket sources alternate when both qualify. Explicit GitHub references lead. With one slot, an explicit Linear reference outranks a native-only link. Selected tickets split the text budget and contribute up to 12 explicit criteria each. Unavailable or shortened evidence is flagged. Extra file reads include unsuccessful candidates.
+
+At a hypothetical $1 per million input tokens and four characters per token, using all 17,000 supplementary characters in Risk adds about $0.00425 before prompt overhead. Output ceilings and the single model request remain unchanged. Check the job summary for actual usage when available.
+
 
 ## Project profiles
 

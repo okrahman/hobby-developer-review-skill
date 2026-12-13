@@ -1,0 +1,36 @@
+name: Review PR
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open PR number to review at its latest commit
+        required: true
+        type: number
+
+permissions: {}
+jobs:
+  review:
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'pull_request' &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
+      checks: read
+      issues: read
+      pull-requests: write
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.1.0
+    with:
+      pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      model: ${{ vars.REVIEW_MODEL }}
+      github_issues_enabled: true
+      expanded_context: true
+      linear_enabled: true
+      linear_team_keys: HER # Replace with your allowed team keys
+    secrets:
+      REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
