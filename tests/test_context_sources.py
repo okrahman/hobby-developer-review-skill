@@ -247,7 +247,7 @@ class ReportingTests(unittest.TestCase):
             [],
             [],
             self.extra,
-        )
+        )[1]
 
     def test_status_and_citations(self):
         for status in supplement.STATUSES:
@@ -317,7 +317,7 @@ class ReportingTests(unittest.TestCase):
             self.assertIn("Native GitHub issue links unavailable", body)
 
     @patch("automation.review.request")
-    def test_openai_uses_completion_ceiling(self, send):
+    def test_openai_uses_provider_defaults(self, send):
         send.return_value = completion()
         cfg = dict(CONFIG, API_BASE_URL="https://api.openai.com/v1/", MODEL="fixture-llm")
         self.assertIn("CLEAR", review.analyze(get, PR, cfg))
@@ -325,7 +325,7 @@ class ReportingTests(unittest.TestCase):
         endpoint, token, data = send.call_args.args
         self.assertEqual(endpoint, "https://api.openai.com/v1/chat/completions")
         self.assertEqual(token, cfg["REVIEW_API_KEY"])
-        self.assertEqual(data["max_completion_tokens"], 1024)
+        self.assertEqual(set(data), {"model", "messages"})
         self.assertNotIn("max_tokens", data)
 
     def test_independent_opt_ins(self):

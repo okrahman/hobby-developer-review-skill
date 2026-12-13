@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
+from .diagnostics import ReviewFailure, classify, error_code, parse_chat, record_usage
 
-class Unavailable(ValueError):
+
+class Unavailable(ReviewFailure):
     """The provider rejected the request or confirmed a service failure."""
 
 
@@ -37,7 +39,6 @@ class Provider:
     responses: bool
     background: bool
     webhook: bool
-    limit_field: str
 
     @classmethod
     def read(cls, config, prefix=""):
@@ -48,7 +49,6 @@ class Provider:
         fmt = value("API_FORMAT", "chat_completions")
         bg = value("BACKGROUND", "false").lower()
         mode = value("COMPLETION_MODE", "poll")
-        limit = value("TOKEN_LIMIT_FIELD", "auto")
         responses = fmt == "responses"
         if (
             not value("MODEL")
@@ -60,18 +60,6 @@ class Provider:
             or (mode == "webhook" and bg != "true")
         ):
             raise ValueError("invalid provider configuration")
-        if limit == "auto":
-            limit = (
-                "max_completion_tokens"
-                if urlsplit(base).hostname == "api.openai.com"
-                else "max_tokens"
-            )
-            if responses:
-                limit = "max_output_tokens"
-        if limit not in (
-            ("max_output_tokens",) if responses else ("max_tokens", "max_completion_tokens")
-        ):
-            raise ValueError("invalid token field")
         return cls(
             "fallback" if prefix else "primary",
             base,
@@ -80,7 +68,6 @@ class Provider:
             responses,
             bg == "true",
             mode == "webhook",
-            limit,
         )
 
     @property
@@ -89,8 +76,8 @@ class Provider:
             return "webhook"
         return "poll" if self.background else "synchronous"
 
-    def submit(self, send, prompt, data, limit, timeout):
-        body = {"model": self.model, self.limit_field: limit}
+    def submit(self, send, prompt, data, timeout):
+        body = {"model": self.model}
         if self.responses:
             path = "/responses"
             body.update(instructions=prompt, input=data)
@@ -106,11 +93,11 @@ class Provider:
             return send(self.base + path, self.key, body, timeout=timeout)
         except HTTPError as exc:
             if exc.code == 429:
-                raise Unavailable() from exc
+                raise Unavailable("RATE_LIMITED") from exc
             raise
         except (URLError, ConnectionRefusedError, socket.gaierror) as exc:
             if isinstance(getattr(exc, "reason", exc), (ConnectionRefusedError, socket.gaierror)):
-                raise Unavailable() from exc
+                raise Unavailable("PROVIDER_UNAVAILABLE") from exc
             raise
 
     def retrieve(self, send, job, timeout, cancel=False):
@@ -157,29 +144,19 @@ class Provider:
         return self.retrieve(send, job, 5, cancel=True)
 
     def parse(self, response, summary):
-        usage = response.get("usage")
-        if isinstance(usage, dict):
-            for key in (
-                "prompt_tokens",
-                "completion_tokens",
-                "input_tokens",
-                "output_tokens",
-                "total_tokens",
-            ):
-                if type(usage.get(key)) is int:
-                    summary(f"- {key}: {usage[key]}")
         if not self.responses:
-            choice = response["choices"][0]
-            if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
-                raise ValueError("incomplete model response")
-            return json.loads(choice["message"]["content"])
-        if response["status"] == "failed" and (response.get("error") or {}).get("code") in (
-            "server_error",
-            "rate_limit_exceeded",
-        ):
-            raise Unavailable()
+            return parse_chat(response, summary)
+        record_usage(response.get("usage"), summary)
+        code = error_code(response)
+        if response["status"] == "failed" and code in ("server_error", "rate_limit_exceeded"):
+            raise Unavailable(classify(0, code))
+        reason = (response.get("incomplete_details") or {}).get("reason")
+        if reason == "max_output_tokens":
+            raise ReviewFailure("OUTPUT_TOKEN_LIMIT")
+        if reason == "content_filter":
+            raise ReviewFailure("MODEL_REFUSAL")
         if response["status"] != "completed" or response.get("error"):
-            raise ValueError("incomplete response")
+            raise ReviewFailure(classify(0, code))
         texts = []
         for item in response["output"]:
             if item["type"] == "reasoning":
@@ -187,9 +164,13 @@ class Provider:
             if item["type"] != "message" or item.get("status", "completed") != "completed":
                 raise ValueError("unexpected output")
             for part in item["content"]:
+                if part["type"] == "refusal":
+                    raise ReviewFailure("MODEL_REFUSAL")
                 if part["type"] != "output_text":
                     raise ValueError("refusal or unexpected output")
                 texts.append(part["text"])
+        if not texts:
+            raise ReviewFailure("MISSING_RESPONSE")
         return json.loads("".join(texts))
 
 

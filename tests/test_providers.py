@@ -58,7 +58,8 @@ class Providers(unittest.TestCase):
         send.assert_called_once()
         url, key, body = send.call_args.args
         self.assertEqual((url, key), (CONFIG["API_BASE_URL"] + "/responses", "fake"))
-        self.assertEqual(body["max_output_tokens"], 1024)
+        self.assertEqual(set(body), {"model", "instructions", "input"})
+        self.assertIn("1,000 visible output tokens", body["instructions"])
         self.assertNotIn("background", body)
         self.assertIn("return 2", body["input"])
         self.assertNotIn("return 2", body["instructions"])
@@ -69,7 +70,6 @@ class Providers(unittest.TestCase):
             {"BACKGROUND": "true"},
             {"COMPLETION_MODE": "webhook"},
             {"FALLBACK_MODEL": "m"},
-            {"TOKEN_LIMIT_FIELD": "max_output_tokens"},
             {"API_FORMAT": "batch"},
             {"API_BASE_URL": "https://user@a.com"},
             {
@@ -92,7 +92,7 @@ class Providers(unittest.TestCase):
             ConnectionRefusedError(),
         ):
             with patch("automation.review.request", side_effect=[failure, completion()]) as send:
-                cfg = dict(CONFIG, **BACKUP, FALLBACK_TOKEN_LIMIT_FIELD="max_completion_tokens")
+                cfg = dict(CONFIG, **BACKUP)
                 self.assertIn("CLEAR", review.analyze(get, PR, cfg))
                 first, second = send.call_args_list
                 self.assertEqual(
@@ -100,7 +100,7 @@ class Providers(unittest.TestCase):
                     ("https://backup.example/v1/chat/completions", "other-key"),
                 )
                 self.assertEqual(first.args[2]["messages"], second.args[2]["messages"])
-                self.assertEqual(second.args[2]["max_completion_tokens"], 1024)
+                self.assertEqual(set(second.args[2]), {"model", "messages"})
 
     def test_no_ambiguous_resubmission(self):
         for failure in (
@@ -140,6 +140,7 @@ class Providers(unittest.TestCase):
             self.assertIn("CLEAR", review.analyze(get, PR, dict(BG, **BACKUP)))
         first, *others = send.call_args_list
         self.assertTrue(first.args[2]["background"])
+        self.assertEqual(set(first.args[2]), {"background", "model", "instructions", "input"})
         for call in others:
             self.assertEqual(call.args, (first.args[0] + "/resp_1", "fake"))
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4, 8])
@@ -158,9 +159,32 @@ class Providers(unittest.TestCase):
             self.assertIn("CLEAR", review.analyze(get, PR, cfg))
             first, second, last = send.call_args_list
             self.assertEqual(first.args[2]["messages"][1]["content"], second.args[2]["input"])
+            self.assertEqual(
+                first.args[2]["messages"][0]["content"], second.args[2]["instructions"]
+            )
+            self.assertEqual(set(second.args[2]), {"background", "model", "instructions", "input"})
             self.assertEqual(last.args, ("https://backup.example/v1/responses/resp_1", "other-key"))
         with patch("automation.review.request", side_effect=[QUEUED, FAILED, completion()]):
             self.assertIn("CLEAR", review.analyze(get, PR, dict(BG, **BACKUP)))
+
+    def test_provider_exhaustion_does_not_fail_over(self):
+        truncated = dict(
+            QUEUED, status="incomplete", incomplete_details={"reason": "max_output_tokens"}
+        )
+        with patch("automation.review.request", return_value=truncated) as send:
+            body = review.analyze(get, PR, dict(BG, **BACKUP))
+            self.assertIn("OUTPUT_TOKEN_LIMIT", body)
+            send.assert_called_once()
+
+    def test_background_preview_skips_registration_and_fallback(self):
+        cfg = dict(BG, **BACKUP, BUDGET_PREVIEW="true", COMPLETION_MODE="webhook")
+        with (
+            patch("automation.review.request") as send,
+            patch("automation.webhooks.snapshot") as save,
+        ):
+            self.assertIsNone(review.analyze(get, PR, cfg))
+            send.assert_not_called()
+            save.assert_not_called()
 
     def test_cancel_and_validate_ids(self):
         route = providers.Provider.read(BG)

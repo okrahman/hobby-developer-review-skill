@@ -22,9 +22,6 @@ on:
       completion_mode:
         type: string
         default: poll
-      token_limit_field:
-        type: string
-        default: auto
       fallback_api_base_url:
         type: string
         default: ""
@@ -40,9 +37,6 @@ on:
       fallback_completion_mode:
         type: string
         default: poll
-      fallback_token_limit_field:
-        type: string
-        default: auto
       webhook_registration_url:
         type: string
         default: ""
@@ -68,12 +62,21 @@ on:
         description: Include related source, tests, and docs
         type: boolean
         default: false
+      adaptive_budgets:
+        description: Increase depth for large diffs and suggest response length in the prompt
+        type: boolean
+        default: true
+      budget_preview:
+        description: Calculate coverage without inference or publication
+        type: boolean
+        default: false
       max_diff_chars:
         type: number
-        default: 100000
+        default: 150000
       max_output_tokens:
+        description: Deprecated and ignored. Configure spending controls at the provider.
         type: number
-        default: 4096
+        default: 0
     secrets:
       FALLBACK_REVIEW_API_KEY:
         required: false
@@ -84,17 +87,21 @@ on:
       LINEAR_API_KEY:
         required: false
       REVIEW_API_KEY:
-        required: true
+        required: false
 
 permissions: {}
 concurrency:
-  group: hobby-review-${{ github.repository }}-${{ github.event.client_payload.review_id || github.event.pull_request.number || inputs.pr_number }}
-  cancel-in-progress: ${{ github.event_name != 'repository_dispatch' }}
+  group: >-
+    hobby-review-${{ github.repository }}-${{
+      github.event.client_payload.review_id ||
+      (github.event_name == 'pull_request' && github.run_attempt == '1' && github.event.pull_request.number) ||
+      format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   analyze:
     if: >-
-      (github.event_name == 'repository_dispatch' && github.event.action == 'hobby_review_completed' &&
+      (github.event_name == 'repository_dispatch' && !inputs.budget_preview && github.event.action == 'hobby_review_completed' &&
        (inputs.completion_mode == 'webhook' || inputs.fallback_completion_mode == 'webhook')) ||
       (github.event_name == 'pull_request' &&
        (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
@@ -136,7 +143,7 @@ jobs:
           path: ${{ runner.temp }}/incoming
       - name: Prepare review
         env:
-          WEBHOOK: ${{ inputs.completion_mode == 'webhook' || inputs.fallback_completion_mode == 'webhook' }}
+          WEBHOOK: ${{ !inputs.budget_preview && (inputs.completion_mode == 'webhook' || inputs.fallback_completion_mode == 'webhook') }}
         run: |
           echo "REVIEW_DEADLINE=$(( $(date +%s) + 360 ))" >> "$GITHUB_ENV"
           if [[ "$WEBHOOK" == true ]]; then
@@ -151,18 +158,16 @@ jobs:
           API_FORMAT: ${{ inputs.api_format }}
           BACKGROUND: ${{ inputs.background }}
           COMPLETION_MODE: ${{ inputs.completion_mode }}
-          TOKEN_LIMIT_FIELD: ${{ inputs.token_limit_field }}
           FALLBACK_API_BASE_URL: ${{ inputs.fallback_api_base_url }}
           FALLBACK_MODEL: ${{ inputs.fallback_model }}
           FALLBACK_API_FORMAT: ${{ inputs.fallback_api_format }}
           FALLBACK_BACKGROUND: ${{ inputs.fallback_background }}
           FALLBACK_COMPLETION_MODE: ${{ inputs.fallback_completion_mode }}
-          FALLBACK_TOKEN_LIMIT_FIELD: ${{ inputs.fallback_token_limit_field }}
           WEBHOOK_REGISTRATION_URL: ${{ inputs.webhook_registration_url }}
           BACKGROUND_TIMEOUT_MINUTES: ${{ inputs.background_timeout_minutes }}
-          FALLBACK_REVIEW_API_KEY: ${{ secrets.FALLBACK_REVIEW_API_KEY }}
-          WEBHOOK_REGISTRATION_TOKEN: ${{ secrets.WEBHOOK_REGISTRATION_TOKEN }}
-          REVIEW_STATE_KEY: ${{ secrets.REVIEW_STATE_KEY }}
+          FALLBACK_REVIEW_API_KEY: ${{ !inputs.budget_preview && secrets.FALLBACK_REVIEW_API_KEY || '' }}
+          WEBHOOK_REGISTRATION_TOKEN: ${{ !inputs.budget_preview && secrets.WEBHOOK_REGISTRATION_TOKEN || '' }}
+          REVIEW_STATE_KEY: ${{ !inputs.budget_preview && secrets.REVIEW_STATE_KEY || '' }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           REVIEW_GITHUB_ISSUES_ENABLED: ${{ inputs.github_issues_enabled }}
@@ -173,9 +178,11 @@ jobs:
           MODEL: ${{ inputs.model }}
           API_BASE_URL: ${{ inputs.api_base_url }}
           REVIEW_MODE: ${{ inputs.review_mode }}
+          ADAPTIVE_BUDGETS: ${{ inputs.adaptive_budgets }}
+          BUDGET_PREVIEW: ${{ inputs.budget_preview }}
           MAX_DIFF_CHARS: ${{ inputs.max_diff_chars }}
           MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
-          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          REVIEW_API_KEY: ${{ !inputs.budget_preview && secrets.REVIEW_API_KEY || '' }}
           GH_TOKEN: ${{ github.token }}
         run: /usr/bin/python3 -m automation.review analyze
       - name: Save encrypted review
@@ -196,7 +203,7 @@ jobs:
 
   publish:
     needs: analyze
-    if: needs.analyze.outputs.comment != ''
+    if: inputs.budget_preview == false && needs.analyze.outputs.comment != ''
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:

@@ -44,14 +44,18 @@ $hobby-project-review --full Include broader validation within the current budge
 
 **In Actions**, a small Python program classifies paths and patches before contacting a model. It submits one bounded review to the primary provider. An optional fallback can receive the same evidence once after a confirmed availability failure. Both attempts can incur charges. Polls retrieve a job without submitting a new generation. An ineligible or empty review can use zero calls.
 
-| Mode | Diff characters | Output tokens | Generations per provider |
+| Mode | Diff characters | Suggested visible tokens | Generations per provider |
 |---|---:|---:|---:|
-| Quick | 20,000 | 1,024 | 1 |
-| Risk | 60,000 | 2,048 | 1 |
-| Release | 100,000 | 4,096 | 1 |
-| Deep | 150,000 | 6,144 | 1 |
+| Quick | 20,000 | 1,000 | 1 |
+| Risk | 60,000 | 2,000 | 1 |
+| Release | 100,000 | 4,000 | 1 |
+| Deep | 150,000 | 6,000 | 1 |
 
-The lower of the mode and caller limits wins. The caller defaults to **100,000 characters and 4,096 output tokens**. For the full Deep allowance set `review_mode: deep`, `max_diff_chars: 150000`, and `max_output_tokens: 6144`. Choose a model that can fit the input and requested output together.
+**Migration from v2.1.0.** The skill no longer caps output tokens. Remove the deprecated `max_output_tokens` input. An old nonzero value triggers a warning and is ignored. The provider chooses its native output and reasoning defaults, so a response can cost more or still be truncated. Configure provider-side spending controls before upgrading if you need a financial limit.
+
+In Actions, `adaptive_budgets` defaults to true. The requested depth and risk classification set the minimum. The reviewer measures eligible redacted patches including headers and escalates to the smallest mode that fits, up to Deep. Each retrieved acceptance criterion adds 128 tokens to the prompt suggestion. A 107,851-character diff with ten criteria selects Deep and suggests 7,280 visible tokens. The model can exceed that target to finish complete JSON and preserve important findings. Setting `adaptive_budgets: false` disables size escalation and length suggestions. Interactive review limits stay unchanged.
+
+The default `max_diff_chars` is now 150,000. An explicit lower value still caps submitted evidence, even after escalation. Coverage is the character share of eligible patches selected. Unavailable, sensitive or incomplete patches can leave overall coverage partial even if every eligible character fits.
 
 The diff budget includes patch headers. The request also includes skill instructions, an optional profile, up to 6,000 characters of base-branch guidance, 6,000 characters of nearby source excerpts, and up to 30 completed check results. These count toward input cost. Large patches are prioritized by risk. Omissions prevent a clean verdict.
 
@@ -76,7 +80,7 @@ One review                            = $0.028
 100 similar reviews                   = $2.80
 ```
 
-Open the workflow run's **Summary** to see usage when the provider reports it. Check your provider's bill for reasoning tokens, caching, and actual model prices. Character counts do not map exactly to tokens. Time and output limits cannot guarantee a dollar ceiling. Use provider-side spending limits when you need a hard cap. GitHub runner usage may also incur charges.
+Open the workflow run's **Summary** to see usage when the provider reports it. Check your provider's bill for reasoning tokens, caching, and actual model prices. Character counts do not map exactly to tokens. Prompt guidance cannot guarantee a dollar ceiling. Use provider-side spending limits when you need a hard cap. GitHub runner usage may also incur charges.
 
 ## Reading a review
 
@@ -99,7 +103,7 @@ The reviewer should skip unrelated technical debt, personal style preferences, a
 
 ## Install locally
 
-Use Git, Bash, and Python 3.10+ on a POSIX system. The local helper and automation use the Python standard library.
+Use Git, Bash, and Python 3.10+ on a POSIX system. The local helper uses the Python standard library.
 
 ```bash
 mkdir -p ~/Documents
@@ -132,6 +136,12 @@ Edit the canonical checkout. The full offline suite requires Python’s `cryptog
 
 The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. Examples target `@v2.3.0`. Until that tag is published, replace it in every workflow reference with the full reviewed commit SHA. Review changes before updating the pin. The workflow loads the skill from its own revision.
 
+### Preview without inference
+
+Copy an updated caller and use **Actions → Review PR → Run workflow** on the default branch. Enter a PR number and check **Preview review budget only**. Custom callers can pass `budget_preview: true` to the shared workflow. The preview runs the same eligibility checks and evidence selection as a live review. It skips model invocation and publication, leaving any existing comment alone. Runner time and optional evidence services may incur charges. No inference key is needed for preview.
+
+Open the run summary to compare the initial and selected modes, configured and effective diff budgets, full, partial and omitted files, eligible coverage, criteria and response suggestion. Live reviews also show the submitted diff size, duration, status and available token usage, including reasoning tokens when reported.
+
 ### Provider settings
 
 **Upgrade from v2.2.0.** The reliability release comes first. To opt into v2.3.0, update the workflow pin and keep your existing synchronous settings. For webhook completion, pin both workflows to the same revision.
@@ -155,14 +165,13 @@ Existing callers that omit `api_base_url` continue to use `https://openrouter.ai
 | `api_format` | `fallback_api_format` | `chat_completions` (default) or `responses` |
 | `background` | `fallback_background` | Default false. True requires Responses |
 | `completion_mode` | `fallback_completion_mode` | `poll` (default) or `webhook` for background requests |
-| `token_limit_field` | `fallback_token_limit_field` | `auto` selects `max_output_tokens` for Responses, `max_completion_tokens` for direct OpenAI chat and `max_tokens` for other chat endpoints. Override with the applicable field name |
 | Secret `REVIEW_API_KEY` | Secret `FALLBACK_REVIEW_API_KEY` | Separate credentials, never inherited |
 
 To enable fallback supply all three of `FALLBACK_REVIEW_API_BASE_URL`, `FALLBACK_REVIEW_MODEL` and the fallback secret in a fallback template. Only enable it when the second provider may receive the entire original prompt, including optional private tickets. DNS failure, connection refusal, submission HTTP 429 or a failed Responses job reporting `server_error` or `rate_limit_exceeded` can trigger one fallback. Ambiguous submissions (including timeouts and gateway errors), authentication failures, refusals and invalid output produce INCOMPLETE when publication is available.
 
 Synchronous calls need no receiver. [Background Responses](https://developers.openai.com/api/docs/guides/background) can temporarily store data. Polling keeps the runner active with delays up to 15 seconds and requests cancellation near its deadline. For deferred completion follow the [Cloud Run integration guide](docs/cloud-run.md). Either role can use webhooks. Only queued or running jobs configured for webhook completion contact the receiver.
 
-Use `auto`, `quick`, `risk`, `release` or `deep` for `review_mode`. Both attempts use the same mode, evidence and output ceiling. Reasoning effort stays at the provider default.
+Use `auto`, `quick`, `risk`, `release` or `deep` for `review_mode`. Both attempts use the same mode, evidence and prompt guidance. Both providers choose their own generation limits and reasoning defaults.
 
 ## Context retrieval
 
@@ -221,7 +230,7 @@ A review might include these rows.
 > | Criterion 1 | Missing | export.py:44 |
 > | Criterion 2 | Unverified | — |
 
-Satisfied, partial, and missing assessments require an added line or a line in a supplied related code or test excerpt. Missing or invalid evidence yields Unverified. The host checks the location. A human should still confirm the interpretation. Criteria needing follow-up prevent CLEAR. Demonstrated findings take precedence. An unavailable optional lookup alone is a context note. A material gap warrants INCOMPLETE.
+Satisfied, partial, and missing assessments require an added line or a line in a supplied related code or test excerpt. Missing or invalid evidence in a completed review yields Unverified. When no usable model review was returned, criteria are marked Not assessed. The host checks the location. A human should still confirm the interpretation. Criteria needing follow-up prevent CLEAR. Demonstrated findings take precedence. An unavailable optional lookup alone is a context note. A material gap warrants INCOMPLETE.
 
 **Private input.** The configured model provider receives selected titles, descriptions, requirements, and extra source excerpts. Enable this only where sharing that data is appropriate. Redaction is best effort. A PR author can select any allowed ticket by referencing its ID. Use narrowly scoped keys. Linear criteria are numbered in source order. When Linear data reaches the model, public findings use fixed categories and checked code locations in place of free-form model text. The Actions summary reports counts and limits without private text. Review locally for detailed follow-up.
 
@@ -236,7 +245,7 @@ Satisfied, partial, and missing assessments require an added line or a line in a
 
 Ticket sources alternate when both qualify. Explicit GitHub references lead. With one slot, an explicit Linear reference outranks a native-only link. Selected tickets split the text budget and contribute up to 12 explicit criteria each. Unavailable or shortened evidence is flagged. Extra file reads include unsuccessful candidates.
 
-At a hypothetical $1 per million input tokens and four characters per token, using all 17,000 supplementary characters in Risk adds about $0.00425 before prompt overhead. Output ceilings apply to each generation. Check the job summary for actual usage when available.
+At a hypothetical $1 per million input tokens and four characters per token, using all 17,000 supplementary characters in Risk adds about $0.00425 before prompt overhead. The fallback receives the same response length suggestion. Check the job summary for actual usage when available.
 
 
 ## Project profiles
@@ -244,6 +253,18 @@ At a hypothetical $1 per million input tokens and four characters per token, usi
 A [profile](hobby-project-review/references/profiles/README.md) adds project-specific priorities. For example, [Hermes](hobby-project-review/references/profiles/hermes-leasing-agent-v2.md) focuses on duplicate deliveries, recovery after partial failures, and important screening decisions. The repository name `hermes_leasing_agent_v2` resolves to `hermes-leasing-agent-v2.md`. No profile is required. Keep secrets and private operational details out of public profiles.
 
 ## Privacy and troubleshooting
+
+INCOMPLETE reviews raise an Actions warning while the workflow stays advisory. The reviewer reports fixed categories without logging raw provider errors. A partial diff or unsupported criterion can also cause INCOMPLETE after a successful response.
+
+| Category | What to check |
+|---|---|
+| `AUTHENTICATION_FAILED`, `CONFIGURATION_ERROR` | Check credentials, endpoint, model and workflow inputs. |
+| `RATE_LIMITED`, `PROVIDER_UNAVAILABLE`, `REQUEST_TIMEOUT` | Check provider availability and quota. Verify an uncertain request before manually rerunning. |
+| `OUTPUT_TOKEN_LIMIT`, `CONTEXT_LIMIT` | The provider explicitly reported truncation or a context limit. Reduce input or choose a model with more capacity. |
+| `MODEL_REFUSAL`, `MISSING_RESPONSE`, `INVALID_JSON`, `INVALID_REVIEW_SCHEMA` | Check the provider response format and model compatibility. |
+| `OVERSIZED_REVIEW`, `NO_USABLE_PATCH` | Check publication size or patch availability. Consider a focused local review. |
+| `UNKNOWN_ERROR` | Inspect the summary and provider dashboard. The reviewer could not identify a specific cause. |
+
 
 - **What leaves GitHub?** The selected provider receives code patches, limited source context, excerpts of base instructions, check names and results, and review guidance. Filename exclusions and redaction are best effort. Use this only where you may share that content with the provider. Check its data policies first.
 - **What runs?** The hosted job reads PR data through the GitHub API. It never runs the proposed project code. The analysis job has read permissions. A separate job has comment permissions and receives no provider key. Treat same-repository workflow contributors as trusted. Fork PRs are skipped.
