@@ -1,0 +1,44 @@
+name: Restricted PR review
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open PR number to review at its latest commit
+        required: true
+        type: number
+
+permissions: {}
+concurrency:
+  group: >-
+    hobby-caller-${{ github.repository }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.pull_request.number || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
+jobs:
+  review:
+    # REVIEW_ALLOWED_ACTORS is a JSON array of exact logins. Empty disables this caller.
+    if: >-
+      startsWith(vars.REVIEW_ALLOWED_ACTORS, '[') &&
+      contains(fromJSON(vars.REVIEW_ALLOWED_ACTORS || '[]'), github.actor) &&
+      contains(fromJSON(vars.REVIEW_ALLOWED_ACTORS || '[]'), github.triggering_actor) &&
+      ((github.event_name == 'workflow_dispatch' &&
+       github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'pull_request' &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(fromJSON(vars.REVIEW_ALLOWED_ACTORS || '[]'), github.event.pull_request.user.login)))
+    permissions:
+      contents: read
+      checks: read
+      issues: read
+      pull-requests: write
+    # Replace the release tag with its reviewed 40-character commit SHA before use.
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.0
+    with:
+      pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      model: ${{ vars.REVIEW_MODEL }}
+    secrets:
+      REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}

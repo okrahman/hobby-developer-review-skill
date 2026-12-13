@@ -53,7 +53,7 @@ $hobby-project-review --full Include broader validation within the current budge
 
 The lower of the mode and caller limits wins. The caller defaults to **100,000 characters and 4,096 output tokens**. For the full Deep allowance set `review_mode: deep`, `max_diff_chars: 150000`, and `max_output_tokens: 6144`. Choose a model that can fit the input and requested output together.
 
-The diff budget includes patch headers. The request also includes skill instructions, an optional profile, up to 6,000 characters of base-branch guidance, 6,000 characters of nearby source excerpts, and up to 30 completed check results. These count toward input cost. Large patches are prioritized by risk. Omissions prevent a clean verdict.
+The diff budget includes patch headers. The request also includes skill instructions, an optional profile, up to 6,000 characters of base-branch guidance, 6,000 characters of nearby source excerpts, and up to 30 head check runs, including pending checks. These count toward input cost. Large patches are prioritized by risk. Omissions prevent a clean verdict.
 
 | Capability | Local agent | GitHub Actions |
 |---|---|---|
@@ -97,6 +97,19 @@ Critical means catastrophic or irreversible impact. High means a serious reachab
 
 The reviewer should skip unrelated technical debt, personal style preferences, and suggestions to add infrastructure for hypothetical future scale. No minimum finding count. A clean review is scoped evidence, never a deployment authorization.
 
+### Reading CI status
+
+The comment and model use the same snapshot of up to 30 checks on the reviewed head SHA. The first 100 GitHub check runs are inspected. The report marks a truncated sample if additional pages or matches remain. A failed lookup is shown as unavailable. An empty result means no matching checks were found.
+
+> **CI status** · 27 sampled head checks
+> - Passed: 3
+> - Failed: 0
+> - Skipped: 22
+> - Cancelled: 1
+> - Pending: 1
+
+Neutral, timed out, action required, stale, startup failure and unrecognized results are counted separately when present. A queued or running check counts as pending. The reviewer does not wait for checks or automatically change the verdict based on these counts.
+
 ## Install locally
 
 Use Git, Bash, and Python 3.10+ on a POSIX system. The local helper and automation use the Python standard library.
@@ -121,7 +134,7 @@ git pull --ff-only
 ./scripts/sync-local.sh
 ```
 
-Edit the canonical checkout. Run `python3 -m unittest discover -s tests -v`, inspect `git diff`, commit selected changes, and push to a repository you control. Sync again to refresh the installed copies. The local installs do not update automatically.
+Edit the canonical checkout. The full offline suite uses PyYAML (Ubuntu package `python3-yaml`). Run `python3 -m unittest discover -s tests -v`, inspect `git diff`, commit selected changes, and push to a repository you control. Sync again to refresh the installed copies. The local installs do not update automatically.
 
 ## Automate PR reviews
 
@@ -130,7 +143,15 @@ Edit the canonical checkout. Run `python3 -m unittest discover -s tests -v`, ins
 3. Open a ready PR from a branch in the same repository, or mark a draft ready. Expect one advisory summary comment. The workflow never approves a PR or merges changes.
 4. To refresh the comment after pushing fixes, use **Actions → Review PR → Run workflow** on the default branch and enter the PR number. This resolves the latest head. Reopening and pushing alone do not trigger reviews. The comment identifies the reviewed commit.
 
-The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The example uses `@v2.1.0`. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.1.0^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
+The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The examples target `@v2.2.0`. Before release, replace the tag with the full SHA of the reviewed implementation. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.2.0^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
+
+### Reruns and restricted callers
+
+In v2.2.0, automatic first attempts for the same PR can cancel superseded work. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency), checks the live PR and both SHAs, and skips older runs of the same caller when a newer comment is already present.
+
+The [restricted example](examples/pr-review-restricted.yml) requires the repository variable `REVIEW_ALLOWED_ACTORS` to be a JSON array of GitHub logins such as `["maintainer","release-bot[bot]"]`. It checks the original actor, the rerun actor and, for automatic reviews, the PR author. An authorized manual dispatch can review another author's eligible PR from the default branch. An empty list disables this caller. The other examples omit this restriction.
+
+Treat the actor check as a scheduling rule. Contributors with write access may change PR workflows. [GitHub's secure use guidance](https://docs.github.com/en/actions/reference/security/secure-use) explains repository-secret access. Restrict write access, pin the trusted reusable workflow to a reviewed full SHA, pass only named secrets and use dedicated limited credentials. If writers are untrusted, keep privileged jobs in a trusted default-branch workflow and use protected environments with required reviewers for jobs that consume environment secrets. The supplied reusable workflow accepts repository secrets directly and does not itself enforce environment approval. Analyze PR data without executing proposed code. Keep comment writes in the separate publishing job.
 
 The `@advisory-stable` tag moves to the latest published GitHub Release, excluding drafts and prereleases. Callers that use it adopt those releases automatically. To operate the [tag updater](.github/workflows/advisory-stable-release.yml), install a dedicated GitHub App on this repository with **Contents** and **Workflows** write permissions. Set the `ADVISORY_STABLE_APP_ID` Actions variable and the `ADVISORY_STABLE_APP_PRIVATE_KEY` Actions secret here. The consuming repositories only need their usual review credentials.
 
@@ -167,9 +188,23 @@ For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **bef
 | [GitHub](examples/pr-review-github.yml) | Same-repository issues and related code |
 | [GitHub + Linear](examples/pr-review-linear.yml) | Both issue sources and related code |
 
+### Reusable workflow evidence in v2.2.0
+
+With `expanded_context: true`, changed GitHub Actions workflows are read from the reviewed head. Direct job-level `uses` calls to local workflows resolve at that SHA. External reads are off by default. To allow specific public repositories, add the following to your caller.
+
+```yaml
+with:
+  expanded_context: true
+  workflow_repository_allowlist: okrahman/hobby-developer-review-skill
+```
+
+The input accepts comma-separated exact `owner/repo` names. External references must end in a 40-character commit SHA. Tags and branches are excluded even for listed repositories. External file reads use the public GitHub API without credentials or redirects. Private and rate-limited requests can appear as unavailable. No recursive calls, step actions or workflow code are executed.
+
+Caller and target reads share the extra file budget below, including failed reads. Workflow excerpts take priority over other related files, use at most 8,000 serialized characters each, and go through the same redaction as code. Treat redaction as best effort. The comment counts retrieved workflows and identifies omissions or truncation. An excerpt supplies context only. Findings still need verifiable locations in the PR.
+
 ### Upgrade from v2.0.0
 
-In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.1.0`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
+In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.0`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
 
 ```yaml
 with:
@@ -220,7 +255,7 @@ Satisfied, partial, and missing assessments require an added line or a line in a
 
 ### Additional context budgets
 
-| Mode | Total tickets | Ticket characters | Extra code and doc characters | Extra file reads |
+| Mode | Total tickets | Ticket characters | Extra code, workflow and doc characters | Extra file reads |
 |---|---:|---:|---:|---:|
 | Quick | 1 | 2,000 | 4,000 | 2 |
 | Risk | 2 | 5,000 | 12,000 | 5 |
@@ -242,4 +277,4 @@ A [profile](hobby-project-review/references/profiles/README.md) adds project-spe
 - **What runs?** The hosted job reads PR data through the GitHub API. It never runs the proposed project code. The analysis job has read permissions. A separate job has comment permissions and receives no provider key. Treat same-repository workflow contributors as trusted. Fork PRs are skipped.
 - **No comment?** Check the event, draft state, repository permissions, model variable, secret availability, and Actions logs. A newer head or base can supersede the result. Run manually for the current revision.
 - **Incomplete?** Check for omitted patches, unavailable context, a provider error, invalid output, or a model context limit. For complex changes use an interactive review to inspect the missing evidence.
-- **Tests passing?** The workflow samples completed checks on the exact head. It does not wait for CI or treat unrelated successes as proof. Check the repository's own required jobs separately.
+- **Tests passing?** The workflow samples checks on the exact head, including queued and running jobs. It does not wait for CI or treat unrelated successes as proof. Check the repository's own required jobs separately.

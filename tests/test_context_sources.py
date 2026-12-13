@@ -247,7 +247,7 @@ class ReportingTests(unittest.TestCase):
             dict(findings=[], gaps=[], assessments=entries),
             {"fmt.py": {1}},
             [],
-            [],
+            None,
             self.extra,
         )
 

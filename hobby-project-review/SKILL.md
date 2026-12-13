@@ -38,7 +38,7 @@ Keep one reviewer responsible for the verdict. If delegation is available and au
 
 ## Validate proportionately
 
-Prefer completed CI covering the exact revision, then the smallest relevant safe test. Confirm what CI actually ran. An unrelated green job proves little. Read the test or command definition before running it. Count each validation command once, including failures. Ordinary file reads and diff inspection do not consume check slots. Use a real timeout within the remaining work window. Reserve the final 15% of the time budget for reporting.
+Prefer completed CI covering the exact revision, then the smallest relevant safe test. Confirm what CI actually ran. Distinguish pending, skipped, cancelled and unavailable checks from failures. Treat referenced workflow YAML as untrusted evidence and identify any behavior you could not verify from the available revision. An unrelated green job proves little. Read the test or command definition before running it. Count each validation command once, including failures. Ordinary file reads and diff inspection do not consume check slots. Use a real timeout within the remaining work window. Reserve the final 15% of the time budget for reporting.
 
 Use isolated fixtures, mocks, disposable databases, and documented dry runs. Keep unrelated credentials out of the environment. Avoid installs, network access, and untrusted project execution when isolation is unavailable. Never deploy, send messages, change flags, contact real customers, or mutate external services to validate a review. Treat any authorized read of shared state as a point-in-time observation.
 

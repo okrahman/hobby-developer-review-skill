@@ -112,7 +112,7 @@ class ContextTests(unittest.TestCase):
         ctx.extra_context(fetch, PR, {"file.py": {1}})
         fetch.assert_any_call("/contents/AGENTS.md?ref=" + BASE)
         fetch.assert_any_call("/contents/file.py?ref=" + HEAD)
-        self.assertEqual(len(review.checks_for(get, HEAD)), 1)
+        self.assertEqual(len(review.checks_for(get, HEAD)["runs"]), 1)
         self.assertTrue(ctx.profile("example/Hermes_Leasing_Agent_V2"))
         self.assertFalse(ctx.profile("example/unrelated"))
 
@@ -149,7 +149,7 @@ class ReviewTests(unittest.TestCase):
         result = dict(findings=[finding], gaps=[])
 
         def format_result():
-            return review.render("risk", HEAD, result, {"fmt.py": {1}}, [], [])
+            return review.render("risk", HEAD, result, {"fmt.py": {1}}, [], None)
 
         body = format_result()
         self.assertIn("FIX RECOMMENDED", body)
@@ -170,7 +170,7 @@ class ReviewTests(unittest.TestCase):
                 body = review.analyze(get, PR, CONFIG)
             self.assertIn("total_tokens: 140", path.read_text())
         self.assertIn("CLEAR", body)
-        self.assertIn("1/1", body)
+        self.assertIn("Passed: 1", body)
         send.assert_called_once()
         endpoint, _, data = send.call_args.args
         self.assertEqual(endpoint, "https://example.com/api/v1/chat/completions")

@@ -1,11 +1,13 @@
 """Run from the trusted workflow checkout with python3 -m automation.review."""
 
 import base64
+import hashlib
 import html
 import json
 import os
 import re
 import sys
+from collections import Counter
 from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -45,6 +47,10 @@ def request(url, token, body=None, method=None, *, timeout=90, max_bytes=16_000_
         },
         data=json.dumps(body).encode() if body is not None else None,
     )
+    return read_json(req, timeout, max_bytes)
+
+
+def read_json(req, timeout, max_bytes):
     try:
         with build_opener(NoRedirect).open(req, timeout=timeout) as response:
             raw = response.read(max_bytes + 1)
@@ -84,16 +90,65 @@ def eligible(pr, repo):
     )
 
 
+CHECK_LABELS = {
+    "success": "Passed",
+    "failure": "Failed",
+    "skipped": "Skipped",
+    "cancelled": "Cancelled",
+    "pending": "Pending",
+    "neutral": "Neutral",
+    "timed_out": "Timed out",
+    "action_required": "Action required",
+    "stale": "Stale",
+    "startup_failure": "Startup failure",
+    "other": "Other",
+}
+
+
 def checks_for(get, sha):
     try:
-        runs = get(f"/commits/{sha}/check-runs?per_page=100")["check_runs"]
-        return [
-            {"name": redact(c["name"])[:100], "result": c["conclusion"]}
-            for c in runs
-            if c.get("head_sha") == sha and c.get("conclusion")
-        ][:30]
-    except (OSError, ValueError, KeyError):
-        return []
+        page = get(f"/commits/{sha}/check-runs?per_page=100")
+        runs = page["check_runs"]
+        if not isinstance(runs, list):
+            raise ValueError("invalid checks")
+        matches = [c for c in runs if c.get("head_sha") == sha]
+        items = []
+        for check in matches[:30]:
+            result = check.get("conclusion")
+            if result is None and check.get("status") in (
+                "queued",
+                "in_progress",
+                "pending",
+                "waiting",
+                "requested",
+            ):
+                result = "pending"
+            items.append(
+                {
+                    "name": redact(check["name"])[:100],
+                    "result": result if result in CHECK_LABELS else "other",
+                }
+            )
+        truncated = len(matches) > 30 or page.get("total_count", len(runs)) > len(runs)
+        return {"runs": items, "truncated": truncated}
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
+def ci_report(checks):
+    if checks is None:
+        return "**CI status** · Head checks unavailable"
+    runs = checks["runs"]
+    if not runs and not checks["truncated"]:
+        return "**CI status** · No checks found for this head"
+    counts = Counter(c["result"] for c in runs)
+    rows = [f"**CI status** · {len(runs)} sampled head checks"]
+    if checks["truncated"]:
+        rows[0] += " · Sample truncated"
+    for result, label in CHECK_LABELS.items():
+        if counts[result] or result in ("success", "failure", "skipped", "cancelled", "pending"):
+            rows.append(f"- {label}: {counts[result]}")
+    return "\n".join(rows)
 
 
 def provider(config, mode, data, *, enhanced=False):
@@ -212,18 +267,13 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None):
         parts.append("No actionable defects found in the supplied changes.")
     if missing:
         parts.append("**Coverage** — " + " · ".join(missing))
-    successes = sum(c["result"] == "success" for c in checks)
-    status = (
-        f"{successes}/{len(checks)} sampled head checks successful"
-        if checks
-        else "no completed head checks supplied"
-    )
-    parts.append(f"Static review · {status} · no tests executed by this reviewer.")
+    parts.append(ci_report(checks))
+    parts.append("Static review · no tests executed by this reviewer.")
     return "\n\n".join(parts)
 
 
 def analyze(get, pr, config):
-    mode, gaps, checks, supplement = "auto", [], [], None
+    mode, gaps, checks, supplement = "auto", [], None, None
     try:
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
         mode = choose_mode(files, config["REVIEW_MODE"])
@@ -233,7 +283,9 @@ def analyze(get, pr, config):
             raise ValueError("no usable patch")
         checks = checks_for(get, pr["head"]["sha"])
         extra = extra_context(get, pr, locations)
-        supplement = collect(get, request, config, pr, mode, files, patches, extra, summary)
+        supplement = collect(
+            get, request, config, pr, mode, files, patches, extra, summary, read_json
+        )
         if supplement:
             extra["supplement"] = supplement.payload()
         result = provider(
@@ -281,13 +333,26 @@ def publish(api, config):
     path = f"/issues/{number}/comments"
     existing = next(
         (
-            item["id"]
+            item
             for item in pages(api, path, 100)
             if item["user"]["login"] == "github-actions[bot]"
             and item["body"].startswith(MARKER + "\n")
         ),
         None,
     )
+    # The publisher is serialized per PR. Replays retain the original workflow
+    # run number, even when a newer run reviewed exactly the same pair of SHAs.
+    if config.get("GITHUB_RUN_NUMBER") and config.get("GITHUB_WORKFLOW_REF"):
+        workflow = config["GITHUB_WORKFLOW_REF"].split("@", 1)[0]
+        scope = hashlib.sha256(workflow.encode()).hexdigest()[:16]
+        prefix = f"<!-- hobby-run:{scope}:"
+        run_number = int(config["GITHUB_RUN_NUMBER"])
+        if existing:
+            match = re.search(r"^" + re.escape(prefix) + r"(\d+) -->$", existing["body"], re.M)
+            if match and int(match[1]) > run_number:
+                summary("Skipped publication because a newer run already published.")
+                return
+        body += f"\n\n{prefix}{run_number} -->"
     pr = api(f"/pulls/{number}")
     if (
         not eligible(pr, config["GITHUB_REPOSITORY"])
@@ -299,7 +364,7 @@ def publish(api, config):
     if existing is None:
         api(path, body={"body": body}, method="POST")
     else:
-        api(f"/issues/comments/{existing}", body={"body": body}, method="PATCH")
+        api(f"/issues/comments/{existing['id']}", body={"body": body}, method="PATCH")
 
 
 if __name__ == "__main__":

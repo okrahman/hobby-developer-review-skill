@@ -32,6 +32,10 @@ on:
         description: Include related source, tests, and docs
         type: boolean
         default: false
+      workflow_repository_allowlist:
+        description: Comma-separated public owner/repo names for SHA-pinned reusable workflows
+        type: string
+        default: ""
       max_diff_chars:
         type: number
         default: 100000
@@ -46,8 +50,11 @@ on:
 
 permissions: {}
 concurrency:
-  group: hobby-review-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
-  cancel-in-progress: true
+  group: >-
+    hobby-review-${{ github.repository }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.pull_request.number || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   analyze:
@@ -92,6 +99,7 @@ jobs:
           LINEAR_ENABLED: ${{ inputs.linear_enabled }}
           LINEAR_TEAM_KEYS: ${{ inputs.linear_team_keys }}
           LINEAR_API_KEY: ${{ inputs.linear_enabled && secrets.LINEAR_API_KEY || '' }}
+          WORKFLOW_REPOSITORY_ALLOWLIST: ${{ inputs.workflow_repository_allowlist }}
           EXPANDED_CONTEXT: ${{ inputs.expanded_context }}
           MODEL: ${{ inputs.model }}
           API_BASE_URL: ${{ inputs.api_base_url }}
@@ -100,9 +108,12 @@ jobs:
           MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
           REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -m automation.review analyze
+        run: /usr/bin/python3 -m automation.review analyze
 
   publish:
+    concurrency:
+      group: hobby-publish-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
+      queue: max
     needs: analyze
     if: needs.analyze.outputs.comment != ''
     runs-on: ubuntu-latest

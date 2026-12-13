@@ -5,6 +5,7 @@ from pathlib import PurePosixPath
 
 from .context import KEY, PRIVATE, priority, read_source, redact
 from .tickets import UNAVAILABLE, size
+from .workflows import workflows
 
 SOURCE = {".py", ".js", ".ts", ".jsx", ".tsx", ".rs", ".go", ".java", ".kt", ".rb", ".cs", ".php"}
 SYMBOL = re.compile(r"\b(?:def|class|function|func|fn|interface|const|type)\s+([a-zA-Z_]\w*)")
@@ -66,7 +67,10 @@ def candidates(tree, changed, code, priority_paths):
     return first + rest, symbols | modules
 
 
-def discover(get, pr, files, patches, nearby, limit, chars, notes):
+def discover(get, pr, files, patches, nearby, limit, chars, notes, *, allowlist="", read_json=None):
+    excerpts, spent = workflows(get, read_json, pr, files, allowlist, limit, chars, notes)
+    if spent == limit or size(excerpts) >= chars:
+        return excerpts
     sha = pr["head"]["sha"]
     try:
         listing = get(f"/git/trees/{sha}?recursive=1")
@@ -78,11 +82,10 @@ def discover(get, pr, files, patches, nearby, limit, chars, notes):
         ranked, symbols = candidates(listing["tree"], changed, code, priority_paths)
     except UNAVAILABLE:
         notes.add("Repository tree unavailable")
-        return []
-    excerpts = []
-    if len(ranked) > limit:
+        return excerpts
+    if len(ranked) > limit - spent:
         notes.add("Related file selection limited")
-    for _, path, kind in ranked[:limit]:
+    for _, path, kind in ranked[: limit - spent]:
         source = read_source(get, path, sha)
         if not source or KEY.search(source) or "\x00" in source:
             notes.add("Related source unavailable")
