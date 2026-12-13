@@ -7,20 +7,20 @@ import json
 import os
 import re
 import sys
+import time
 from collections import Counter
 from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .context import (
-    BUDGETS,
-    choose_mode,
     evidence,
     extra_context,
     instructions,
     redact,
     select,
 )
+from .diagnostics import ReviewFailure, deprecation, parse_chat, provider_error, warn
 from .supplement import CATEGORIES, CONTRACT, collect
 from .tickets import LINEAR_GRAPHQL, TICKET
 
@@ -151,45 +151,38 @@ def ci_report(checks):
     return "\n".join(rows)
 
 
-def provider(config, mode, data, *, enhanced=False):
-    base = config["API_BASE_URL"].rstrip("/")
-    parts = urlsplit(base)
+def provider(config, prompt, data, selected):
+    base = config.get("API_BASE_URL", "").rstrip("/")
+    try:
+        parts = urlsplit(base)
+        port = parts.port
+    except ValueError:
+        raise ReviewFailure("CONFIGURATION_ERROR") from None
     if (
         parts.scheme != "https"
         or not parts.hostname
+        or port == 0
+        or any(c.isspace() for c in base)
         or parts.username is not None
         or parts.query
         or parts.fragment
-        or not config["MODEL"].strip()
+        or not config.get("MODEL", "").strip()
+        or not config.get("REVIEW_API_KEY", "").strip()
     ):
-        raise ValueError("invalid model configuration")
-    limit = min(int(config["MAX_OUTPUT_TOKENS"]), BUDGETS[mode][1])
-    if limit <= 0:
-        raise ValueError("invalid token limit")
-    # OpenAI counts reasoning and visible output against this same ceiling.
-    limit_field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
+        raise ReviewFailure("CONFIGURATION_ERROR")
     body = {
         "model": config["MODEL"],
-        limit_field: limit,
         "messages": [
-            {
-                "role": "system",
-                "content": instructions(config["GITHUB_REPOSITORY"], mode)
-                + (CONTRACT if enhanced else ""),
-            },
+            {"role": "system", "content": prompt},
             {"role": "user", "content": data},
         ],
     }
-    response = request(base + "/chat/completions", config["REVIEW_API_KEY"], body)
-    if isinstance(response.get("usage"), dict):
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            value = response["usage"].get(key)
-            if type(value) is int:
-                summary(f"- {key}: {value}")
-    choice = response["choices"][0]
-    if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
-        raise ValueError("incomplete model response")
-    return json.loads(choice["message"]["content"])
+    summary(f"- Inference requests: 1 · Submitted diff: {selected:,} characters")
+    try:
+        response = request(base + "/chat/completions", config["REVIEW_API_KEY"], body)
+    except (OSError, ValueError) as exc:
+        raise ReviewFailure(provider_error(exc)) from None
+    return parse_chat(response, summary)
 
 
 def clean(value):
@@ -212,7 +205,7 @@ def verdict(findings, gaps):
     return "INCOMPLETE" if gaps else "CLEAR"
 
 
-def render(mode, sha, result, locations, gaps, checks, supplement=None):
+def render(mode, sha, result, locations, gaps, checks, supplement=None, *, assessed=True):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
         raise ValueError("invalid review")
@@ -224,7 +217,9 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None):
         missing.extend(clean(item) for item in result["gaps"])
     context_rows = []
     if supplement:
-        context_rows, unresolved = supplement.assessment_rows(result, locations, clean)
+        context_rows, unresolved = supplement.assessment_rows(
+            result, locations, clean, assessed=assessed
+        )
         if unresolved:
             missing.append("One or more explicit criteria need follow-up")
     rows, valid = [], []
@@ -269,38 +264,91 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None):
         parts.append("**Coverage** — " + " · ".join(missing))
     parts.append(ci_report(checks))
     parts.append("Static review · no tests executed by this reviewer.")
-    return "\n\n".join(parts)
+    return decision, "\n\n".join(parts)
 
 
 def analyze(get, pr, config):
+    started = time.monotonic()
+    preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
+    deprecation(config, summary)
     mode, gaps, checks, supplement = "auto", [], None, None
+    category = "UNKNOWN_ERROR"
     try:
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
-        mode = choose_mode(files, config["REVIEW_MODE"])
-        limit = min(int(config["MAX_DIFF_CHARS"]), BUDGETS[mode][0])
-        patches, locations, gaps = select(files, pr["changed_files"], limit)
-        if not patches:
-            raise ValueError("no usable patch")
-        checks = checks_for(get, pr["head"]["sha"])
-        extra = extra_context(get, pr, locations)
-        supplement = collect(
-            get, request, config, pr, mode, files, patches, extra, summary, read_json
+        category = "CONFIGURATION_ERROR"
+        budget = select(
+            files,
+            pr["changed_files"],
+            int(config.get("MAX_DIFF_CHARS", 150000)),
+            config["REVIEW_MODE"],
+            str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
         )
+        mode, gaps = budget.mode, budget.gaps
+        category = "UNKNOWN_ERROR"
+        if not budget.patches:
+            budget.report(summary, 0, preview)
+            raise ReviewFailure("NO_USABLE_PATCH")
+        checks = checks_for(get, pr["head"]["sha"])
+        extra = extra_context(get, pr, budget.locations)
+        supplement = collect(
+            get, request, config, pr, mode, files, budget.patches, extra, summary, read_json
+        )
+        criteria = 0
         if supplement:
             extra["supplement"] = supplement.payload()
+            criteria = sum(len(t["criteria"]) for t in supplement.tickets)
+        budget.report(summary, criteria, preview)
+        if preview:
+            summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
+            return None
+        prompt = instructions(config["GITHUB_REPOSITORY"], mode) + (CONTRACT if supplement else "")
+        data = evidence(mode, budget.patches, extra, checks)
+        category = "INVALID_REVIEW_SCHEMA"
         result = provider(
-            config, mode, evidence(mode, patches, extra, checks), enhanced=bool(supplement)
+            config, prompt + budget.guidance(criteria), data, sum(map(len, budget.patches))
         )
-        body = render(mode, pr["head"]["sha"], result, locations, gaps, checks, supplement)
+        decision, body = render(
+            mode, pr["head"]["sha"], result, budget.locations, gaps, checks, supplement
+        )
         if len(body.encode()) > 45_000:
-            raise ValueError("oversized review")
+            raise ReviewFailure("OVERSIZED_REVIEW")
+        if decision == "INCOMPLETE":
+            warn("Review incomplete. Check coverage and acceptance criteria.", summary)
+        summary("- Status: " + decision)
         return body
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-        # Exception text may contain private paths or provider data.
-        gaps.append("Review unavailable or invalid. Check workflow configuration and rerun.")
-        return render(
-            mode, pr["head"]["sha"], {"findings": [], "gaps": []}, {}, gaps, checks, supplement
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        RecursionError,
+        OverflowError,
+    ) as exc:
+        # Never log exception text, provider messages or private context.
+        if isinstance(exc, ReviewFailure):
+            category = exc.category
+        if preview:
+            warn(
+                f"Preview incomplete ({category}). Inference requests: 0. Inference cost: $0.00",
+                summary,
+            )
+            return None
+        warn(f"Review INCOMPLETE ({category}).", summary)
+        _, body = render(
+            mode,
+            pr["head"]["sha"],
+            {"findings": [], "gaps": []},
+            {},
+            gaps + [f"Review unavailable ({category})"],
+            checks,
+            supplement,
+            assessed=False,
         )
+        return body
+    finally:
+        summary(f"- Duration: {time.monotonic() - started:.1f}s")
 
 
 def summary(line):
@@ -320,6 +368,8 @@ def run_review(get, config):
         summary("Skipped a superseded pull request event.")
         return
     body = analyze(get, pr, config)
+    if body is None:
+        return
     with open(config["GITHUB_OUTPUT"], "a") as output:
         print(f"head={head}\nbase={base}", file=output)
         print("comment=" + base64.b64encode(body.encode()).decode(), file=output)

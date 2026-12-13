@@ -23,7 +23,7 @@ jobs:
       - name: Check offline behavior
         run: |
           bash -n scripts/sync-local.sh
-          /usr/bin/python3 -m unittest discover -s tests -v
+          /usr/bin/python3 -m unittest discover -s tests -v -b
       - name: Lint advisory and example workflows
         shell: bash
         run: |

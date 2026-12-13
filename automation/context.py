@@ -3,15 +3,17 @@
 import base64
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
 SKILL = Path(__file__).resolve().parents[1] / "hobby-project-review"
+# Maximum diff characters and suggested visible response length.
 BUDGETS = {
-    "quick": (20_000, 1024),
-    "risk": (60_000, 2048),
-    "release": (100_000, 4096),
-    "deep": (150_000, 6144),
+    "quick": (20_000, 1_000),
+    "risk": (60_000, 2_000),
+    "release": (100_000, 4_000),
+    "deep": (150_000, 6_000),
 }
 RELEASE = re.compile(
     r"migrations?/|alembic/versions/|\.github/workflows/|\.tf$|dockerfile|"
@@ -90,37 +92,116 @@ def changed_lines(patch):
     return added, changes
 
 
-def select(files, count, limit):
-    patches, locations, gaps = [], {}, []
+@dataclass
+class ReviewBudget:
+    initial: str
+    mode: str
+    ceiling: int
+    total: int
+    adaptive: bool
+    eligible: int = 0
+    partial: int = 0
+    patches: list = field(default_factory=list)
+    locations: dict = field(default_factory=dict)
+    gaps: list = field(default_factory=list)
+
+    def target(self, criteria):
+        return BUDGETS[self.mode][1] + 128 * criteria
+
+    def guidance(self, criteria):
+        if not self.adaptive:
+            return ""
+        target = self.target(criteria)
+        return (
+            f"\nAim for approximately {target:,} visible output tokens. Prioritize actionable "
+            "findings, consolidate related issues and keep explanations concise. Always return "
+            "complete JSON and assess every supplied acceptance criterion. Exceed this "
+            "suggestion whenever necessary for correctness or material findings.\n"
+        )
+
+    def report(self, summary, criteria, preview):
+        selected = sum(map(len, self.patches))
+        full = len(self.patches) - self.partial
+        omitted = max(0, self.total - len(self.patches))
+        coverage = "unknown"
+        if self.eligible:
+            coverage = (
+                "100%"
+                if selected == self.eligible
+                else f"{selected * 1000 // self.eligible / 10:.1f}%"
+            )
+        summary("### Review Budget Preview" if preview else "### Review budget")
+        reason = "diff size" if self.mode != self.initial else "no escalation"
+        summary(
+            f"- Initial mode: {self.initial.title()} · Selected mode: {self.mode.title()} ({reason})"
+        )
+        summary(
+            f"- Changed files: {self.total} · Full: {full} · Partial: {self.partial} · Omitted: {omitted}"
+        )
+        summary(
+            f"- Configured diff ceiling: {self.ceiling:,} · Effective: {min(self.ceiling, BUDGETS[self.mode][0]):,}"
+        )
+        summary(
+            f"- Eligible diff: {self.eligible:,} characters · Selected: {selected:,} · Eligible coverage: {coverage}"
+        )
+        if self.gaps:
+            summary("- Overall coverage partial or unknown — " + " · ".join(self.gaps))
+        target = f"{self.target(criteria):,} tokens" if self.adaptive else "disabled"
+        summary(f"- Acceptance criteria: {criteria} · Suggested response length: {target}")
+        summary("- API output limit: Provider default")
+
+
+def select(files, count, limit, requested="auto", adaptive=True):
+    if limit <= 0:
+        raise ValueError("invalid diff limit")
+    initial = choose_mode(files, requested)
+    result = ReviewBudget(initial, initial, limit, count, adaptive)
+    eligible = []
+    gaps = set()
     if len(files) != count or not files:
-        gaps.append("File list incomplete or unavailable")
+        gaps.add("File list incomplete or unavailable")
     for file in sorted(files, key=priority, reverse=True):
         path = file["filename"]
         old = file.get("previous_filename", path)
         raw = file.get("patch") or ""
         if any(PRIVATE.search(p) or redact(p) != p for p in (path, old)) or KEY.search(raw):
-            gaps.append("Sensitive file omitted")
+            gaps.add("Sensitive file omitted")
             continue
         if not raw or not raw.startswith("@@"):
-            gaps.append("Patch unavailable")
+            gaps.add("Patch unavailable")
             continue
         label = path if old == path else f"{old} -> {path}"
         header = f"{file['status']} {label}\n"
-        available = limit - len(header)
-        if available <= 0:
-            gaps.append("Diff limit reached")
-            continue
         patch = redact(raw)
-        if len(patch) > available:
-            gaps.append("Diff limit reached")
-            patch = patch[:available].rsplit("\n", 1)[0]
+        result.eligible += len(header) + len(patch)
+        eligible.append((file, header, patch))
+
+    if adaptive:
+        for mode, (capacity, _) in BUDGETS.items():
+            if capacity >= BUDGETS[initial][0]:
+                result.mode = mode
+                if result.eligible <= capacity:
+                    break
+    remaining = min(limit, BUDGETS[result.mode][0])
+    for file, header, patch in eligible:
+        available = remaining - len(header)
+        clipped = len(patch) > available
+        if clipped:
+            gaps.add("Diff limit reached")
+            if available <= 0:
+                continue
+            patch = patch[:available].rpartition("\n")[0]
+            if not patch:
+                continue
         lines, changes = changed_lines(patch)
-        if changes != file["changes"]:
-            gaps.append("Incomplete patch")
-        locations[path] = lines
-        patches.append(header + patch)
-        limit -= len(header) + len(patch)
-    return patches, locations, sorted(set(gaps))
+        if clipped or changes != file["changes"]:
+            gaps.add("Incomplete patch")
+            result.partial += 1
+        result.locations[file["filename"]] = lines
+        result.patches.append(header + patch)
+        remaining -= len(header) + len(patch)
+    result.gaps = sorted(gaps)
+    return result
 
 
 def read_source(get, path, sha):

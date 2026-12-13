@@ -36,17 +36,26 @@ on:
         description: Comma-separated public owner/repo names for SHA-pinned reusable workflows
         type: string
         default: ""
+      adaptive_budgets:
+        description: Increase depth for large diffs and suggest response length in the prompt
+        type: boolean
+        default: true
+      budget_preview:
+        description: Calculate coverage without inference or publication
+        type: boolean
+        default: false
       max_diff_chars:
         type: number
-        default: 100000
+        default: 150000
       max_output_tokens:
+        description: Deprecated and ignored. Configure spending controls at the provider.
         type: number
-        default: 4096
+        default: 0
     secrets:
       LINEAR_API_KEY:
         required: false
       REVIEW_API_KEY:
-        required: true
+        required: false
 
 permissions: {}
 concurrency:
@@ -104,9 +113,11 @@ jobs:
           MODEL: ${{ inputs.model }}
           API_BASE_URL: ${{ inputs.api_base_url }}
           REVIEW_MODE: ${{ inputs.review_mode }}
+          ADAPTIVE_BUDGETS: ${{ inputs.adaptive_budgets }}
+          BUDGET_PREVIEW: ${{ inputs.budget_preview }}
           MAX_DIFF_CHARS: ${{ inputs.max_diff_chars }}
           MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
-          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          REVIEW_API_KEY: ${{ !inputs.budget_preview && secrets.REVIEW_API_KEY || '' }}
           GH_TOKEN: ${{ github.token }}
         run: /usr/bin/python3 -m automation.review analyze
 
@@ -115,7 +126,7 @@ jobs:
       group: hobby-publish-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
       queue: max
     needs: analyze
-    if: needs.analyze.outputs.comment != ''
+    if: inputs.budget_preview == false && needs.analyze.outputs.comment != ''
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:

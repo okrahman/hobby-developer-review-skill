@@ -163,7 +163,7 @@ class WorkflowContext(unittest.TestCase):
 
 class Publishing(unittest.TestCase):
     def setUp(self):
-        body = review.render("quick", HEAD, EMPTY, {}, [], None)
+        _, body = review.render("quick", HEAD, EMPTY, {}, [], None)
         self.cfg = dict(
             CONFIG,
             COMMENT=base64.b64encode(body.encode()).decode(),

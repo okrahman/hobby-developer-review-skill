@@ -30,8 +30,7 @@ CONFIG = dict(
     MODEL="demo",
     REVIEW_MODE="auto",
     REVIEW_API_KEY="fake",
-    MAX_OUTPUT_TOKENS="4096",
-    MAX_DIFF_CHARS="100000",
+    MAX_DIFF_CHARS="150000",
 )
 EMPTY = {"findings": [], "gaps": []}
 
@@ -82,10 +81,10 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(ctx.choose_mode([file()], "deep"), "deep")
         guard = dict(file(), patch="@@ -1 +1 @@\n-if paused: stop()\n+send()")
         self.assertEqual(ctx.choose_mode([guard], "auto"), "release")
-        patches, _, gaps = ctx.select([file(), guard], 3, 55)
-        self.assertTrue(gaps)
-        self.assertLessEqual(sum(map(len, patches)), 55)
-        self.assertIn("paused", patches[0])
+        budget = ctx.select([file(), guard], 3, 55)
+        self.assertTrue(budget.gaps)
+        self.assertLessEqual(sum(map(len, budget.patches)), 55)
+        self.assertIn("paused", budget.patches[0])
 
     def test_redaction_and_missing_patches(self):
         secret = "sk-" + "x" * 20
@@ -101,11 +100,11 @@ class ContextTests(unittest.TestCase):
             ".env",
             "keys.jks",
         ]:
-            self.assertEqual(ctx.select([file(name)], 1, 500)[0], [])
-        self.assertFalse(ctx.select([dict(file(), previous_filename=".env")], 1, 500)[0])
-        self.assertFalse(ctx.select([file(code="-----BEGIN PRIVATE KEY-----")], 1, 500)[0])
-        self.assertTrue(ctx.select([dict(file(), changes=200)], 1, 500)[2])
-        self.assertTrue(ctx.select([dict(file(), patch=None)], 1, 500)[2])
+            self.assertEqual(ctx.select([file(name)], 1, 500).patches, [])
+        self.assertFalse(ctx.select([dict(file(), previous_filename=".env")], 1, 500).patches)
+        self.assertFalse(ctx.select([file(code="-----BEGIN PRIVATE KEY-----")], 1, 500).patches)
+        self.assertTrue(ctx.select([dict(file(), changes=200)], 1, 500).gaps)
+        self.assertTrue(ctx.select([dict(file(), patch=None)], 1, 500).gaps)
 
     def test_context_uses_base_instructions(self):
         fetch = Mock(side_effect=get)
@@ -149,7 +148,7 @@ class ReviewTests(unittest.TestCase):
         result = dict(findings=[finding], gaps=[])
 
         def format_result():
-            return review.render("risk", HEAD, result, {"fmt.py": {1}}, [], None)
+            return review.render("risk", HEAD, result, {"fmt.py": {1}}, [], None)[1]
 
         body = format_result()
         self.assertIn("FIX RECOMMENDED", body)
@@ -175,17 +174,19 @@ class ReviewTests(unittest.TestCase):
         endpoint, _, data = send.call_args.args
         self.assertEqual(endpoint, "https://example.com/api/v1/chat/completions")
         self.assertEqual(data["model"], "demo")
-        self.assertEqual(data["max_tokens"], 1024)
+        self.assertEqual(set(data), {"model", "messages"})
         self.assertNotIn("return 2", data["messages"][0]["content"])
         self.assertIn("return 2", data["messages"][1]["content"])
-        for mode, caller, expected in [
-            ("risk", 999, 999),
-            ("risk", 3000, 2048),
-            ("release", 5000, 4096),
-            ("deep", 7000, 6144),
+        for mode, target in [
+            ("quick", "1,000"),
+            ("risk", "2,000"),
+            ("release", "4,000"),
+            ("deep", "6,000"),
         ]:
-            review.analyze(get, PR, dict(CONFIG, REVIEW_MODE=mode, MAX_OUTPUT_TOKENS=caller))
-            self.assertEqual(send.call_args.args[2]["max_tokens"], expected)
+            review.analyze(get, PR, dict(CONFIG, REVIEW_MODE=mode))
+            payload = send.call_args.args[2]
+            self.assertEqual(set(payload), {"model", "messages"})
+            self.assertIn(target + " visible output tokens", payload["messages"][0]["content"])
 
     def test_provider_failures_and_gaps(self):
         error = OSError("sensitive error message")
