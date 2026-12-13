@@ -132,6 +132,13 @@ Edit the canonical checkout. Run `python3 -m unittest discover -s tests -v`, ins
 
 The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The example uses `@v2.1.0`. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.1.0^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
 
+The `@advisory-stable` tag moves to the latest published GitHub Release, excluding drafts and prereleases. Callers that use it adopt those releases automatically. To operate the [tag updater](.github/workflows/advisory-stable-release.yml), install a dedicated GitHub App on this repository with **Contents** and **Workflows** write permissions. Set the `ADVISORY_STABLE_APP_ID` Actions variable and the `ADVISORY_STABLE_APP_PRIVATE_KEY` Actions secret here. The consuming repositories only need their usual review credentials.
+
+The updater requires an immutable release before it creates or advances `advisory-stable`. The published v2.1.0 release can stay on its current commit. To protect release tags in GitHub:
+
+1. Enable **Release immutability** in the repository settings before publishing the next release. GitHub applies this setting to future releases. [GitHub setup instructions](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
+2. Create an active tag ruleset matching exactly `refs/tags/v2.1.0`. Select **Restrict updates** and **Restrict deletions** with an empty bypass list. The separate `advisory-stable` tag needs to move when a new immutable release is published.
+
 ### Provider settings
 
 The default [OpenRouter endpoint](https://openrouter.ai/docs/api/reference/overview) accepts OpenAI-compatible Chat Completions requests. For another compatible service, change the caller's `with` block. Use a trusted HTTPS base URL and omit the final `/chat/completions`.
