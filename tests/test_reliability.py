@@ -296,6 +296,27 @@ class Publishing(unittest.TestCase):
                 self.assertIn(f":21:{HEAD}:{BASE} -->", body)
                 self.assertEqual(body.count("<!-- hobby-run:"), 1)
 
+    def test_legacy_review_survives_failure_unless_heading_proves_it_is_stale(self):
+        legacy = self.published_comment()
+        body = legacy["body"].split("\n\n<!-- hobby-run:")[0]
+        stale = body.replace(HEAD[:12], "d" * 12)
+        for previous in (
+            body,
+            body.replace("\n", "\r\n"),
+            body.replace(HEAD[:12], "unknown"),
+            review.MARKER + "\nOlder format\n" + stale,
+        ):
+            with self.subTest(previous=previous), patch("automation.review.summary") as report:
+                existing = dict(legacy, body=previous)
+                self.assertIsNone(self.attempt(30, TimeoutError(), existing))
+                self.assertIn("REQUEST_TIMEOUT", str(report.call_args_list))
+                self.assertIn("Kept the legacy review", str(report.call_args_list))
+                result = self.attempt(31, completion(), existing)
+                self.assertIn(f":31:{HEAD}:{BASE} -->", result["body"])
+        result = self.attempt(32, TimeoutError(), dict(legacy, body=stale))
+        self.assertIn("REQUEST_TIMEOUT", result["body"])
+        self.assertIn("hobby-failure:", result["body"])
+
     def test_replay_replaces_legacy_marker_without_commit_pair(self):
         bot = self.published_comment()
         bot["body"] = bot["body"].replace(f":22:{HEAD}:{BASE} -->", ":22 -->")
@@ -340,6 +361,8 @@ class Publishing(unittest.TestCase):
                     "github.event.pull_request.user.login",
                 ):
                     self.assertIn(login, job["if"])
+                self.assertNotIn("concurrency", caller)
+                continue
             for workflow in (caller, reusable):
                 concurrency = workflow["concurrency"]
                 for key in (

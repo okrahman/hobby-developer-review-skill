@@ -7,7 +7,20 @@ on:
 
 permissions: {}
 concurrency:
-  group: advisory-pr-${{ github.event.pull_request.number }}
+  # Keep rejected starts and reruns out of the active PR's cancellation group.
+  group: >-
+    advisory-${{ github.run_attempt == '1' &&
+      (github.event.action == 'synchronize' || github.event.action == 'converted_to_draft' ||
+       github.event.action == 'closed' || (
+      github.repository == 'okrahman/hobby-developer-review-skill' &&
+      (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.user.login == 'okrahman' || github.event.pull_request.user.login == 'openbotgit[bot]') &&
+      (github.actor == 'okrahman' || github.actor == 'openbotgit[bot]') &&
+      (github.triggering_actor == 'okrahman' || github.triggering_actor == 'openbotgit[bot]'))) &&
+      format('pr-{0}', github.event.pull_request.number) ||
+      format('run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: true
 
 jobs:

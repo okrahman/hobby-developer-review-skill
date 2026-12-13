@@ -24,12 +24,17 @@ from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
 from .redaction import redact
 from .supplement import CATEGORIES, CONTRACT, collect
 from .tickets import LINEAR_GRAPHQL, TICKET
+from .workflows import configured_commands
 
 MARKER = "<!-- hobby-project-review:v2 -->"
 # Only the host appends this internal signal, after rendering an unassessed result.
 FALLBACK = "\n\n<!-- hobby-review-unavailable -->"
 RUN_MARKER = re.compile(
     r"<!-- hobby-(run|failure):([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->"
+)
+LEGACY_HEADING = re.compile(
+    re.escape(MARKER) + r"\n\n## Hobby Developer Review\n\n"
+    r"\*\*(?:CLEAR|INCOMPLETE|FIX RECOMMENDED|BLOCK)\*\* · (?:Quick|Risk|Release|Deep|Auto) · `([0-9a-f]{12})`(?:\n|$)"
 )
 SEVERITY = ("Critical", "High", "Medium", "Low")
 
@@ -149,35 +154,6 @@ def checks_for(get, sha, repo=None):
         return {"runs": items, "truncated": truncated, "head_sha": sha}
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None
-
-
-def configured_commands(patches, supplement):
-    """Recognize common test invocations in supplied workflows, never shell output."""
-    sources = []
-    for patch in patches:
-        header, _, body = patch.partition("\n")
-        if re.search(r" \.github/workflows/[^/]+\.ya?ml$", header):
-            sources.extend(row[1:] for row in body.splitlines() if row.startswith(("+", " ")))
-    if supplement:
-        for item in supplement.related:
-            if item["kind"] == "workflow":
-                sources.extend(item["text"].splitlines())
-    commands = []
-    for line in sources:
-        command = re.sub(r"^(?:-\s*)?run:\s*", "", line.strip())
-        if (
-            re.fullmatch(
-                r"(?:(?:/usr/bin/)?python3? -m (?:unittest|pytest)|pytest|node --test|"
-                r"npm (?:run )?test|go test|cargo test)(?: [a-zA-Z0-9_./-]+)*",
-                command,
-            )
-            and len(command) <= 120
-            and command not in commands
-        ):
-            commands.append(command)
-            if len(commands) == 5:
-                break
-    return commands
 
 
 def ci_report(checks):
@@ -391,7 +367,7 @@ def analyze(get, pr, config):
             criteria = sum(len(t["criteria"]) for t in supplement.tickets)
         prompt = instructions(config["GITHUB_REPOSITORY"], mode) + (CONTRACT if supplement else "")
         prompt += budget.guidance(criteria, limits.output_limit)
-        commands = configured_commands(budget.patches, supplement)
+        commands = configured_commands(budget, supplement, snapshots)
         if commands:
             extra["configured_test_commands_unverified"] = commands
         budget, data = limits.fit(
@@ -504,7 +480,7 @@ def publish(api, config):
             item
             for item in pages(api, path, 100)
             if item["user"]["login"] == "github-actions[bot]"
-            and item["body"].startswith(MARKER + "\n")
+            and item["body"].startswith((MARKER + "\n", MARKER + "\r\n"))
         ),
         None,
     )
@@ -523,14 +499,23 @@ def publish(api, config):
     fallback = body.endswith(FALLBACK)
     body = body.removesuffix(FALLBACK)
     history = {"run": {}, "failure": {}}
+    has_revision = False
     if existing:
         for line in reversed(existing["body"].rstrip().splitlines()):
             marker = RUN_MARKER.fullmatch(line)
             if marker is None:
                 break
+            has_revision = True
             kind, scope, run_number, reviewed_head, reviewed_base = marker.groups()
             if (reviewed_head, reviewed_base) == (head, base):
                 history[kind][scope] = max(history[kind].get(scope, 0), int(run_number))
+
+    if fallback and existing and not has_revision:
+        # Older versions only recorded the abbreviated head in the heading.
+        heading = LEGACY_HEADING.match(existing["body"].replace("\r\n", "\n"))
+        if not heading or head.startswith(heading[1]):
+            summary("Kept the legacy review. See the analysis warning for the failed attempt.")
+            return
 
     if fallback and history["run"]:
         summary(

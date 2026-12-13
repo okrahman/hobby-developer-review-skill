@@ -55,7 +55,9 @@ failure paths. Never log credentials or raw prompts.
 - The [repository caller](.github/workflows/advisory-review.yml) restricts
   the PR author, original actor and triggering actor. Recheck the triggering
   actor when a failed-job rerun can reuse earlier preflight results.
-  Downstream callers choose their own restrictions.
+  Rejected starts and reruns use separate concurrency groups. Synchronization,
+  draft conversion and closure still cancel outdated work. Restricted callers
+  should check eligibility before entering the reusable workflow’s cancellation group.
 - Pass named secrets only. Analysis reads GitHub evidence and uses the
   provider and optional Linear credentials. Only the publisher needs PR
   write access. Keep provider and Linear credentials out of that job.
@@ -63,7 +65,8 @@ failure paths. Never log credentials or raw prompts.
   patch and constrain rendered content before publication. Serialize writes
   per PR, recheck eligibility and both commit SHAs immediately before
   writing, and update only the marked GitHub Actions bot comment. Preserve
-  each caller's publication history for that commit pair.
+  each caller's publication history for that commit pair. Preserve legacy
+  comments on failure unless the host heading proves the head changed.
 
 ## Distribution and local files
 
