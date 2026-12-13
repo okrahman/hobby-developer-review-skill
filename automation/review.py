@@ -6,20 +6,21 @@ import json
 import os
 import re
 import sys
+import time
+from dataclasses import asdict
 from http.client import HTTPException
-from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from . import providers, webhooks
 from .context import (
-    BUDGETS,
-    choose_mode,
     evidence,
     extra_context,
     instructions,
     redact,
     select,
 )
-from .supplement import CATEGORIES, CONTRACT, collect
+from .diagnostics import ReviewFailure, deprecation, provider_error, warn
+from .supplement import CATEGORIES, CONTRACT, Supplement, collect
 from .tickets import LINEAR_GRAPHQL, TICKET
 
 MARKER = "<!-- hobby-project-review:v2 -->"
@@ -58,7 +59,8 @@ def request(url, token, body=None, method=None, *, timeout=90, max_bytes=16_000_
 def github(path, **kwargs):
     if path.startswith(("/contents/", "/git/trees/")) or re.fullmatch(r"/issues/\d+", path):
         kwargs.update(
-            timeout=6, max_bytes=6_000_000 if path.startswith("/git/trees/") else 1_500_000
+            timeout=6,
+            max_bytes=6_000_000 if path.startswith("/git/trees/") else 1_500_000,
         )
     return request(
         "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
@@ -96,47 +98,6 @@ def checks_for(get, sha):
         return []
 
 
-def provider(config, mode, data, *, enhanced=False):
-    base = config["API_BASE_URL"].rstrip("/")
-    parts = urlsplit(base)
-    if (
-        parts.scheme != "https"
-        or not parts.hostname
-        or parts.username is not None
-        or parts.query
-        or parts.fragment
-        or not config["MODEL"].strip()
-    ):
-        raise ValueError("invalid model configuration")
-    limit = min(int(config["MAX_OUTPUT_TOKENS"]), BUDGETS[mode][1])
-    if limit <= 0:
-        raise ValueError("invalid token limit")
-    # OpenAI counts reasoning and visible output against this same ceiling.
-    limit_field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
-    body = {
-        "model": config["MODEL"],
-        limit_field: limit,
-        "messages": [
-            {
-                "role": "system",
-                "content": instructions(config["GITHUB_REPOSITORY"], mode)
-                + (CONTRACT if enhanced else ""),
-            },
-            {"role": "user", "content": data},
-        ],
-    }
-    response = request(base + "/chat/completions", config["REVIEW_API_KEY"], body)
-    if isinstance(response.get("usage"), dict):
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            value = response["usage"].get(key)
-            if type(value) is int:
-                summary(f"- {key}: {value}")
-    choice = response["choices"][0]
-    if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
-        raise ValueError("incomplete model response")
-    return json.loads(choice["message"]["content"])
-
-
 def clean(value):
     if not isinstance(value, str) or not value.strip() or len(value) > 1500:
         raise ValueError("invalid field")
@@ -157,7 +118,7 @@ def verdict(findings, gaps):
     return "INCOMPLETE" if gaps else "CLEAR"
 
 
-def render(mode, sha, result, locations, gaps, checks, supplement=None):
+def render(mode, sha, result, locations, gaps, checks, supplement=None, *, assessed=True):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
         raise ValueError("invalid review")
@@ -169,7 +130,9 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None):
         missing.extend(clean(item) for item in result["gaps"])
     context_rows = []
     if supplement:
-        context_rows, unresolved = supplement.assessment_rows(result, locations, clean)
+        context_rows, unresolved = supplement.assessment_rows(
+            result, locations, clean, assessed=assessed
+        )
         if unresolved:
             missing.append("One or more explicit criteria need follow-up")
     rows, valid = [], []
@@ -203,7 +166,11 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None):
             )
         rows.append((SEVERITY.index(item["severity"]), row))
     decision = verdict(valid, missing)
-    parts = [MARKER, "## Hobby Developer Review", f"**{decision}** · {mode.title()} · `{sha[:12]}`"]
+    parts = [
+        MARKER,
+        "## Hobby Developer Review",
+        f"**{decision}** · {mode.title()} · `{sha[:12]}`",
+    ]
     parts.extend(context_rows)
     parts.extend(row for _, row in sorted(rows))
     if private and rows:
@@ -219,36 +186,202 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None):
         else "no completed head checks supplied"
     )
     parts.append(f"Static review · {status} · no tests executed by this reviewer.")
-    return "\n\n".join(parts)
+    return decision, "\n\n".join(parts)
+
+
+ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    AttributeError,
+    RecursionError,
+    OverflowError,
+)
 
 
 def analyze(get, pr, config):
-    mode, gaps, checks, supplement = "auto", [], [], None
+    state = dict(
+        number=pr["number"],
+        head=pr["head"]["sha"],
+        base=pr["base"]["sha"],
+        mode="auto",
+        gaps=[],
+        checks=[],
+        supplement=None,
+        started=time.time(),
+    )
+    preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
+    deprecation(config, summary)
+    category = "UNKNOWN_ERROR"
     try:
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
-        mode = choose_mode(files, config["REVIEW_MODE"])
-        limit = min(int(config["MAX_DIFF_CHARS"]), BUDGETS[mode][0])
-        patches, locations, gaps = select(files, pr["changed_files"], limit)
-        if not patches:
-            raise ValueError("no usable patch")
-        checks = checks_for(get, pr["head"]["sha"])
-        extra = extra_context(get, pr, locations)
-        supplement = collect(get, request, config, pr, mode, files, patches, extra, summary)
+        category = "CONFIGURATION_ERROR"
+        budget = select(
+            files,
+            pr["changed_files"],
+            int(config.get("MAX_DIFF_CHARS", 150000)),
+            config["REVIEW_MODE"],
+            str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
+        )
+        mode, gaps = budget.mode, budget.gaps
+        state.update(mode=mode, gaps=gaps)
+        category = "UNKNOWN_ERROR"
+        if not budget.patches:
+            budget.report(summary, 0, preview)
+            raise ReviewFailure("NO_USABLE_PATCH")
+        checks = state["checks"] = checks_for(get, pr["head"]["sha"])
+        extra = extra_context(get, pr, budget.locations)
+        supplement = collect(get, request, config, pr, mode, files, budget.patches, extra, summary)
+        criteria = 0
         if supplement:
             extra["supplement"] = supplement.payload()
-        result = provider(
-            config, mode, evidence(mode, patches, extra, checks), enhanced=bool(supplement)
+            state["supplement"] = asdict(supplement)
+            criteria = sum(len(t["criteria"]) for t in supplement.tickets)
+        budget.report(summary, criteria, preview)
+        if preview:
+            summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
+            return None
+        state.update(
+            locations=budget.locations,
+            data=evidence(mode, budget.patches, extra, checks),
+            prompt=instructions(config["GITHUB_REPOSITORY"], mode)
+            + (CONTRACT if supplement else "")
+            + budget.guidance(criteria),
+            selected=sum(map(len, budget.patches)),
         )
-        body = render(mode, pr["head"]["sha"], result, locations, gaps, checks, supplement)
-        if len(body.encode()) > 45_000:
-            raise ValueError("oversized review")
+        category = "CONFIGURATION_ERROR"
+        routes = providers.configured(config)
+        if any(route.webhook for route in routes):
+            webhooks.validate(config)
+        category = "INVALID_REVIEW_SCHEMA"
+        return generate(config, routes, state)
+    except ERRORS as exc:
+        if preview:
+            warn(
+                f"Preview incomplete ({category}). Inference requests: 0. Inference cost: $0.00",
+                summary,
+            )
+            return None
+        return incomplete(state, failure_category(exc, category))
+
+
+def failure_category(exc, default):
+    if isinstance(exc, ReviewFailure):
+        return exc.category
+    if isinstance(exc, (OSError, json.JSONDecodeError, UnicodeError)):
+        return provider_error(exc)
+    return default
+
+
+def incomplete(state, category):
+    warn(f"Review INCOMPLETE ({category}).", summary)
+    summary(f"- Duration: {int(time.time() - state['started'])}s")
+    _, body = render(
+        state["mode"],
+        state["head"],
+        {"findings": [], "gaps": []},
+        {},
+        state["gaps"] + [f"Review unavailable ({category})"],
+        state["checks"],
+        Supplement(**state["supplement"]) if state["supplement"] else None,
+        assessed=False,
+    )
+    return body
+
+
+def resume_response(config, route, state, remaining, local):
+    reg = state["registration"]
+    job = reg["job_id"]
+    if local:
+        return route.poll(
+            request,
+            job,
+            time.monotonic() + min(remaining, state["until"] - time.time()),
+            immediate=True,
+        )
+    # Untrusted dispatches are only wakeups. Reconcile with the original provider.
+    try:
+        response = route.lookup(request, job)
+        waiting = providers.pending(response)
+    except ERRORS:
+        response = None
+        waiting = True
+    if waiting and time.time() < state["until"]:
+        summary("Still pending. Await another event or expiration.")
+        return None
+    # A durable, atomic claim covers duplicate dispatches and manual reruns.
+    try:
+        accepted = webhooks.notify(request, config, reg, "claim")
+    except ERRORS:
+        # Never overwrite a successful review or submit a fallback without a claim.
+        summary("Claim unavailable. Check the receiver before retrying the callback.")
+        return None
+    if not accepted:
+        summary("Callback already handled or superseded.")
+        return None
+    if response is None:
+        raise ValueError("retrieval failed")
+    if waiting:
+        return route.retrieve(request, job, 5, cancel=True)
+    return response
+
+
+def generate(config, routes, state, *, resume=False, local=False):
+    start = state["registration"]["attempt"] - 1 if resume else 0
+    deadline = float(config.get("REVIEW_DEADLINE", time.time() + 360))
+    for index in range(start, len(routes)):
+        route = routes[index]
+        remaining = deadline - time.time()
+        if remaining < 6:
+            return incomplete(state, "REQUEST_TIMEOUT")
+        summary(f"- Provider: {route.role} ({route.mode})")
+        try:
+            if resume and index == start:
+                response = resume_response(config, route, state, remaining, local)
+                if response is None:
+                    return None
+            else:
+                summary(f"- Submitted diff: {state['selected']:,} characters")
+                response = route.submit(
+                    request,
+                    state["prompt"],
+                    state["data"],
+                    min(90, remaining),
+                )
+                if route.background and providers.pending(response):
+                    if route.webhook:
+                        webhooks.snapshot(config, routes, index, state, response["id"])
+                        return None
+                    response = route.poll(
+                        request,
+                        response["id"],
+                        time.monotonic() + deadline - time.time(),
+                    )
+            result = route.parse(response, summary)
+        except providers.Unavailable as exc:
+            # A lost registration acknowledgement may still result in a dispatch.
+            if index + 1 == len(routes) or local:
+                return incomplete(state, exc.category)
+            summary(f"- Primary unavailable ({exc.category}). Trying fallback once.")
+            continue
+        decision, body = render(
+            state["mode"],
+            state["head"],
+            result,
+            state["locations"],
+            state["gaps"],
+            state["checks"],
+            Supplement(**state["supplement"]) if state["supplement"] else None,
+        )
+        if len(body.encode()) > 45000:
+            raise ReviewFailure("OVERSIZED_REVIEW")
+        summary("- Status: " + decision)
+        if decision == "INCOMPLETE":
+            warn("Review incomplete. Check coverage and acceptance criteria.", summary)
+        summary(f"- Completed by {route.role} · Duration: {time.time() - state['started']:.1f}s")
         return body
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-        # Exception text may contain private paths or provider data.
-        gaps.append("Review unavailable or invalid. Check workflow configuration and rerun.")
-        return render(
-            mode, pr["head"]["sha"], {"findings": [], "gaps": []}, {}, gaps, checks, supplement
-        )
 
 
 def summary(line):
@@ -268,9 +401,44 @@ def run_review(get, config):
         summary("Skipped a superseded pull request event.")
         return
     body = analyze(get, pr, config)
+    write_result(config, number, head, base, body)
+
+
+def write_result(config, number, head, base, body):
+    if not body:
+        return
     with open(config["GITHUB_OUTPUT"], "a") as output:
-        print(f"head={head}\nbase={base}", file=output)
+        print(f"number={number}\nhead={head}\nbase={base}", file=output)
         print("comment=" + base64.b64encode(body.encode()).decode(), file=output)
+
+
+def resume_review(get, config, callback=None):
+    routes = providers.configured(config)
+    state = webhooks.restore(config, routes, callback)
+    number = state["number"]
+    pr = get(f"/pulls/{number}")
+    if (
+        not eligible(pr, config["GITHUB_REPOSITORY"])
+        or pr["head"]["sha"] != state["head"]
+        or pr["base"]["sha"] != state["base"]
+    ):
+        summary("Skipped superseded review.")
+        return
+    local = callback is None
+    if local and config.get("UPLOADED") == "success":
+        try:
+            if webhooks.notify(request, config, state["registration"], "register"):
+                summary("Registered background review.")
+                return
+        except ERRORS:
+            pass
+    if local:
+        summary("Registration unavailable. Polling the submitted response.")
+    try:
+        body = generate(config, routes, state, resume=True, local=local)
+    except ERRORS as exc:
+        body = incomplete(state, failure_category(exc, "INVALID_REVIEW_SCHEMA"))
+    write_result(config, number, state["head"], state["base"], body)
 
 
 def publish(api, config):
@@ -304,7 +472,13 @@ def publish(api, config):
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["analyze"]:
-        run_review(github, os.environ)
+        if os.getenv("GITHUB_EVENT_NAME") == "repository_dispatch":
+            with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+                resume_review(github, os.environ, json.load(event)["client_payload"])
+        else:
+            run_review(github, os.environ)
+    elif sys.argv[1:] == ["register"]:
+        resume_review(github, os.environ)
     elif sys.argv[1:] == ["publish"]:
         publish(github, os.environ)
     else:

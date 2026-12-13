@@ -4,6 +4,10 @@ on:
     types: [opened, ready_for_review]
   workflow_dispatch:
     inputs:
+      budget_preview:
+        description: Preview review budget only (no inference or comment)
+        type: boolean
+        default: false
       pr_number:
         description: Open PR number to review at its latest commit
         required: true
@@ -23,9 +27,11 @@ jobs:
       checks: read
       issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.1.0
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.3.0
     with:
       pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      api_base_url: ${{ vars.REVIEW_API_BASE_URL }}
+      budget_preview: ${{ inputs.budget_preview || false }}
       model: ${{ vars.REVIEW_MODEL }}
       github_issues_enabled: true
       expanded_context: true

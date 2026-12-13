@@ -1,0 +1,54 @@
+name: Review PR
+on:
+  repository_dispatch:
+    types: [hobby_review_completed]
+  pull_request:
+    types: [opened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      budget_preview:
+        description: Preview review budget only (no inference or comment)
+        type: boolean
+        default: false
+      pr_number:
+        description: Open PR number to review at its latest commit
+        required: true
+        type: number
+
+permissions: {}
+jobs:
+  restore:
+    if: github.event_name == 'repository_dispatch'
+    permissions:
+      actions: read
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/restore.yml@v2.3.0
+  review:
+    needs: restore
+    if: >-
+      !cancelled() && (
+      (github.event_name == 'repository_dispatch' && needs.restore.result == 'success') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'pull_request' &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository))
+    permissions:
+      contents: read
+      checks: read
+      issues: read
+      pull-requests: write
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.3.0
+    with:
+      pr_number: ${{ inputs.pr_number || github.event.pull_request.number || 0 }}
+      api_base_url: ${{ vars.REVIEW_API_BASE_URL }}
+      budget_preview: ${{ inputs.budget_preview || false }}
+      model: ${{ vars.REVIEW_MODEL }}
+      api_format: responses
+      background: true
+      completion_mode: webhook
+      webhook_registration_url: ${{ vars.WEBHOOK_REGISTRATION_URL }}
+      background_timeout_minutes: 30
+    secrets:
+      REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+      WEBHOOK_REGISTRATION_TOKEN: ${{ secrets.WEBHOOK_REGISTRATION_TOKEN }}
+      REVIEW_STATE_KEY: ${{ secrets.REVIEW_STATE_KEY }}

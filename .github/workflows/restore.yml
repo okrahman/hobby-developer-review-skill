@@ -1,0 +1,32 @@
+name: Restore encrypted review for callback
+on:
+  workflow_call:
+
+# Keep cross-run access out of the inference job and ordinary callers.
+permissions:
+  actions: read
+jobs:
+  restore:
+    if: github.event_name == 'repository_dispatch' && github.event.action == 'hobby_review_completed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check source run
+        env:
+          SOURCE_RUN: ${{ github.event.client_payload.run_id }}
+          SOURCE_ATTEMPT: ${{ github.event.client_payload.run_attempt }}
+        run: |
+          [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: review-${{ github.event.client_payload.run_attempt }}
+          run-id: ${{ github.event.client_payload.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/incoming
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: callback-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/incoming/review.enc
+          retention-days: 1
+          if-no-files-found: error

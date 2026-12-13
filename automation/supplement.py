@@ -74,7 +74,7 @@ class Supplement:
         for note in sorted(self.notes):
             summary("- " + note)
 
-    def assessment_rows(self, result, locations, clean):
+    def assessment_rows(self, result, locations, clean, *, assessed=True):
         parts = ["**Review context** — " + self.counts()]
         if self.notes:
             parts.append("**Context limits** — " + " · ".join(sorted(self.notes)))
@@ -112,12 +112,12 @@ class Supplement:
                     or type(line) is not int
                     or line not in citations.get(path, ())
                 ):
-                    status = "Unverified"
+                    status = "Unverified" if assessed else "Not assessed"
                 if status != "Satisfied":
                     unresolved = True
                 citation = (
                     "—"
-                    if status == "Unverified"
+                    if status in ("Unverified", "Not assessed")
                     else f"{clean(TICKET.sub('[ticket]', path))}:{line}"
                 )
                 label = (

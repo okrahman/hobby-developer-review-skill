@@ -42,7 +42,7 @@ Prefer completed CI covering the exact revision, then the smallest relevant safe
 
 Use isolated fixtures, mocks, disposable databases, and documented dry runs. Keep unrelated credentials out of the environment. Avoid installs, network access, and untrusted project execution when isolation is unavailable. Never deploy, send messages, change flags, contact real customers, or mutate external services to validate a review. Treat any authorized read of shared state as a point-in-time observation.
 
-In automated static reviews, use only supplied evidence. Do not run commands, delegate, request more model calls, or assume access to missing files. Follow the host's structured output contract. Report material gaps even if a confident conclusion would be shorter.
+In automated static reviews, use only supplied evidence. Do not run commands, delegate, request more model calls, or assume access to missing files. The host manages background retrieval and any provider failover. Follow its structured output contract. Report material gaps even if a confident conclusion would be shorter.
 
 When a review involves a feature flag already in use, inspect both settings and the behavior when configuration is missing. Distinguish a safe default in source from an observed runtime setting. Never require a flag service for an unrelated change.
 
