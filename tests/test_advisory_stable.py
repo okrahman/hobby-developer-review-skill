@@ -43,6 +43,7 @@ class AdvisoryStableTests(unittest.TestCase):
             "draft": False,
             "prerelease": False,
             "published_at": "2026-01-01T00:00:00Z",
+            "immutable": True,
         }
         release.update(overrides)
         return subprocess.run(
@@ -53,11 +54,28 @@ class AdvisoryStableTests(unittest.TestCase):
             capture_output=True,
         )
 
-    def test_current_release_peels_annotated_tag_and_is_noop(self):
+    def test_current_mutable_release_peels_annotated_tag_and_is_noop(self):
         self.assertNotEqual(self.git("rev-parse", "v2.1.0"), self.old)
-        result = self.verify("v2.1.0")
+        result = self.verify("v2.1.0", immutable=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [f"current={self.old}", f"target={self.old}"])
+
+    def test_rejects_repointed_mutable_release(self):
+        self.git("tag", "-fa", "v2.1.0", self.latest, "-m", "Repoint legacy release")
+        self.assertEqual(self.git("rev-parse", "v2.1.0^{commit}"), self.latest)
+        for immutable in (False, None, "true"):
+            with self.subTest(immutable=immutable):
+                result = self.verify("v2.1.0", immutable=immutable)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires a GitHub release marked immutable", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.git("rev-parse", STABLE_REF), self.old)
+
+    def test_rejects_bootstrapping_from_mutable_release(self):
+        self.git("tag", "-d", "advisory-stable")
+        result = self.verify("v2.1.0", immutable=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires a GitHub release marked immutable", result.stderr)
 
     def test_advances_to_new_stable_and_rejects_downgrade(self):
         result = self.verify("v2.2.0")
