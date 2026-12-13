@@ -24,3 +24,20 @@ jobs:
         run: |
           bash -n scripts/sync-local.sh
           python3 -m unittest discover -s tests -v
+      - name: Lint advisory and example workflows
+        shell: bash
+        run: |
+          lint_dir=$(mktemp -d)
+          trap 'rm -rf "$lint_dir"' EXIT
+          archive="$lint_dir/actionlint.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$lint_dir" actionlint
+          "$lint_dir/actionlint" .github/workflows/advisory-review.yml examples/*.yml
+      - name: Test advisory workflow gates
+        working-directory: tests/workflow
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test advisory-review.test.mjs
