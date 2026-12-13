@@ -1,28 +1,36 @@
 """Run from the trusted workflow checkout with python3 -m automation.review."""
 
 import base64
+import hashlib
 import html
 import json
 import os
 import re
 import sys
+import time
+from collections import Counter
 from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .budget import InputBudget
 from .context import (
-    BUDGETS,
-    choose_mode,
-    evidence,
     extra_context,
     instructions,
-    redact,
+    read_source,
     select,
 )
+from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
+from .redaction import redact
 from .supplement import CATEGORIES, CONTRACT, collect
 from .tickets import LINEAR_GRAPHQL, TICKET
 
 MARKER = "<!-- hobby-project-review:v2 -->"
+# Only the host appends this internal signal, after rendering an unassessed result.
+FALLBACK = "\n\n<!-- hobby-review-unavailable -->"
+RUN_MARKER = re.compile(
+    r"<!-- hobby-(run|failure):([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->"
+)
 SEVERITY = ("Critical", "High", "Medium", "Low")
 
 
@@ -45,6 +53,10 @@ def request(url, token, body=None, method=None, *, timeout=90, max_bytes=16_000_
         },
         data=json.dumps(body).encode() if body is not None else None,
     )
+    return read_json(req, timeout, max_bytes)
+
+
+def read_json(req, timeout, max_bytes):
     try:
         with build_opener(NoRedirect).open(req, timeout=timeout) as response:
             raw = response.read(max_bytes + 1)
@@ -84,57 +96,148 @@ def eligible(pr, repo):
     )
 
 
-def checks_for(get, sha):
+CHECK_LABELS = {
+    "success": "Passed",
+    "failure": "Failed",
+    "skipped": "Skipped",
+    "cancelled": "Cancelled",
+    "pending": "Pending",
+    "neutral": "Neutral",
+    "timed_out": "Timed out",
+    "action_required": "Action required",
+    "stale": "Stale",
+    "startup_failure": "Startup failure",
+    "other": "Other",
+}
+
+
+def checks_for(get, sha, repo=None):
     try:
-        runs = get(f"/commits/{sha}/check-runs?per_page=100")["check_runs"]
-        return [
-            {"name": redact(c["name"])[:100], "result": c["conclusion"]}
-            for c in runs
-            if c.get("head_sha") == sha and c.get("conclusion")
-        ][:30]
-    except (OSError, ValueError, KeyError):
-        return []
+        page = get(f"/commits/{sha}/check-runs?per_page=100")
+        runs = page["check_runs"]
+        if not isinstance(runs, list):
+            raise ValueError("invalid checks")
+        matches = [c for c in runs if c.get("head_sha") == sha]
+        items = []
+        for check in matches[:30]:
+            result = check.get("conclusion")
+            if result is None and check.get("status") in (
+                "queued",
+                "in_progress",
+                "pending",
+                "waiting",
+                "requested",
+            ):
+                result = "pending"
+            items.append(
+                {
+                    "name": redact(check["name"])[:100],
+                    "result": result if result in CHECK_LABELS else "other",
+                }
+            )
+            check_id = check.get("id")
+            if repo and type(check_id) is int and check_id > 0:
+                url = f"https://github.com/{repo}/runs/{check_id}"
+                if check.get("html_url") == url:
+                    items[-1]["url"] = url
+                elif re.fullmatch(
+                    rf"https://github.com/{re.escape(repo)}/actions/runs/[0-9]+/job/{check_id}",
+                    str(check.get("html_url")),
+                ):
+                    items[-1]["url"] = check["html_url"]
+        truncated = len(matches) > 30 or page.get("total_count", len(runs)) > len(runs)
+        return {"runs": items, "truncated": truncated, "head_sha": sha}
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
 
 
-def provider(config, mode, data, *, enhanced=False):
-    base = config["API_BASE_URL"].rstrip("/")
-    parts = urlsplit(base)
+def configured_commands(patches, supplement):
+    """Recognize common test invocations in supplied workflows, never shell output."""
+    sources = []
+    for patch in patches:
+        header, _, body = patch.partition("\n")
+        if re.search(r" \.github/workflows/[^/]+\.ya?ml$", header):
+            sources.extend(row[1:] for row in body.splitlines() if row.startswith(("+", " ")))
+    if supplement:
+        for item in supplement.related:
+            if item["kind"] == "workflow":
+                sources.extend(item["text"].splitlines())
+    commands = []
+    for line in sources:
+        command = re.sub(r"^(?:-\s*)?run:\s*", "", line.strip())
+        if (
+            re.fullmatch(
+                r"(?:(?:/usr/bin/)?python3? -m (?:unittest|pytest)|pytest|node --test|"
+                r"npm (?:run )?test|go test|cargo test)(?: [a-zA-Z0-9_./-]+)*",
+                command,
+            )
+            and len(command) <= 120
+            and command not in commands
+        ):
+            commands.append(command)
+            if len(commands) == 5:
+                break
+    return commands
+
+
+def ci_report(checks):
+    if checks is None:
+        return "**CI status** · Head checks unavailable"
+    runs = checks["runs"]
+    if not runs and not checks["truncated"]:
+        return "**CI status** · No checks found for this head"
+    counts = Counter(c["result"] for c in runs)
+    rows = [f"**CI status** · {len(runs)} sampled head checks"]
+    if checks["truncated"]:
+        rows[0] += " · Sample truncated"
+    for result, label in CHECK_LABELS.items():
+        if counts[result] or result in ("success", "failure", "skipped", "cancelled", "pending"):
+            rows.append(f"- {label}: {counts[result]}")
+    if checks.get("head_sha"):
+        rows.append(f"Check revision: `{checks['head_sha'][:12]}`")
+    for run in runs:
+        label = clean(run["name"].strip() or "Unnamed check")
+        if "url" in run:
+            label = f"[{label}]({run['url']})"
+        rows.append(f"- {label} — {run['result']}")
+    return "\n".join(rows)
+
+
+def provider(config, prompt, data, selected, output_limit):
+    base = config.get("API_BASE_URL", "").rstrip("/")
+    try:
+        parts = urlsplit(base)
+        port = parts.port
+    except ValueError:
+        raise ReviewFailure("CONFIGURATION_ERROR") from None
     if (
         parts.scheme != "https"
         or not parts.hostname
+        or port == 0
+        or any(c.isspace() for c in base)
         or parts.username is not None
         or parts.query
         or parts.fragment
-        or not config["MODEL"].strip()
+        or not config.get("MODEL", "").strip()
+        or not config.get("REVIEW_API_KEY", "").strip()
     ):
-        raise ValueError("invalid model configuration")
-    limit = min(int(config["MAX_OUTPUT_TOKENS"]), BUDGETS[mode][1])
-    if limit <= 0:
-        raise ValueError("invalid token limit")
-    # OpenAI counts reasoning and visible output against this same ceiling.
-    limit_field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
+        raise ReviewFailure("CONFIGURATION_ERROR")
     body = {
         "model": config["MODEL"],
-        limit_field: limit,
         "messages": [
-            {
-                "role": "system",
-                "content": instructions(config["GITHUB_REPOSITORY"], mode)
-                + (CONTRACT if enhanced else ""),
-            },
+            {"role": "system", "content": prompt},
             {"role": "user", "content": data},
         ],
     }
-    response = request(base + "/chat/completions", config["REVIEW_API_KEY"], body)
-    if isinstance(response.get("usage"), dict):
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            value = response["usage"].get(key)
-            if type(value) is int:
-                summary(f"- {key}: {value}")
-    choice = response["choices"][0]
-    if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
-        raise ValueError("incomplete model response")
-    return json.loads(choice["message"]["content"])
+    if output_limit:
+        field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
+        body[field] = output_limit
+    summary(f"- Inference requests: 1 · Submitted diff: {selected:,} characters")
+    try:
+        response = request(base + "/chat/completions", config["REVIEW_API_KEY"], body)
+    except (OSError, ValueError) as exc:
+        raise ReviewFailure(provider_error(exc)) from None
+    return parse_chat(response, summary)
 
 
 def clean(value):
@@ -157,7 +260,9 @@ def verdict(findings, gaps):
     return "INCOMPLETE" if gaps else "CLEAR"
 
 
-def render(mode, sha, result, locations, gaps, checks, supplement=None):
+def render(
+    mode, sha, result, locations, gaps, checks, supplement=None, *, assessed=True, coverage=""
+):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
         raise ValueError("invalid review")
@@ -169,7 +274,9 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None):
         missing.extend(clean(item) for item in result["gaps"])
     context_rows = []
     if supplement:
-        context_rows, unresolved = supplement.assessment_rows(result, locations, clean)
+        context_rows, unresolved = supplement.assessment_rows(
+            result, locations, clean, assessed=assessed
+        )
         if unresolved:
             missing.append("One or more explicit criteria need follow-up")
     rows, valid = [], []
@@ -212,43 +319,154 @@ def render(mode, sha, result, locations, gaps, checks, supplement=None):
         parts.append("No actionable defects found in the supplied changes.")
     if missing:
         parts.append("**Coverage** — " + " · ".join(missing))
-    successes = sum(c["result"] == "success" for c in checks)
-    status = (
-        f"{successes}/{len(checks)} sampled head checks successful"
-        if checks
-        else "no completed head checks supplied"
-    )
-    parts.append(f"Static review · {status} · no tests executed by this reviewer.")
-    return "\n\n".join(parts)
+    if coverage:
+        parts.append(coverage)
+    parts.append(ci_report(checks))
+    parts.append("Static review · no tests executed by this reviewer.")
+    return decision, "\n\n".join(parts)
+
+
+def coverage_report(budget, private, commands=()):
+    rows = []
+    if commands:
+        rows.append(
+            "Configured commands (execution unverified): "
+            + ", ".join(f"`{command}`" for command in commands)
+        )
+    for path, reason in budget.exclusions[:12]:
+        label = TICKET.sub("[ticket]", path) if private else path
+        rows.append(f"- {clean(label[:140].strip() or 'Unnamed file')} — {reason}")
+    if len(budget.exclusions) > 12:
+        rows.append(f"- {len(budget.exclusions) - 12} more exclusions")
+    for row in rows:
+        summary(row)
+    details = ["**Review coverage** — " + budget.details()]
+    if budget.tokens:
+        details.append(budget.tokens)
+    return "  \n".join(details + rows)
 
 
 def analyze(get, pr, config):
-    mode, gaps, checks, supplement = "auto", [], [], None
+    started = time.monotonic()
+    preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
+    mode, gaps, checks, supplement = "auto", [], None, None
+    coverage = ""
+    category = "UNKNOWN_ERROR"
     try:
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
-        mode = choose_mode(files, config["REVIEW_MODE"])
-        limit = min(int(config["MAX_DIFF_CHARS"]), BUDGETS[mode][0])
-        patches, locations, gaps = select(files, pr["changed_files"], limit)
-        if not patches:
-            raise ValueError("no usable patch")
-        checks = checks_for(get, pr["head"]["sha"])
-        extra = extra_context(get, pr, locations)
-        supplement = collect(get, request, config, pr, mode, files, patches, extra, summary)
+        category = "CONFIGURATION_ERROR"
+        limits = InputBudget.load(config)
+        selection = (
+            files,
+            pr["changed_files"],
+            int(config.get("MAX_DIFF_CHARS", 150000)),
+            config["REVIEW_MODE"],
+            str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
+        )
+        # Only changed YAML fragments with missing context need a pinned head read.
+        # Cache failures too, so re-selection for token limits cannot double the reads.
+        snapshots = {}
+
+        def yaml_head(path):
+            if path not in snapshots and len(snapshots) < 12:
+                source = read_source(get, path, pr["head"]["sha"])
+                snapshots[path] = source if len(source) <= 200_000 else ""
+            return snapshots.get(path, "")
+
+        budget = select(*selection, yaml_head=yaml_head)
+        mode, gaps = budget.mode, budget.gaps
+        category = "UNKNOWN_ERROR"
+        if not budget.patches:
+            budget.report(summary, 0, preview, limits.output_limit)
+            coverage = coverage_report(budget, False)
+            raise ReviewFailure("NO_USABLE_PATCH")
+        checks = checks_for(get, pr["head"]["sha"], config["GITHUB_REPOSITORY"])
+        extra = extra_context(get, pr, budget.locations)
+        supplement = collect(
+            get, request, config, pr, mode, files, budget.patches, extra, summary, read_json
+        )
+        criteria = 0
         if supplement:
             extra["supplement"] = supplement.payload()
-        result = provider(
-            config, mode, evidence(mode, patches, extra, checks), enhanced=bool(supplement)
+            criteria = sum(len(t["criteria"]) for t in supplement.tickets)
+        prompt = instructions(config["GITHUB_REPOSITORY"], mode) + (CONTRACT if supplement else "")
+        prompt += budget.guidance(criteria, limits.output_limit)
+        commands = configured_commands(budget.patches, supplement)
+        if commands:
+            extra["configured_test_commands_unverified"] = commands
+        budget, data = limits.fit(
+            budget,
+            prompt,
+            extra,
+            checks,
+            supplement,
+            lambda remaining: select(*selection, patch_bytes=remaining, yaml_head=yaml_head),
         )
-        body = render(mode, pr["head"]["sha"], result, locations, gaps, checks, supplement)
+        gaps = budget.gaps
+        if supplement:
+            supplement.report(summary)
+        budget.report(summary, criteria, preview, limits.output_limit)
+        coverage = coverage_report(
+            budget,
+            supplement and supplement.private,
+            extra.get("configured_test_commands_unverified", ()),
+        )
+        if preview:
+            summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
+            return None
+        category = "INVALID_REVIEW_SCHEMA"
+        result = provider(config, prompt, data, sum(map(len, budget.patches)), limits.output_limit)
+        coverage += "  \nInference requests: 1"
+        decision, body = render(
+            mode,
+            pr["head"]["sha"],
+            result,
+            budget.locations,
+            gaps,
+            checks,
+            supplement,
+            coverage=coverage,
+        )
         if len(body.encode()) > 45_000:
-            raise ValueError("oversized review")
+            raise ReviewFailure("OVERSIZED_REVIEW")
+        if decision == "INCOMPLETE":
+            warn("Review incomplete. Check coverage and acceptance criteria.", summary)
+        summary("- Status: " + decision)
         return body
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-        # Exception text may contain private paths or provider data.
-        gaps.append("Review unavailable or invalid. Check workflow configuration and rerun.")
-        return render(
-            mode, pr["head"]["sha"], {"findings": [], "gaps": []}, {}, gaps, checks, supplement
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        RecursionError,
+        OverflowError,
+    ) as exc:
+        # Never log exception text, provider messages or private context.
+        if isinstance(exc, ReviewFailure):
+            category = exc.category
+        if preview:
+            warn(
+                f"Preview incomplete ({category}). Inference requests: 0. Inference cost: $0.00",
+                summary,
+            )
+            return None
+        warn(f"Review INCOMPLETE ({category}).", summary)
+        _, body = render(
+            mode,
+            pr["head"]["sha"],
+            {"findings": [], "gaps": []},
+            {},
+            gaps + [f"Review unavailable ({category})"],
+            checks,
+            supplement,
+            assessed=False,
+            coverage=coverage,
         )
+        return body + FALLBACK
+    finally:
+        summary(f"- Duration: {time.monotonic() - started:.1f}s")
 
 
 def summary(line):
@@ -268,6 +486,8 @@ def run_review(get, config):
         summary("Skipped a superseded pull request event.")
         return
     body = analyze(get, pr, config)
+    if body is None:
+        return
     with open(config["GITHUB_OUTPUT"], "a") as output:
         print(f"head={head}\nbase={base}", file=output)
         print("comment=" + base64.b64encode(body.encode()).decode(), file=output)
@@ -281,7 +501,7 @@ def publish(api, config):
     path = f"/issues/{number}/comments"
     existing = next(
         (
-            item["id"]
+            item
             for item in pages(api, path, 100)
             if item["user"]["login"] == "github-actions[bot]"
             and item["body"].startswith(MARKER + "\n")
@@ -289,17 +509,58 @@ def publish(api, config):
         None,
     )
     pr = api(f"/pulls/{number}")
+    head, base = config["HEAD_SHA"], config["BASE_SHA"]
     if (
         not eligible(pr, config["GITHUB_REPOSITORY"])
-        or pr["head"]["sha"] != config["HEAD_SHA"]
-        or pr["base"]["sha"] != config["BASE_SHA"]
+        or pr["head"]["sha"] != head
+        or pr["base"]["sha"] != base
     ):
         summary("Skipped publication because the pull request changed.")
         return
+
+    # Completed assessments (including coverage-limited INCOMPLETE) always take
+    # precedence over diagnostics for the same pair, across all callers.
+    fallback = body.endswith(FALLBACK)
+    body = body.removesuffix(FALLBACK)
+    history = {"run": {}, "failure": {}}
+    if existing:
+        for line in reversed(existing["body"].rstrip().splitlines()):
+            marker = RUN_MARKER.fullmatch(line)
+            if marker is None:
+                break
+            kind, scope, run_number, reviewed_head, reviewed_base = marker.groups()
+            if (reviewed_head, reviewed_base) == (head, base):
+                history[kind][scope] = max(history[kind].get(scope, 0), int(run_number))
+
+    if fallback and history["run"]:
+        summary(
+            "Kept the completed review for these commits. See the analysis warning for the failed attempt."
+        )
+        return
+    kind = "failure" if fallback else "run"
+    published_runs = history[kind]
+
+    # Replays keep their original run number, but manual replays can review new commits.
+    if config.get("GITHUB_RUN_NUMBER") and config.get("GITHUB_WORKFLOW_REF"):
+        workflow = config["GITHUB_WORKFLOW_REF"].split("@", 1)[0]
+        scope = hashlib.sha256(workflow.encode()).hexdigest()[:16]
+        run_number = int(config["GITHUB_RUN_NUMBER"])
+        if published_runs.get(scope, 0) > run_number:
+            summary(
+                "Skipped publication because a newer run already published this type of result."
+            )
+            return
+        published_runs[scope] = run_number
+    if published_runs:
+        footer = "\n".join(
+            f"<!-- hobby-{kind}:{scope}:{run_number}:{head}:{base} -->"
+            for scope, run_number in sorted(published_runs.items())
+        )
+        body += f"\n\n{footer}"
     if existing is None:
         api(path, body={"body": body}, method="POST")
     else:
-        api(f"/issues/comments/{existing}", body={"body": body}, method="PATCH")
+        api(f"/issues/comments/{existing['id']}", body={"body": body}, method="PATCH")
 
 
 if __name__ == "__main__":

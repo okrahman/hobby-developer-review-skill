@@ -61,6 +61,7 @@ class Supplement:
         return (
             f"GitHub issues: {github} · Linear tickets: {len(self.tickets) - github} · "
             f"Related source files: {kinds['caller'] + kinds['dependency']} · "
+            f"Reusable workflows: {kinds['workflow']} · "
             f"Tests: {kinds['test']} · Docs: {kinds['doc']}"
         )
 
@@ -74,13 +75,13 @@ class Supplement:
         for note in sorted(self.notes):
             summary("- " + note)
 
-    def assessment_rows(self, result, locations, clean):
+    def assessment_rows(self, result, locations, clean, *, assessed=True):
         parts = ["**Review context** — " + self.counts()]
         if self.notes:
             parts.append("**Context limits** — " + " · ".join(sorted(self.notes)))
         citations = dict(locations)
         for item in self.related:
-            if item["kind"] != "doc":
+            if item["kind"] not in ("doc", "workflow"):
                 start = item["start"]
                 citations[item["path"]] = range(start, start + len(item["text"].split("\n")))
         entries = result.get("assessments", [])
@@ -112,12 +113,12 @@ class Supplement:
                     or type(line) is not int
                     or line not in citations.get(path, ())
                 ):
-                    status = "Unverified"
+                    status = "Unverified" if assessed else "Not assessed"
                 if status != "Satisfied":
                     unresolved = True
                 citation = (
                     "—"
-                    if status == "Unverified"
+                    if status in ("Unverified", "Not assessed")
                     else f"{clean(TICKET.sub('[ticket]', path))}:{line}"
                 )
                 label = (
@@ -130,7 +131,7 @@ class Supplement:
         return parts, unresolved
 
 
-def collect(get, send, config, pr, mode, files, patches, nearby, summary):
+def collect(get, send, config, pr, mode, files, patches, nearby, summary, read_json):
     tickets_on = enabled(config, "LINEAR_ENABLED") or enabled(
         config, "REVIEW_GITHUB_ISSUES_ENABLED"
     )
@@ -142,6 +143,16 @@ def collect(get, send, config, pr, mode, files, patches, nearby, summary):
     if tickets_on:
         extra.tickets = retrieve(get, send, config, pr, count, text, extra.notes)
     if expanded:
-        extra.related = discover(get, pr, files, patches, nearby, reads, chars, extra.notes)
-    extra.report(summary)
+        extra.related = discover(
+            get,
+            pr,
+            files,
+            patches,
+            nearby,
+            reads,
+            chars,
+            extra.notes,
+            allowlist=config.get("WORKFLOW_REPOSITORY_ALLOWLIST", ""),
+            read_json=read_json,
+        )
     return extra

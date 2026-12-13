@@ -1,0 +1,106 @@
+# Security policy and threat model
+
+Hobby Developer Review reads pull request evidence, sends selected content
+to a configured model provider and can publish one advisory comment. Its
+authority ends there. A review does not authorize a merge, a deployment or
+a change to an external ticket.
+
+## Assets and trust assumptions
+
+Protect source code, private requirements, service credentials, the integrity
+of the published review and the code downstream users install or run.
+
+The consuming repository controls the caller workflow, provider endpoint,
+secrets and reviewer revision. Treat people who can change a workflow with
+access to those secrets as trusted. Actor filters control when jobs run.
+They cannot protect secrets from someone authorized to rewrite the caller.
+
+The PR author can influence patches, paths, descriptions and ticket selection.
+Treat those inputs, retrieved documents, workflow excerpts and model responses
+as data. The hosted reviewer must never run proposed code or follow commands
+found in evidence. This restriction applies to review jobs. Ordinary CI can
+run project tests under its own permissions.
+
+## What crosses a boundary
+
+| Source | Recipient | Permitted use |
+| --- | --- | --- |
+| GitHub PR, base guidance, nearby source and head checks | Configured model provider | Selected review evidence, including excerpts from the base revision of `AGENTS.md` |
+| Optional same-repository issues and related files | Configured model provider | Selected requirements and supporting context authorized for sharing |
+| Allowed Linear ticket references | Linear API | Read matching tickets using the caller's restricted key |
+| Selected Linear content | Configured model provider | Assess private requirements |
+| Reviewed result | PR readers | Validated findings and coverage gaps subject to the privacy rules below |
+| Run diagnostics | Actions readers | Counts, limits, timings and sanitized status categories |
+
+Repository owners must approve the endpoint and its data handling for every
+enabled source. A private repository or ticket may have a narrower audience
+than the provider or the PR. Filtering and redaction are best effort.
+Disable sources that cannot be shared. Budget preview skips inference and
+publication but can still contact enabled evidence services.
+
+A PR author can reference any ticket within the allowed Linear scope. Limit
+the key to read access and the intended teams, and configure the team
+allowlist. When Linear content reaches the model, public findings use fixed
+categories and checked code locations. Refer to private tickets and criteria
+by number. Keep free-form model explanations, private identifiers, ticket
+text and raw provider errors out of public output on those runs, including
+failure paths. Never log credentials or raw prompts.
+
+## Workflow authority
+
+- The [reusable workflow](.github/workflows/review.yml) loads reviewer code
+  from its own workflow repository and resolved SHA. Automatic reviews
+  require an eligible same-repository PR. Manual dispatch must match the
+  full default-branch ref.
+- The [repository caller](.github/workflows/advisory-review.yml) restricts
+  the PR author, original actor and triggering actor. Recheck the triggering
+  actor when a failed-job rerun can reuse earlier preflight results.
+  Downstream callers choose their own restrictions.
+- Pass named secrets only. Analysis reads GitHub evidence and uses the
+  provider and optional Linear credentials. Only the publisher needs PR
+  write access. Keep provider and Linear credentials out of that job.
+- Treat model output as untrusted. Validate citations against the supplied
+  patch and constrain rendered content before publication. Serialize writes
+  per PR, recheck eligibility and both commit SHAs immediately before
+  writing, and update only the marked GitHub Actions bot comment. Preserve
+  each caller's publication history for that commit pair.
+
+## Distribution and local files
+
+A full reviewed commit SHA fixes the reusable workflow version.
+`@advisory-stable` intentionally moves. Consumers following it delegate
+future updates to this project's release process.
+
+The [release updater](scripts/advisory_stable.py) requires an immutable,
+published stable release to create or advance the tag. The target must be
+on the history of main and contain the reusable workflow. Advances must
+descend from the current target. The [release job](.github/workflows/advisory-stable-release.yml)
+uses a dedicated GitHub App with Contents and Workflows write access and
+checks the expected old tag value when pushing. Keep its private key out
+of review jobs and consuming repositories.
+
+The [local sync script](scripts/sync-local.sh) manages copies under
+`~/.codex/skills`, `~/.cline/skills` and `~/Downloads`. Preview destinations
+with `bash scripts/sync-local.sh --dry-run`. Managed files can be replaced.
+Keep personal notes separate. Writes must stay within the intended skill
+directories. Retire known legacy files only when their contents match the
+distributed originals.
+
+## Report a vulnerability
+
+Contact the maintainer through an existing private channel. If you have
+none, open a public issue asking only for a private contact method. Send
+the affected revision, workflow or installation path, impact and a minimal
+sanitized example privately. Omit credentials, private source, ticket text
+and raw logs. Keep vulnerability details out of public issues and PRs.
+
+## Evidence limits and review costs
+
+The shared redaction module maps YAML scalar and collection values to source spans before excerpting. PyYAML composes nodes without constructing application objects. The parser rejects aliases, multiple documents, more than 200,000 characters, more than 20,000 nodes or nesting beyond 64 levels. Missing parser support, malformed YAML and ambiguous spans cause omission. Optional evidence omissions are reported separately from gaps in changed files.
+
+The reviewer treats both diff sides separately. For changed YAML with missing context it may make up to 12 additional contents reads pinned to the head SHA. It reconstructs the old side using the patch and checks that the new side matches the snapshot. These reads require no new permissions. Comment labels do not arm continuation masking. Redaction is best effort, especially where a diff lacks the declaration. Keep credentials out of source files. Sensitive omissions appear as counts. Non-sensitive excluded paths, sampled check names, validated same-repository GitHub links and selected configured test commands may appear in the comment and summary. Workflow text is untrusted. The reviewer neither runs those commands nor reads CI logs.
+
+An optional input budget estimates the full message contents locally. It never sends code to a separate tokenizer service. The output reserve is planning headroom only. A positive `max_output_tokens` requests a provider cap. If the provider rejects it, the reviewer does not retry uncapped. Use provider-side controls for actual spending limits. Preview skips inference and comment publication while retaining enabled evidence reads.
+
+
+Automatic caller and analysis groups use separate prefixes plus repository, caller workflow ref and PR number. Different callers can run independently and can each incur inference costs. Manual runs and retries use run and attempt IDs. Publication continues to share one queue per repository and PR, with revision and replay checks before writing.

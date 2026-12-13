@@ -32,22 +32,52 @@ on:
         description: Include related source, tests, and docs
         type: boolean
         default: false
+      workflow_repository_allowlist:
+        description: Comma-separated public owner/repo names for SHA-pinned reusable workflows
+        type: string
+        default: ""
+      adaptive_budgets:
+        description: Increase depth for large diffs and suggest response length in the prompt
+        type: boolean
+        default: true
+      budget_preview:
+        description: Calculate coverage without inference or publication
+        type: boolean
+        default: false
+      max_input_tokens:
+        description: Estimated total input tokens before the 10% margin. Zero uses character limits only.
+        type: number
+        default: 0
+      context_window_tokens:
+        description: Optional model capacity. Requires max_input_tokens when positive.
+        type: number
+        default: 0
+      reserved_output_tokens:
+        description: Space reserved in a declared window. Does not cap API output.
+        type: number
+        default: 8192
       max_diff_chars:
+        description: Maximum redacted patch characters including file headers.
         type: number
-        default: 100000
+        default: 150000
       max_output_tokens:
+        description: Optional output token cap per request. Zero uses the provider default.
         type: number
-        default: 4096
+        default: 0
     secrets:
       LINEAR_API_KEY:
         required: false
       REVIEW_API_KEY:
-        required: true
+        required: false
 
 permissions: {}
 concurrency:
-  group: hobby-review-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
-  cancel-in-progress: true
+  group: >-
+    hobby-review-${{ github.repository }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      format('{0}-{1}', github.workflow_ref, github.event.pull_request.number) ||
+      format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   analyze:
@@ -57,7 +87,7 @@ jobs:
        !github.event.pull_request.draft &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && inputs.pr_number > 0 &&
-       github.ref_name == github.event.repository.default_branch)
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -92,19 +122,28 @@ jobs:
           LINEAR_ENABLED: ${{ inputs.linear_enabled }}
           LINEAR_TEAM_KEYS: ${{ inputs.linear_team_keys }}
           LINEAR_API_KEY: ${{ inputs.linear_enabled && secrets.LINEAR_API_KEY || '' }}
+          WORKFLOW_REPOSITORY_ALLOWLIST: ${{ inputs.workflow_repository_allowlist }}
           EXPANDED_CONTEXT: ${{ inputs.expanded_context }}
           MODEL: ${{ inputs.model }}
           API_BASE_URL: ${{ inputs.api_base_url }}
           REVIEW_MODE: ${{ inputs.review_mode }}
+          ADAPTIVE_BUDGETS: ${{ inputs.adaptive_budgets }}
+          BUDGET_PREVIEW: ${{ inputs.budget_preview }}
+          MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens }}
+          CONTEXT_WINDOW_TOKENS: ${{ inputs.context_window_tokens }}
+          RESERVED_OUTPUT_TOKENS: ${{ inputs.reserved_output_tokens }}
           MAX_DIFF_CHARS: ${{ inputs.max_diff_chars }}
           MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
-          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          REVIEW_API_KEY: ${{ !inputs.budget_preview && secrets.REVIEW_API_KEY || '' }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -m automation.review analyze
+        run: /usr/bin/python3 -m automation.review analyze
 
   publish:
+    concurrency:
+      group: hobby-publish-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
+      queue: max
     needs: analyze
-    if: needs.analyze.outputs.comment != ''
+    if: inputs.budget_preview == false && needs.analyze.outputs.comment != ''
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:

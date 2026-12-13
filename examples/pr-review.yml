@@ -4,17 +4,29 @@ on:
     types: [opened, ready_for_review]
   workflow_dispatch:
     inputs:
+      budget_preview:
+        description: Preview review budget only (no inference or comment)
+        type: boolean
+        default: false
       pr_number:
         description: Open PR number to review at its latest commit
         required: true
         type: number
 
 permissions: {}
+concurrency:
+  group: >-
+    hobby-caller-${{ github.repository }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      format('{0}-{1}', github.workflow_ref, github.event.pull_request.number) ||
+      format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   review:
     if: >-
       (github.event_name == 'workflow_dispatch' &&
-       github.ref_name == github.event.repository.default_branch) ||
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
       (github.event_name == 'pull_request' &&
        !github.event.pull_request.draft &&
        github.event.pull_request.head.repo.full_name == github.repository)
@@ -23,9 +35,14 @@ jobs:
       checks: read
       issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.1.0
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.0
     with:
       pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      budget_preview: ${{ inputs.budget_preview || false }}
+      # Optional estimated input budget. Choose values for your provider.
+      # max_input_tokens: 80000
+      # context_window_tokens: 128000
+      # reserved_output_tokens: 8192
       model: ${{ vars.REVIEW_MODEL }}
     secrets:
       REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
