@@ -29,9 +29,9 @@ on:
         type: string
         default: ""
       expanded_context:
-        description: Include related source, tests, and docs
+        description: Include related source, tests, docs and workflows by default
         type: boolean
-        default: false
+        default: true
       workflow_repository_allowlist:
         description: Comma-separated public owner/repo names for SHA-pinned reusable workflows
         type: string

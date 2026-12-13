@@ -15,14 +15,14 @@ Before executing project code, inspect changed paths, hunks, and applicable inst
 
 Use the repository name from the host, then the origin basename without `.git`, then the checkout directory. Lowercase and replace runs of non-ASCII-alphanumeric characters with a hyphen, trimming edge hyphens. Load a matching `references/profiles/<slug>.md` if present. Missing profiles are normal. Confirm identity before using project-specific assumptions.
 
-Choose the highest applicable mode. Explain an escalation briefly. File count and pre-merge status alone do not raise the mode.
+For interactive reviews, choose the highest applicable mode. The hosted workflow sets its own mode and evidence budget. Explain an escalation briefly. File count and pre-merge status alone do not raise the mode.
 
 | Mode | Use for | Minutes | Checks | Extra reviewers |
 |---|---|---:|---:|---:|
-| Quick | Documentation, styling, tests, local pure logic, behavior-preserving refactors | 5 | 2 | 0 |
-| Risk | Persistence, queues, external writes, retries, concurrency, trust, privacy, feature flags, consequential rules | 15 | 4 | 1 |
-| Release | Actual release decisions, existing-data migrations, infrastructure or secret changes, incident fixes, weakened safeguards or compatibility, new irreversible effects, high-consequence policy | 25 | 6 | 1 |
-| Deep | Explicit extended investigation using the applicable mode's checks | 40 | 8 | 2 |
+| Quick | Documentation, styling, tests, local pure logic, behavior-preserving refactors | 2 | 2 | 0 |
+| Risk | Persistence, queues, external writes, retries, concurrency, trust, privacy, feature flags, consequential rules | 5 | 4 | 1 |
+| Release | Actual release decisions, existing-data migrations, infrastructure or secret changes, incident fixes, weakened safeguards or compatibility, new irreversible effects, high-consequence policy | 10 | 6 | 1 |
+| Deep | Explicit extended investigation using the applicable mode's checks | 15 | 8 | 2 |
 
 Accept `--mode quick|risk|release` as a minimum depth. Use `--deep` only on explicit request. `--time-budget N` limits total minutes, including time spent before escalation. `--full` broadens validation within the same limits. These are ceilings. Finish as soon as the evidence supports a verdict.
 

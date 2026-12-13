@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 # Minutes, checks, optional reviewers
-LIMITS = {"quick": (5, 2, 0), "risk": (15, 4, 1), "release": (25, 6, 1), "deep": (40, 8, 2)}
+LIMITS = {"quick": (2, 2, 0), "risk": (5, 4, 1), "release": (10, 6, 1), "deep": (15, 8, 2)}
 
 
 def status(state, now):

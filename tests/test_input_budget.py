@@ -148,8 +148,66 @@ class EvidenceTests(ReviewCase):
         self.assertEqual(checks["head_sha"], HEAD)
         self.assertEqual([r.get("url") for r in checks["runs"]], [link, None, None])
         self.assertIn(link, review.ci_report(checks))
-        item = file(".github/workflows/test.yml", "  run: python3 -m unittest discover -s tests")
+        item = dict(
+            file(".github/workflows/test.yml"),
+            status="added",
+            changes=4,
+            patch="@@ -0,0 +1,4 @@\n+jobs:\n+  test:\n+    steps:\n+      - run: python3 -m unittest discover -s tests",
+        )
         body, messages, _ = self.run_case([item])
         self.assertIn("Configured commands (execution unverified)", body)
         self.assertIn("python3 -m unittest", messages[1]["content"])
         self.assertIn(HEAD, messages[1]["content"])
+
+    def test_only_step_commands_are_reported(self):
+        source = """name: |
+  npm test
+env:
+  NOTE: |
+    cargo test
+on:
+  workflow_dispatch:
+    inputs:
+      sample:
+        default: go test
+jobs:
+  check:
+    steps:
+      - name: pytest
+        run: npm run test
+      - run: |
+          # npm test
+          python3 -m pytest
+          node --test
+      - uses: org/action@v1
+        with:
+          run: go test
+"""
+        self.assertEqual(
+            workflows.run_commands(source), ["npm run test", "python3 -m pytest", "node --test"]
+        )
+        for fragment in (
+            "run: pytest",
+            "jobs: [",
+            "jobs: {a: {steps: [{run: pytest, run: npm test}]}}",
+            "jobs: {a: {steps: [{uses: abc, run: pytest}]}}",
+        ):
+            self.assertEqual(workflows.run_commands(fragment), [])
+
+    def test_incomplete_workflow_evidence_omits_claims(self):
+        path = ".github/workflows/test.yml"
+        item = file(path, "  run: npm test")
+        body, messages, _ = self.run_case([item])
+        self.assertNotIn("Configured commands", body)
+        self.assertNotIn("configured_test_commands_unverified", messages[1]["content"])
+        budget = context.select([item], 1, 1000)
+        source = "jobs:\n  check:\n    steps:\n      - run: npm test"
+        example = dict(kind="workflow", path=path, start=1, text=source)
+        self.assertEqual(workflows.configured_commands(budget, None, {path: source}), ["npm test"])
+        supplement = Supplement(related=[example])
+        self.assertEqual(workflows.configured_commands(budget, supplement, {}), ["npm test"])
+        supplement.notes.add("Reusable workflow truncated")
+        self.assertFalse(workflows.configured_commands(budget, supplement, {}))
+        supplement.notes.clear()
+        example["start"] = 8
+        self.assertFalse(workflows.configured_commands(budget, supplement, {}))

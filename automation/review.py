@@ -22,14 +22,19 @@ from .context import (
 )
 from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
 from .redaction import redact
-from .supplement import CATEGORIES, CONTRACT, collect
+from .supplement import CATEGORIES, CONTRACT, collect, expanded_context
 from .tickets import LINEAR_GRAPHQL, TICKET
+from .workflows import configured_commands
 
 MARKER = "<!-- hobby-project-review:v2 -->"
 # Only the host appends this internal signal, after rendering an unassessed result.
 FALLBACK = "\n\n<!-- hobby-review-unavailable -->"
 RUN_MARKER = re.compile(
     r"<!-- hobby-(run|failure):([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->"
+)
+LEGACY_HEADING = re.compile(
+    re.escape(MARKER) + r"\n\n## Hobby Developer Review\n\n"
+    r"\*\*(?:CLEAR|INCOMPLETE|FIX RECOMMENDED|BLOCK)\*\* · (?:Quick|Risk|Release|Deep|Auto) · `([0-9a-f]{12})`(?:\n|$)"
 )
 SEVERITY = ("Critical", "High", "Medium", "Low")
 
@@ -151,35 +156,6 @@ def checks_for(get, sha, repo=None):
         return None
 
 
-def configured_commands(patches, supplement):
-    """Recognize common test invocations in supplied workflows, never shell output."""
-    sources = []
-    for patch in patches:
-        header, _, body = patch.partition("\n")
-        if re.search(r" \.github/workflows/[^/]+\.ya?ml$", header):
-            sources.extend(row[1:] for row in body.splitlines() if row.startswith(("+", " ")))
-    if supplement:
-        for item in supplement.related:
-            if item["kind"] == "workflow":
-                sources.extend(item["text"].splitlines())
-    commands = []
-    for line in sources:
-        command = re.sub(r"^(?:-\s*)?run:\s*", "", line.strip())
-        if (
-            re.fullmatch(
-                r"(?:(?:/usr/bin/)?python3? -m (?:unittest|pytest)|pytest|node --test|"
-                r"npm (?:run )?test|go test|cargo test)(?: [a-zA-Z0-9_./-]+)*",
-                command,
-            )
-            and len(command) <= 120
-            and command not in commands
-        ):
-            commands.append(command)
-            if len(commands) == 5:
-                break
-    return commands
-
-
 def ci_report(checks):
     if checks is None:
         return "**CI status** · Head checks unavailable"
@@ -266,6 +242,9 @@ def render(
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
         raise ValueError("invalid review")
+    limitations = result.get("limitations", [])
+    if not isinstance(limitations, list) or not all(isinstance(item, str) for item in limitations):
+        raise ValueError("invalid limitations")
     missing = list(gaps)
     private = supplement and supplement.private
     if private and result["gaps"]:
@@ -319,6 +298,11 @@ def render(
         parts.append("No actionable defects found in the supplied changes.")
     if missing:
         parts.append("**Coverage** — " + " · ".join(missing))
+    if limitations:
+        note = "Optional evidence limited." if private else " · ".join(map(clean, limitations))
+        parts.append("**Informational limitations** — " + note)
+    if assessed:
+        summary(f"- Material gaps: {len(missing)} · Informational limitations: {len(limitations)}")
     if coverage:
         parts.append(coverage)
     parts.append(ci_report(checks))
@@ -346,6 +330,30 @@ def coverage_report(budget, private, commands=()):
     return "  \n".join(details + rows)
 
 
+class DiscoveryWindow:
+    """Soft deadline shared by optional reads. In-flight requests keep their own timeouts."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.expired = False
+        self.reads = 0
+        self.files = 0
+
+    def guard(self, request, *, external_file=False):
+        def fetch(*args, **kwargs):
+            if time.monotonic() - self.started >= 60:
+                self.expired = True
+                raise TimeoutError
+            self.reads += 1
+            if external_file or (
+                args and isinstance(args[0], str) and args[0].startswith("/contents/")
+            ):
+                self.files += 1
+            return request(*args, **kwargs)
+
+        return fetch
+
+
 def analyze(get, pr, config):
     started = time.monotonic()
     preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
@@ -354,6 +362,7 @@ def analyze(get, pr, config):
     category = "UNKNOWN_ERROR"
     try:
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
+        summary(f"- Diff retrieval: {time.monotonic() - started:.1f}s")
         category = "CONFIGURATION_ERROR"
         limits = InputBudget.load(config)
         selection = (
@@ -381,9 +390,38 @@ def analyze(get, pr, config):
             coverage = coverage_report(budget, False)
             raise ReviewFailure("NO_USABLE_PATCH")
         checks = checks_for(get, pr["head"]["sha"], config["GITHUB_REPOSITORY"])
-        extra = extra_context(get, pr, budget.locations)
+        window = DiscoveryWindow()
+        optional_get = window.guard(get)
+        sources = {}
+        extra = extra_context(
+            optional_get, pr, budget.locations, expanded=expanded_context(config), sources=sources
+        )
+        nearby_count = sum(" from L" in key for key in extra)
+        nearby_reads = window.files
         supplement = collect(
-            get, request, config, pr, mode, files, budget.patches, extra, summary, read_json
+            optional_get,
+            window.guard(request),
+            config,
+            pr,
+            mode,
+            files,
+            budget.patches,
+            extra,
+            summary,
+            window.guard(read_json, external_file=True),
+            sources=sources,
+        )
+        if supplement and supplement.stats:
+            # A deadline can suppress reserved reads before any request starts.
+            supplement.stats["reads"] = window.files - nearby_reads
+        if window.expired:
+            note = "Optional context discovery reached 60 seconds"
+            if supplement:
+                supplement.notes.add(note)
+            else:
+                summary("- " + note)
+        summary(
+            f"- Context discovery: {time.monotonic() - window.started:.1f}s · Optional requests: {window.reads}"
         )
         criteria = 0
         if supplement:
@@ -391,7 +429,7 @@ def analyze(get, pr, config):
             criteria = sum(len(t["criteria"]) for t in supplement.tickets)
         prompt = instructions(config["GITHUB_REPOSITORY"], mode) + (CONTRACT if supplement else "")
         prompt += budget.guidance(criteria, limits.output_limit)
-        commands = configured_commands(budget.patches, supplement)
+        commands = configured_commands(budget, supplement, snapshots)
         if commands:
             extra["configured_test_commands_unverified"] = commands
         budget, data = limits.fit(
@@ -403,6 +441,10 @@ def analyze(get, pr, config):
             lambda remaining: select(*selection, patch_bytes=remaining, yaml_head=yaml_head),
         )
         gaps = budget.gaps
+        nearby = [value for key, value in extra.items() if " from L" in key]
+        summary(
+            f"- Nearby excerpts: {len(nearby)} · Characters: {sum(map(len, nearby)):,} · Trimmed: {nearby_count - len(nearby)}"
+        )
         if supplement:
             supplement.report(summary)
         budget.report(summary, criteria, preview, limits.output_limit)
@@ -412,10 +454,19 @@ def analyze(get, pr, config):
             extra.get("configured_test_commands_unverified", ()),
         )
         if preview:
+            summary(
+                f"- Material selection gaps: {len(gaps)} · Context notes: {len(supplement.notes) if supplement else 0}"
+            )
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
             return None
         category = "INVALID_REVIEW_SCHEMA"
-        result = provider(config, prompt, data, sum(map(len, budget.patches)), limits.output_limit)
+        inference = time.monotonic()
+        try:
+            result = provider(
+                config, prompt, data, sum(map(len, budget.patches)), limits.output_limit
+            )
+        finally:
+            summary(f"- Model request: {time.monotonic() - inference:.1f}s")
         coverage += "  \nInference requests: 1"
         decision, body = render(
             mode,
@@ -504,7 +555,7 @@ def publish(api, config):
             item
             for item in pages(api, path, 100)
             if item["user"]["login"] == "github-actions[bot]"
-            and item["body"].startswith(MARKER + "\n")
+            and item["body"].startswith((MARKER + "\n", MARKER + "\r\n"))
         ),
         None,
     )
@@ -523,14 +574,23 @@ def publish(api, config):
     fallback = body.endswith(FALLBACK)
     body = body.removesuffix(FALLBACK)
     history = {"run": {}, "failure": {}}
+    has_revision = False
     if existing:
         for line in reversed(existing["body"].rstrip().splitlines()):
             marker = RUN_MARKER.fullmatch(line)
             if marker is None:
                 break
+            has_revision = True
             kind, scope, run_number, reviewed_head, reviewed_base = marker.groups()
             if (reviewed_head, reviewed_base) == (head, base):
                 history[kind][scope] = max(history[kind].get(scope, 0), int(run_number))
+
+    if fallback and existing and not has_revision:
+        # Older versions only recorded the abbreviated head in the heading.
+        heading = LEGACY_HEADING.match(existing["body"].replace("\r\n", "\n"))
+        if not heading or head.startswith(heading[1]):
+            summary("Kept the legacy review. See the analysis warning for the failed attempt.")
+            return
 
     if fallback and history["run"]:
         summary(

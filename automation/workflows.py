@@ -139,3 +139,103 @@ def workflows(get, read_json, pr, files, allowlist, limit, chars, notes):
             if item:
                 results.append(item)
     return results, reads
+
+
+TEST_COMMAND = re.compile(
+    r"(?:(?:/usr/bin/)?python3? -m (?:unittest|pytest)|pytest|node --test|"
+    r"npm (?:run )?test|go test|cargo test)(?: [a-zA-Z0-9_./-]+)*"
+)
+
+
+def mapping(node):
+    """Reject ambiguous paths instead of guessing which duplicate key wins."""
+    if node is None or node.id != "mapping":
+        return {}
+    fields = {}
+    for key, value in node.value:
+        if key.id != "scalar" or key.value in fields or key.value == "<<":
+            raise UnsafeYaml
+        fields[key.value] = value
+    return fields
+
+
+def default_shell(fields, inherited=None):
+    defaults = mapping(fields.get("defaults"))
+    return mapping(defaults.get("run")).get("shell", inherited)
+
+
+def run_commands(source):
+    """Extract simple commands only from complete, redacted workflow documents."""
+    commands = []
+    try:
+        root = mapping(yaml_tree(source))
+        shell = default_shell(root)
+        jobs = root.get("jobs")
+        for job in mapping(jobs).values():
+            fields = mapping(job)
+            steps = fields.get("steps")
+            if "uses" in fields or steps is None or steps.id != "sequence":
+                continue
+            job_shell = default_shell(fields, shell)
+            for step in steps.value:
+                fields = mapping(step)
+                run = fields.get("run")
+                if "uses" in fields or run is None or run.id != "scalar":
+                    continue
+                effective = fields.get("shell", job_shell)
+                if effective is not None and (
+                    effective.id != "scalar"
+                    or effective.value.lower() not in {"sh", "bash", "pwsh", "powershell", "cmd"}
+                ):
+                    continue
+                if (
+                    effective is not None
+                    and effective.value.lower() in {"pwsh", "powershell"}
+                    and ("<#" in run.value or "#>" in run.value)
+                ):
+                    continue
+                # A cmd caret can continue the previous command onto a test-looking line.
+                if (
+                    effective is not None
+                    and effective.value.lower() == "cmd"
+                    and any(line.rstrip().endswith("^") for line in run.value.splitlines())
+                ):
+                    continue
+                # Avoid treating quoted text or a here-document as a separate command.
+                if any(mark in run.value for mark in ("<<", "'", '"', "\\", "`")):
+                    continue
+                for line in run.value.splitlines():
+                    command = line.strip()
+                    if (
+                        len(command) <= 120
+                        and TEST_COMMAND.fullmatch(command)
+                        and command in source[run.start_mark.index : run.end_mark.index]
+                    ):
+                        commands.append(command)
+    except UnsafeYaml:
+        return []
+    return commands
+
+
+def configured_commands(budget, supplement, snapshots):
+    """Use only complete definitions already available during evidence selection."""
+    commands = []
+    excluded = {path for path, _ in budget.exclusions}
+    for path, patch in zip(budget.locations, budget.patches, strict=True):
+        if path in excluded or not re.fullmatch(PATH, path):
+            continue
+        header, _, body = patch.partition("\n")
+        if header == f"added {path}":
+            hunk, _, rows = body.partition("\n")
+            if not re.fullmatch(r"@@ -0,0 \+1(?:,\d+)? @@", hunk) or "\n@@ " in rows:
+                continue
+            source = "\n".join(row[1:] for row in rows.split("\n") if row.startswith("+"))
+        else:
+            source = safe_source(path, snapshots.get(path, ""))
+        if source:
+            commands.extend(run_commands(source))
+    if supplement and "Reusable workflow truncated" not in supplement.notes:
+        for item in supplement.related:
+            if item["kind"] == "workflow" and item["start"] == 1:
+                commands.extend(run_commands(item["text"]))
+    return list(dict.fromkeys(commands))[:5]

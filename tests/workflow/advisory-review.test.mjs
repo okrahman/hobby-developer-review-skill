@@ -37,6 +37,8 @@ function githubContext({
 } = {}) {
   return {
     repository: repo,
+    run_attempt: '1',
+    run_id: '501',
     actor,
     triggering_actor: triggeringActor,
     event: {
@@ -91,6 +93,9 @@ test('eligible events admit both trusted accounts', () => {
     for (const actor of [maintainer, bot]) {
       const github = githubContext({ action, author: actor, actor });
       assert.equal(evaluate(preflight.if, { github }), 'true', [action, actor].join(' '));
+      assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-pr-7');
+      assert.equal(groupKey(workflow.concurrency.group, {...github, run_attempt: '2'}),
+        'advisory-run-501-2');
     }
   }
 });
@@ -106,7 +111,9 @@ test('preflight rejects drafts, forks and untrusted actors independently', () =>
     reopened: { action: 'reopened' },
   };
   for (const [name, options] of Object.entries(scenarios)) {
-    assert.equal(evaluate(preflight.if, { github: githubContext(options) }), 'false', name);
+    const github = githubContext({ action: 'ready_for_review', ...options });
+    assert.equal(evaluate(preflight.if, { github }), 'false', name);
+    assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-run-501-1', name);
   }
 });
 
@@ -117,12 +124,10 @@ test('pushes, draft conversions and closure cancel without starting another revi
     ['opened', 'ready_for_review', ...cancellationEvents].sort(),
   );
   assert.equal(workflow.concurrency['cancel-in-progress'], true);
-  assert.equal(
-    workflow.concurrency.group,
-    'advisory-pr-${{ github.event.pull_request.number }}',
-  );
   for (const action of cancellationEvents) {
-    assert.equal(evaluate(preflight.if, { github: githubContext({ action }) }), 'false', action);
+    const github = githubContext({action, actor: outsider});
+    assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-pr-7');
+    assert.equal(evaluate(preflight.if, { github }), 'false', action);
   }
 });
 
@@ -210,7 +215,7 @@ test('same display names isolate callers and analysis while all publications sha
   const publish = shared.jobs.publish.concurrency;
   for (const [name, caller] of callers) {
     const github = runContext(name);
-    for (const scope of [caller, shared]) {
+    for (const scope of [caller, shared].filter(item => item.concurrency)) {
       const {group, 'cancel-in-progress': cancel} = scope.concurrency;
       const key = groupKey(group, github);
       assert.equal(groupKey(group, {...github, run_id: '502'}), key);
@@ -219,7 +224,7 @@ test('same display names isolate callers and analysis while all publications sha
     }
     assert.equal(groupKey(publish.group, github), `hobby-publish-${repository}-7`);
   }
-  assert.equal(groups.size, 2 * callers.length);
+  assert.equal(groups.size, 2 * callers.length - 1);
   assert.equal(publish.queue, 'max');
 });
 
@@ -231,13 +236,17 @@ test('an ineligible restricted caller cannot cancel the unrestricted review', ()
     github, vars: { REVIEW_ALLOWED_ACTORS: JSON.stringify([outsider]) },
   }), 'false');
   assert.equal(evaluate(unrestricted.jobs.review.if, { github: runContext(basic) }), 'true');
-  assert.notEqual(groupKey(restricted.concurrency.group, github),
-    groupKey(unrestricted.concurrency.group, runContext(basic)));
+  assert.equal(restricted.concurrency, undefined);
+  assert.equal(evaluate(restricted.jobs.review.if, {
+    github, vars: { REVIEW_ALLOWED_ACTORS: JSON.stringify([maintainer]) },
+  }), 'true');
+  assert.notEqual(groupKey(shared.concurrency.group, github),
+    groupKey(shared.concurrency.group, runContext(basic)));
 });
 
 test('manual and retried runs are isolated by run and attempt', () => {
   for (const [name, caller] of callers) {
-    for (const scope of [caller, shared]) {
+    for (const scope of [caller, shared].filter(item => item.concurrency)) {
       const {group, 'cancel-in-progress': cancel} = scope.concurrency;
       const keys = new Set([groupKey(group, runContext(name))]);
       for (const options of [
@@ -251,4 +260,10 @@ test('manual and retried runs are isolated by run and attempt', () => {
       assert.equal(keys.size, 5);
     }
   }
+});
+
+test('repository caller enables expanded evidence within its input budget', () => {
+  assert.equal(review.with.expanded_context, true);
+  assert.equal(review.with.max_input_tokens, 80000);
+  assert.equal(review.with.workflow_repository_allowlist, undefined);
 });

@@ -10,93 +10,103 @@ Use `$hobby-project-review` locally in an agent, or call the shared GitHub Actio
 
 ## Review modes
 
-The reviewer starts with the smallest mode that fits the consequences. The following limits apply to **interactive reviews**. Minutes include reading, validation, and reporting. Checks are validation commands. Looking at the diff doesn't spend a check.
+### Interactive reviews
 
-| Mode | Minutes | Checks | Extra reviewers | Relative cost | Good fit |
-|---|---:|---:|---:|---|---|
-| Quick | 5 | 2 | 0 | Lowest | Typo, CSS tweak, local formatter |
-| Risk | 15 | 4 | 1 | Moderate | Webhook, database write, retry, feature flag |
-| Release | 25 | 6 | 1 | Higher | Migration, deployment decision, removed safeguard |
-| Deep | 40 | 8 | 2 | Highest | Explicit investigation across components |
+Use `$hobby-project-review` for a local investigation. Pick a mode by what could go wrong. The reviewer can finish as soon as it has enough evidence.
 
-- **Quick** checks the change, its callers, and an edge case. It skips the persistent clock and extra reviewers. A documentation-only change can finish without running anything.
-- **Risk** follows behavior to a lasting effect. For example, if a delivery times out, could the retry produce a second delivery?
-- **Release** checks what happens to existing users, data, older versions, and recovery. A PR being ready to merge alone doesn't warrant this depth.
-- **Deep** is an explicit modifier. It gives the applicable review more room to investigate independent paths. It never starts automatically.
+| Mode | Maximum minutes | Checks | Extra reviewers | Good fit |
+|---|---:|---:|---:|---|
+| Quick | 2 | 2 | 0 | Documentation, styling, simple fixes and isolated refactors |
+| Risk | 5 | 4 | 1 | Authentication, persistence, retries, external writes and concurrency |
+| Release | 10 | 6 | 1 | Deployment decisions, migrations, compatibility and irreversible effects |
+| Deep | 15 | 8 | 2 | Explicit investigation across components or independent failure paths |
 
-A reviewer can escalate when it discovers a more consequential path. A requested mode sets a minimum. Time already spent still counts. All limits are ceilings. A reviewer can finish early and skip optional help.
+These are ceilings. A documentation fix might need no validation commands. Reading files and inspecting the diff cost no checks. Reuse relevant CI for the exact revision, then spend checks on the most consequential uncertainties. Ask another reviewer only when a separate question could change the verdict.
 
 ```text
 $hobby-project-review Review my working tree.
-$hobby-project-review --mode quick Check the formatter change.
-$hobby-project-review --mode risk Review retry handling.
+$hobby-project-review --mode quick Check this formatter change.
+$hobby-project-review --mode risk --time-budget 3 Review retry handling in three minutes.
 $hobby-project-review --mode release Check this migration before deployment.
-$hobby-project-review --deep Trace the failure across both services.
-$hobby-project-review --time-budget 8 Review this branch in at most eight minutes.
-$hobby-project-review --full Include broader validation within the current budget.
+$hobby-project-review --deep Trace duplicate deliveries across both services.
 ```
 
-`--time-budget` can only lower a ceiling. `--full` trades depth per check for breadth without adding checks or time.
+A requested mode sets a minimum depth. The agent can escalate to Risk or Release as it discovers consequences. **Local Deep requires an explicit request.** Escalation carries forward elapsed time and used checks. `--time-budget` can shorten a review. `--full` broadens validation within the same limits.
 
-## Keeping AI review costs under control
+Reserve the final 15% for reporting, including any material gaps. Quick uses the agent’s timer. The [review clock](hobby-project-review/references/modes.md) tracks time and allowances for other modes. The host enforces command timeouts and determines local billing.
 
-**Locally**, the agent reads specialist guidance only when relevant, reuses CI from the exact revision, and runs focused checks once. Additional reviewers need a distinct question that could change the decision. The [timer](hobby-project-review/references/modes.md) tracks elapsed time and starts of checks and reviewers. It reserves 15% for reporting. The host agent enforces command timeouts. Quick relies on the agent's timer. Local model calls and billing depend on the host.
+### Automated GitHub Actions reviews
 
-**In Actions**, a small Python program classifies paths and patches before contacting a model. It sends a bounded static review in one request. There is no separate classifier call, second reviewer, provider fallback, or automatic model retry. An ineligible or empty review can use zero calls.
+The [shared workflow](.github/workflows/review.yml) classifies changed paths and patches locally, then asks the model for one static review of the supplied evidence. It reads existing CI results without executing project tests, delegating to additional reviewers or automatically retrying inference.
 
-| Mode | Diff characters | Suggested visible tokens | Maximum requests |
+| Mode | Maximum diff characters | Suggested visible tokens | Maximum inference requests |
 |---|---:|---:|---:|
 | Quick | 20,000 | 1,000 | 1 |
 | Risk | 60,000 | 2,000 | 1 |
 | Release | 100,000 | 4,000 | 1 |
 | Deep | 150,000 | 6,000 | 1 |
 
-**Migration from v2.1.0.** Omit `max_output_tokens` or set it to zero to use the provider default. Earlier releases applied a mode-specific ceiling even when callers omitted this setting. To keep an explicit cap, pass a positive integer such as `max_output_tokens: 4096`. The requested value is sent unchanged, even when it exceeds the mode's suggested length. Review your limit before upgrading because the previous mode ceiling may have been lower.
+The requested mode and risk classification set the minimum. With adaptive budgeting, a large diff can select **Deep automatically**. Each eligible rerun can incur another charge. Draft PRs and pushes alone do not start a new review.
 
-The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` to other compatible endpoints. Confirm that your model supports the corresponding field. A tight cap may leave too little room for reasoning and a complete JSON response. The reviewer reports truncation or rejection and never retries without the cap. A token cap does not guarantee a dollar ceiling. Configure provider-side spending controls for that.
+**Timing.** Eight successful advisory runs on December 13, 2026 took about **36–95 seconds** from workflow start to completion with the previous stable reviewer ([shortest run](https://github.com/okrahman/hobby-developer-review-skill/actions/runs/49127611263), [longest run](https://github.com/okrahman/hobby-developer-review-skill/actions/runs/49136168589)). This historical sample includes workflow overhead. Provider response time, evidence retrieval and runner availability vary. The analysis and publication jobs have separate timeout limits of eight and three minutes.
 
-In Actions, `adaptive_budgets` defaults to true. The requested depth and risk classification set the minimum. The reviewer measures eligible redacted patches including headers and escalates to the smallest mode that fits, up to Deep. Each retrieved acceptance criterion adds 128 tokens to the prompt suggestion. A 107,851-character diff with ten criteria selects Deep and suggests 7,280 visible tokens. The prompt target is limited to any explicit output cap. Without a cap the model can exceed the target to finish complete JSON and preserve important findings. Setting `adaptive_budgets: false` disables size escalation and length suggestions. Interactive review limits stay unchanged.
+## Keeping AI review costs under control
 
-The default `max_diff_chars` is now 150,000. An explicit lower value still caps submitted evidence, even after escalation. Coverage is the character share of eligible patches selected. Unavailable, sensitive or incomplete patches can leave overall coverage partial even if every eligible character fits.
+Start with [budget preview](#preview-without-inference) to see which changes fit. For a hard spending limit, configure controls at your provider. Check actual usage in the Actions summary and your provider’s billing dashboard.
 
-The selector visits files in risk order. A complete patch that no longer fits leaves room for smaller patches. For a file larger than the whole budget, the selector can keep complete hunks, preserving original citation lines. The report separates GitHub patch gaps from character and input-budget exclusions. It lists up to 12 non-sensitive exclusions and counts sensitive omissions without naming them.
+| Workflow input | Default | What it controls |
+|---|---:|---|
+| `expanded_context` | `true` | Include selected related source, test, documentation and workflow excerpts |
+| `adaptive_budgets` | `true` | Escalation by diff size and suggested response length |
+| `max_diff_chars` | `150000` | Redacted patch characters, including file headers |
+| `max_input_tokens` | `0` | A positive value enables estimation for the full input |
+| `context_window_tokens` | `0` | Optional model capacity supplied by the caller |
+| `reserved_output_tokens` | `8192` | Response space within a declared context window |
+| `max_output_tokens` | `0` | A positive value requests a provider-enforced output cap |
+| `budget_preview` | `false` | When enabled, skip inference and comment publication |
 
-**Optional input budgeting in v2.2.0.** Set `max_input_tokens` to a positive integer for a local estimate. Zero (default) keeps character-only selection. The reviewer does no model lookup. Choose values for your model and account. For example, use these inputs under the reusable workflow's `with` block if the provider has confirmed a 128,000-token window.
+### Three caller configurations
+
+Use one of these snippets inside the review job’s `with` block. Keep the caller’s existing model, endpoint, PR number and secrets. To preserve the manual preview checkbox in the [example caller](examples/pr-review.yml), leave its `budget_preview` expression in place for live configurations.
+
+**Default** — adapt to the diff and use the provider’s output default.
 
 ```yaml
-max_input_tokens: 80000
-context_window_tokens: 128000
-reserved_output_tokens: 8192
+adaptive_budgets: true
+max_output_tokens: 0
 ```
 
-The effective input target is 90% of the smaller of the configured maximum and the context window minus the output reserve. This example allows 72,000 estimated input tokens. Omit the window (default zero) to apply the margin to the maximum alone. For a declared window, the reviewer sets aside the larger of `reserved_output_tokens` (default 8,192) and the explicit output cap. The reserve alone places no limit on the response. A positive window requires a positive input maximum and must exceed both output settings.
+**Cost-conscious** — estimate total input and request an explicit output cap. Adjust these example values to your model.
 
-The estimate divides the combined UTF-8 byte length of the instructions and serialized user evidence by three and rounds up. Actual tokenization, message framing and cost vary by provider. The margin cannot guarantee that the request fits. Set spending limits with your provider. Both character ceilings and any configured input budget apply even with automatic escalation disabled. Optional excerpts and ticket descriptions yield before patches. Explicit acceptance criteria and sampled checks stay in the request. If the required evidence and a complete hunk cannot fit, the reviewer skips inference and reports the problem.
+```yaml
+max_input_tokens: 40000
+max_output_tokens: 4096
+```
 
-The diff budget includes patch headers. The request also includes skill instructions, an optional profile, up to 6,000 characters of base-branch guidance, 6,000 characters of nearby source excerpts, and up to 30 head check runs, including pending checks. These count toward input cost. Large patches are prioritized by risk. Omissions prevent a clean verdict.
+**Preview** — inspect the same limits with zero inference requests. Runner time and enabled evidence services may still incur charges.
 
-| Capability | Local agent | GitHub Actions |
-|---|---|---|
-| Investigation | Read callers and follow questions | Supplied excerpts and patches |
-| Testing | Safe focused commands | Existing checks only |
-| Timing | Mode budget, agent-enforced | 8-minute analysis job and 3-minute publishing job |
-| Model choice | Host configuration | Caller-selected endpoint and model |
-| Usage | Host-dependent | Provider-reported tokens in the job summary |
+```yaml
+max_input_tokens: 40000
+max_output_tokens: 4096
+budget_preview: true
+```
 
-Draft PRs and pushes to an existing PR don't trigger a new review. Manually rerun when a fix is ready. Each eligible rerun can incur another charge. A single request to a routing provider can still involve provider-side routing or retries.
+### How the budgets interact
+
+- **Diff selection.** The lower of the mode and caller character ceilings applies. Higher-risk files come first. A patch that no longer fits leaves room for smaller patches. A file larger than the whole budget can contribute complete hunks. Eligible coverage measures selected characters. Sensitive files and unavailable patches can leave overall coverage incomplete even at 100% eligible coverage.
+- **Input estimate.** Divide the UTF-8 bytes of instructions and serialized evidence by three and round up. This includes checks, project guidance, excerpts and tickets. The reviewer uses 90% of the configured maximum, or 36,000 estimated tokens in the example. It trims optional context before patches and preserves acceptance criteria and check outcomes. It skips inference if the required evidence and one complete hunk cannot fit.
+- **Model capacity.** Supply a verified context window with a positive input maximum. The reviewer reserves the larger of the output reserve and explicit output cap, then applies the 10% margin to the smaller of the input maximum and remaining window. The window must exceed both output settings. The reserve alone leaves provider output uncapped. Actual tokenization and framing vary.
+- **Response guidance.** With adaptive budgeting, the prompt adds 128 suggested tokens per supplied criterion, up to any explicit output cap. Ten criteria in Deep give a 7,280-token suggestion before capping. Disabling adaptive budgeting turns off size escalation and length suggestions. Explicit input, output and character limits still apply.
+
+### Migration from v2.1.0
+
+Earlier releases applied mode-specific output ceilings. In v2.2.0, a missing or zero `max_output_tokens` uses the provider default. A positive integer passes through unchanged, even if the previous mode ceiling was lower. The default diff ceiling rises from 100,000 to 150,000 characters. Review both settings before upgrading.
+
+The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` to other compatible endpoints. Confirm support for the selected model. A tight cap can truncate a response before the model finishes its JSON. A rejected or truncated request never triggers an uncapped retry.
 
 ### Understanding API costs
 
-Suppose a model costs **$1 per million input tokens** and **$4 per million output tokens**. These are hypothetical prices.
-
-```text
-20,000 input tokens  × $1 / 1,000,000 = $0.020
- 2,000 output tokens × $4 / 1,000,000 = $0.008
-One review                            = $0.028
-100 similar reviews                   = $2.80
-```
-
-Open the workflow run's **Summary** to see usage when the provider reports it. Check your provider's bill for reasoning tokens, caching, and actual model prices. Character counts do not map exactly to tokens. Prompt guidance cannot guarantee a dollar ceiling. Use provider-side spending limits when you need a hard cap. GitHub runner usage may also incur charges.
+At **illustrative** prices of $1 per million input tokens and $4 per million output tokens, 20,000 input tokens cost $0.020 and 2,000 output tokens cost $0.008. That totals **$0.028 per review** or **$2.80 for 100 similar reviews**. Reasoning, caching, provider routing and runner charges can change the actual bill.
 
 ## Reading a review
 
@@ -119,7 +129,7 @@ The reviewer should skip unrelated technical debt, personal style preferences, a
 
 ### Reading CI status
 
-Check names, outcomes and validated GitHub run links refer to the check's associated head SHA. The reviewer can show up to five common test commands found in supplied workflow patches or excerpts. These are configuration evidence only. A passing check alone cannot confirm the checkout revision, individual test cases or commands executed. Review does not fetch raw job logs.
+Check names, outcomes and validated GitHub run links refer to the check's associated head SHA. The reviewer can show up to five simple test commands from verified `jobs.*.steps[*].run` values in complete, redacted workflows. It skips ambiguous definitions and incomplete excerpts. These are configuration evidence only. A passing check alone cannot confirm the checkout revision, individual test cases or commands executed. Review does not fetch raw job logs.
 
 The comment and model use the same snapshot of up to 30 checks on the reviewed head SHA. The first 100 GitHub check runs are inspected. The report marks a truncated sample if additional pages or matches remain. A failed lookup is shown as unavailable. An empty result means no matching checks were found.
 
@@ -165,13 +175,13 @@ Edit the canonical checkout. The full offline suite uses PyYAML (Ubuntu package 
 3. Open a ready PR from a branch in the same repository, or mark a draft ready. Expect one advisory summary comment. The workflow never approves a PR or merges changes.
 4. To refresh the comment after pushing fixes, use **Actions → Review PR → Run workflow** on the default branch and enter the PR number. This resolves the latest head. Reopening and pushing alone do not trigger reviews. The comment identifies the reviewed commit.
 
-The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The examples target `@v2.2.0`. Before release, replace the tag with the full SHA of the reviewed implementation. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.2.0^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
+The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The examples target `@v2.2.1`. Before release, replace the tag with the full SHA of the reviewed implementation. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.2.1^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
 
 ### Reruns and restricted callers
 
-In v2.2.0, automatic first attempts for the same PR and caller workflow ref can cancel superseded work. When migrating existing callers, include `github.workflow_ref` alongside the PR number in the automatic group. This separates workflows with identical display names and prevents a restricted caller from canceling a different review before its actor check runs. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and verifies the live PR head and base before posting. For the same caller and commit pair, a completed review from a higher-numbered run takes precedence.
+In v2.2.0, automatic first attempts for the same PR and caller workflow ref can cancel superseded work. When migrating existing callers, include `github.workflow_ref` alongside the PR number in the automatic group. This separates workflows with identical display names. For a restricted caller, remove outer concurrency so the actor check runs before cancellation in the reusable workflow. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and verifies the live PR head and base before posting. For the same caller and commit pair, a completed review from a higher-numbered run takes precedence.
 
-A failure to obtain or render a review cannot displace a completed assessment of the same head and base, even across callers. The failed run still reports its diagnostic in Actions. If no completed assessment exists for those commits, the bot can post a failure message. A completed review can replace that message even when it started earlier. An assessment that returns `INCOMPLETE` because of coverage gaps counts as completed.
+A failure to obtain or render a review cannot displace a completed assessment of the same head and base, even across callers. The failed run still reports its diagnostic in Actions. If no completed assessment exists for those commits, the bot can post a failure message. A completed review can replace that message even when it started earlier. An assessment that returns `INCOMPLETE` because of coverage gaps counts as completed. For older comments without commit metadata, a failure leaves the review intact unless the heading identifies a different head. A completed assessment can still replace it.
 
 The [restricted example](examples/pr-review-restricted.yml) requires the repository variable `REVIEW_ALLOWED_ACTORS` to be a JSON array of GitHub logins such as `["maintainer","release-bot[bot]"]`. It checks the original actor, the rerun actor and, for automatic reviews, the PR author. An authorized manual dispatch can review another author's eligible PR from the default branch. An empty list disables this caller. The other examples omit this restriction.
 
@@ -214,15 +224,27 @@ For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **bef
 
 ## Context retrieval
 
-**New in v2.1.0.** Each option is off by default. The local agent can follow a caller or run a targeted test interactively. The workflow collects a limited snapshot before its single model request. It cannot ask for another file later.
+### Upgrading to v2.2.1
+
+**Expanded context is on by default.** When a caller upgrades from v2.2.0 and omits `expanded_context`, the model provider can receive redacted excerpts from unchanged files in the reviewed repository. This can increase input costs. Callers following `@advisory-stable` adopt the change at release. Callers pinned to v2.2.0 keep their current behavior.
+
+To disable related-file discovery, set this input on the reusable workflow job. This keeps the diff, base guidance, sampled head checks and smaller nearby code windows. GitHub issue and Linear retrieval remain separate opt-ins.
+
+```yaml
+with:
+  expanded_context: false
+```
+
+This repository uses `max_input_tokens: 80000` for a target of 72,000 estimated input tokens after the margin. Downstream callers still default to character limits alone. Use [preview](#preview-without-inference) to compare the evidence and input estimate before a live review.
 
 | Copy one complete caller example | What it adds to the usual diff, head checks, nearby code, and base guidance |
 |---|---|
-| [Basic](examples/pr-review.yml) | No additional sources |
-| [GitHub](examples/pr-review-github.yml) | Same-repository issues and related code |
-| [GitHub + Linear](examples/pr-review-linear.yml) | Both issue sources and related code |
+| [Basic](examples/pr-review.yml) | Related code, tests, documentation and local reusable workflows |
+| [Restricted](examples/pr-review-restricted.yml) | Basic context with an actor allowlist |
+| [GitHub](examples/pr-review-github.yml) | Basic context plus same-repository issues |
+| [GitHub + Linear](examples/pr-review-linear.yml) | Basic context plus both issue sources |
 
-### Reusable workflow evidence in v2.2.0
+### Reusable workflow evidence
 
 With `expanded_context: true`, changed GitHub Actions workflows are read from the reviewed head. Direct job-level `uses` calls to local workflows resolve at that SHA. External reads are off by default. To allow specific public repositories, add the following to your caller.
 
@@ -238,7 +260,7 @@ Caller and target reads share the extra file budget below, including failed read
 
 ### Upgrade from v2.0.0
 
-In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.0`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
+In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.1`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
 
 ```yaml
 with:
@@ -255,7 +277,7 @@ secrets:
 
 - **GitHub Issues** uses the caller's built-in token. [Link an issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue) in the sidebar, or include `Fixes #42`, `#42`, or a same-repository issue URL in the PR title or body. The reviewer checks up to 20 native closing links. Other repositories and PR records are excluded.
 - **Linear** requires a [personal API key](https://linear.app/docs/api-and-webhooks) restricted to Read and the relevant teams. Save it as the caller's `LINEAR_API_KEY` secret. Replace the team keys with your comma-separated allowlist. A branch like `feature/her-42-retry`, an ID in the PR title or body, or a Linear issue URL can select a ticket. Only matching IDs are queried at Linear's API. There are no issue writes, attachment downloads, or ticket comment lookups.
-- **Expanded code** uses one bounded head tree and targeted file reads to find likely callers, imports, tests, and README or runbook excerpts. Dynamic registrations, large trees, and unrelated filenames can hide consumers. Base-branch AGENTS.md remains the source of project guidance.
+- **Expanded code** follows one level of imports against the reviewed head. It uses Python syntax trees and simple relative JavaScript and TypeScript imports to find referenced declarations. Other languages rely on filename and symbol matches. Ambiguous targets, dynamic loading, package aliases and truncated trees can leave gaps. The reviewer reads selected definitions and surrounding lines without executing the code. Base-branch AGENTS.md remains the source of project guidance.
 
 ### How to write reviewable requirements
 
@@ -283,7 +305,7 @@ A review might include these rows.
 > | Criterion 1 | Missing | export.py:44 |
 > | Criterion 2 | Unverified | — |
 
-Satisfied, partial, and missing assessments require an added line or a line in a supplied related code or test excerpt. Missing or invalid evidence in a completed review yields Unverified. When no usable model review was returned, criteria are marked Not assessed. The host checks the location. A human should still confirm the interpretation. Criteria needing follow-up prevent CLEAR. Demonstrated findings take precedence. An unavailable optional lookup alone is a context note. A material gap warrants INCOMPLETE.
+Satisfied, partial, and missing assessments require an added line or a line in a supplied related code or test excerpt. Missing or invalid evidence in a completed review yields Unverified. When no usable model review was returned, criteria are marked Not assessed. The host checks the location. A human should still confirm the interpretation. Criteria needing follow-up prevent CLEAR. Demonstrated findings take precedence. An unavailable optional lookup alone is a context note. Material gaps prevent `CLEAR`. The model must explain which behavior remains uncertain and how that could affect the verdict. Informational limitations such as missing background docs appear separately. A configured command remains unverified. The reviewer skips command claims for Python, custom or unresolved step shells, including inherited defaults.
 
 **Private input.** The configured model provider receives selected titles, descriptions, requirements, and extra source excerpts. Enable this only where sharing that data is appropriate. Redaction is best effort. A PR author can select any allowed ticket by referencing its ID. Use narrowly scoped keys. Linear criteria are numbered in source order. When Linear data reaches the model, public findings use fixed categories and checked code locations in place of free-form model text. The Actions summary reports counts and limits without private text. Review locally for detailed follow-up.
 
@@ -295,16 +317,20 @@ The Actions summary counts masked diff rows and uncertain patches. Comment-only 
 
 ### Additional context budgets
 
-| Mode | Total tickets | Ticket characters | Extra code, workflow and doc characters | Extra file reads |
-|---|---:|---:|---:|---:|
-| Quick | 1 | 2,000 | 4,000 | 2 |
-| Risk | 2 | 5,000 | 12,000 | 5 |
-| Release | 3 | 10,000 | 24,000 | 8 |
-| Deep | 5 | 15,000 | 40,000 | 12 |
+| Mode | Total tickets | Ticket characters | Extra code, workflow and doc characters | Extra file reads | Source excerpts | Test excerpts |
+|---|---:|---:|---:|---:|---:|---:|
+| Quick | 1 | 2,000 | 6,000 | 2 | 1 | 1 |
+| Risk | 2 | 5,000 | 15,000 | 5 | 3 | 2 |
+| Release | 3 | 10,000 | 25,000 | 8 | 5 | 3 |
+| Deep | 5 | 15,000 | 40,000 | 12 | 8 | 4 |
 
 Ticket sources alternate when both qualify. Explicit GitHub references lead. With one slot, an explicit Linear reference outranks a native-only link. Selected tickets split the text budget and contribute up to 12 explicit criteria each. Unavailable or shortened evidence is flagged. Extra file reads include unsuccessful candidates.
 
-At a hypothetical $1 per million input tokens and four characters per token, using all 17,000 supplementary characters in Risk adds about $0.00425 before prompt overhead. The reviewer still submits at most one generation. Check the job summary for actual usage when available.
+The table covers related evidence. Nearby code has a separate allowance of six changed source files, up to 50 lines and 4,000 characters per window, with 20,000 characters total. Disabling expanded context reduces these limits to three files, 22 lines, 2,000 characters per window and 6,000 total. Direct definitions and tests take priority over lower-ranked related excerpts when input space runs short.
+
+Optional discovery stops starting requests after 60 seconds. An in-flight request can finish. The review continues with the evidence collected. The Actions summary reports retrieval, discovery, model and total analysis times, reads, retained excerpts and budget reductions. Preview skips the model and reports selection only. The eight-minute analysis and three-minute publication timeouts are unchanged.
+
+Additional evidence contributes to the [full input estimate](#how-the-budgets-interact). Check the job summary for provider-reported usage when available.
 
 
 ## Project profiles

@@ -1,6 +1,6 @@
 # Interactive reviews
 
-Use the limits in [the mode table](../SKILL.md#choose-the-target-and-depth). Quick needs only a timer. No phase gates or reserved test pools.
+Use the limits in [the mode table](../SKILL.md#choose-the-target-and-depth). Quick needs only an elapsed-time check. Treat minutes, checks and extra reviewers as ceilings. Reuse relevant CI for the same revision and finish as soon as the evidence supports a verdict. Reserve the final 15% for reporting, including on Quick. Prioritize the most consequential paths and identify any material gaps.
 
 ## Depth
 

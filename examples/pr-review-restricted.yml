@@ -14,13 +14,7 @@ on:
         type: number
 
 permissions: {}
-concurrency:
-  group: >-
-    hobby-caller-${{ github.repository }}-${{
-      github.event_name == 'pull_request' && github.run_attempt == '1' &&
-      format('{0}-{1}', github.workflow_ref, github.event.pull_request.number) ||
-      format('run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+# Let the reusable workflow handle cancellation after the actor gate.
 
 jobs:
   review:
@@ -41,10 +35,11 @@ jobs:
       issues: read
       pull-requests: write
     # Replace the release tag with its reviewed 40-character commit SHA before use.
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.0
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.1
     with:
       pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
       budget_preview: ${{ inputs.budget_preview || false }}
+      expanded_context: true
       # Optional estimated input budget. Choose values for your provider.
       # max_input_tokens: 80000
       # context_window_tokens: 128000

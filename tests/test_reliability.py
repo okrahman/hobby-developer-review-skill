@@ -138,7 +138,7 @@ class WorkflowContext(unittest.TestCase):
         )
         self.assertIn("Reusable workflow truncated", self.notes)
 
-    def test_expanded_opt_in_and_summary(self):
+    def test_expanded_opt_out_and_summary(self):
         def fetch(path):
             if "/files?" in path:
                 return [file(CALLER)]
@@ -153,9 +153,9 @@ class WorkflowContext(unittest.TestCase):
             patch("automation.review.read_json", return_value=source("jobs: {}")) as public,
             patch("automation.review.request", return_value=completion()) as send,
         ):
-            review.analyze(fetch, PR, cfg)
+            review.analyze(fetch, PR, dict(cfg, EXPANDED_CONTEXT="false"))
             public.assert_not_called()
-            body = review.analyze(fetch, PR, dict(cfg, EXPANDED_CONTEXT="true"))
+            body = review.analyze(fetch, PR, cfg)
             public.assert_called_once()
             self.assertIn("Reusable workflows: 1", body)
             self.assertIn(REMOTE, send.call_args.args[2]["messages"][1]["content"])
@@ -296,6 +296,27 @@ class Publishing(unittest.TestCase):
                 self.assertIn(f":21:{HEAD}:{BASE} -->", body)
                 self.assertEqual(body.count("<!-- hobby-run:"), 1)
 
+    def test_legacy_review_survives_failure_unless_heading_proves_it_is_stale(self):
+        legacy = self.published_comment()
+        body = legacy["body"].split("\n\n<!-- hobby-run:")[0]
+        stale = body.replace(HEAD[:12], "d" * 12)
+        for previous in (
+            body,
+            body.replace("\n", "\r\n"),
+            body.replace(HEAD[:12], "unknown"),
+            review.MARKER + "\nOlder format\n" + stale,
+        ):
+            with self.subTest(previous=previous), patch("automation.review.summary") as report:
+                existing = dict(legacy, body=previous)
+                self.assertIsNone(self.attempt(30, TimeoutError(), existing))
+                self.assertIn("REQUEST_TIMEOUT", str(report.call_args_list))
+                self.assertIn("Kept the legacy review", str(report.call_args_list))
+                result = self.attempt(31, completion(), existing)
+                self.assertIn(f":31:{HEAD}:{BASE} -->", result["body"])
+        result = self.attempt(32, TimeoutError(), dict(legacy, body=stale))
+        self.assertIn("REQUEST_TIMEOUT", result["body"])
+        self.assertIn("hobby-failure:", result["body"])
+
     def test_replay_replaces_legacy_marker_without_commit_pair(self):
         bot = self.published_comment()
         bot["body"] = bot["body"].replace(f":22:{HEAD}:{BASE} -->", ":22 -->")
@@ -322,12 +343,14 @@ class Publishing(unittest.TestCase):
 
         reusable = load(ROOT / ".github/workflows/review.yml")
         contract = reusable["on"]["workflow_call"]
+        self.assertEqual(contract["inputs"]["expanded_context"]["default"], "true")
         groups = reusable["jobs"]["publish"]["concurrency"]
         self.assertEqual(groups["queue"], "max")
         for path in (ROOT / "examples").glob("*.yml"):
             caller = load(path)
             job = caller["jobs"]["review"]
-            self.assertTrue(job["uses"].endswith("@v2.2.0"))
+            self.assertEqual(job["with"]["expanded_context"], "true")
+            self.assertTrue(job["uses"].endswith("@v2.2.1"))
             for key, field in (("inputs", "with"), ("secrets", "secrets")):
                 self.assertLessEqual(job[field].keys(), contract[key].keys())
                 for name, spec in contract[key].items():
@@ -340,6 +363,8 @@ class Publishing(unittest.TestCase):
                     "github.event.pull_request.user.login",
                 ):
                     self.assertIn(login, job["if"])
+                self.assertNotIn("concurrency", caller)
+                continue
             for workflow in (caller, reusable):
                 concurrency = workflow["concurrency"]
                 for key in (

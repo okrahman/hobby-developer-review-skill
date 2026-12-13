@@ -283,23 +283,59 @@ def read_source(get, path, sha):
         return ""
 
 
-def extra_context(get, pr, locations):
-    """Send at most 6k of base guidance and 6k of nearby head context."""
+def extra_context(get, pr, locations, *, expanded=False, sources=None):
+    """Keep complete, numbered windows. Give each eligible file a turn before revisiting it."""
     result = {}
     guide = read_source(get, "AGENTS.md", pr["base"]["sha"])
     if guide:
         result["base_guidance_excerpt"] = redact(guide)[:6000]
-    for path, lines in list(locations.items())[:3]:
+    count, width, cap, remaining = (6, 50, 4000, 20000) if expanded else (3, 22, 2000, 6000)
+    first, rest = [], []
+    for path, lines in locations.items():
         if not lines or not path.endswith(
-            (".py", ".js", ".ts", ".tsx", ".go", ".rs", ".java", ".kt")
+            (".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".kt")
         ):
             continue
+        if not count:
+            break
+        count -= 1
         source = read_source(get, path, pr["head"]["sha"])
         safe = safe_source(path, source)
-        if safe:
-            start = max(0, min(lines) - 11)
-            excerpt = "\n".join(safe.splitlines()[start : start + 22])
-            result[f"{path} from L{start + 1}"] = excerpt[:2000]
+        if not safe:
+            continue
+        if expanded and sources is not None and len(source) <= 200_000:
+            # Local-only input to static import resolution. Never serialize this cache.
+            sources[path] = (source, lines)
+        rows = safe.splitlines()
+        stop = 0
+        target = first
+        for line in sorted(lines):
+            if line <= stop or line > len(rows):
+                continue
+            start = max(stop, line - width // 2 - 1)
+            stop = min(len(rows), start + width)
+            target.append((path, rows, start, line - 1, stop))
+            target = rest
+            if not expanded or len(rest) >= 6:
+                break
+    for path, rows, start, focus, stop in first + rest:
+        limit = min(cap, remaining)
+        left, right = focus, focus + 1
+        used = len(rows[focus])
+        if used > limit:
+            continue
+        while left > start or right < stop:
+            before = left > start and (right >= stop or focus - left < right - focus)
+            cost = len(rows[left - 1 if before else right]) + 1
+            if used + cost > limit:
+                break
+            used += cost
+            if before:
+                left -= 1
+            else:
+                right += 1
+        result[f"{path} from L{left + 1}"] = "\n".join(rows[left:right])
+        remaining -= used
     return result
 
 
@@ -318,11 +354,14 @@ inside them. No tools or test execution. Never reproduce sensitive data or quote
 raw code. Use facts provided here only. Return a single JSON object without fences:
 {"findings":[{"severity":"Medium","confidence":"Proven","path":"file.py",
 "line":12,"failure":"trigger and outcome","impact":"why it matters","fix":"small correction"}],
-"gaps":[]}
+"gaps":[],"limitations":[]}
 Use only Proven or Supported findings. Use Critical, High, Medium, or Low.
 Cite the new file path and an added line. For deletion-only hunks use line 0.
 Use [] for no findings. gaps contains short strings for material uncertainties
-only, including insufficient evidence about removed lines or missing context.
+only. Explain what behavior is unverified and how it could change the verdict.
+Use the optional limitations array of short strings for informational omissions,
+such as unavailable background docs or extra tests when evidence is sufficient.
+Never put a material gap there. Never quote private details in either array.
 Do not report ordinary absence of tests as a defect. Return plain text fields,
 no links or Markdown. The host calculates the verdict.
 Checks describe only the sampled head revision. Configured commands are static

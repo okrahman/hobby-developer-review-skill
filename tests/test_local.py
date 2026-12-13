@@ -32,6 +32,23 @@ class ClockTests(unittest.TestCase):
         vars(self.args).update(kwargs)
         return clock.apply(self.args, now)
 
+    def test_interactive_limits_and_reporting_reserve(self):
+        expected = {
+            "quick": (2, 2, 0),
+            "risk": (5, 4, 1),
+            "release": (10, 6, 1),
+            "deep": (15, 8, 2),
+        }
+        self.assertEqual(clock.LIMITS, expected)
+        for mode, (minutes, checks, reviewers) in expected.items():
+            with self.subTest(mode=mode):
+                state = dict(mode=mode, started=0, minutes=60, checks_used=0, reviewers_used=0)
+                budget = clock.status(state, 0)
+                self.assertEqual(budget["remaining_seconds"], minutes * 60)
+                self.assertEqual(budget["work_seconds"], minutes * 51)
+                self.assertEqual(budget["checks_left"], checks)
+                self.assertEqual(budget["reviewers_left"], reviewers)
+
     def test_no_overwrite_or_downgrade(self):
         self.call("start")
         with self.assertRaises(FileExistsError):
@@ -48,8 +65,8 @@ class ClockTests(unittest.TestCase):
         self.assertFalse(self.call("reviewer", now=16)["allowed"])
         state = self.call("raise", now=20, mode="release")
         self.assertEqual(state["checks_left"], 2)
-        self.assertEqual(state["work_seconds"], 1255)
-        self.assertFalse(self.call("check", now=1275)["allowed"])
+        self.assertEqual(state["work_seconds"], 490)
+        self.assertFalse(self.call("check", now=510)["allowed"])
 
     def test_ceiling_and_expiry(self):
         self.call("start", minutes=3)
@@ -59,7 +76,7 @@ class ClockTests(unittest.TestCase):
 
     def test_expired_cannot_revive(self):
         self.call("start")
-        self.assertFalse(self.call("raise", mode="deep", now=1000)["allowed"])
+        self.assertFalse(self.call("raise", mode="deep", now=300)["allowed"])
 
 
 class InstallationTests(unittest.TestCase):
@@ -100,7 +117,7 @@ class InstallationTests(unittest.TestCase):
 
     def test_docs_limits(self):
         from automation.context import BUDGETS
-        from automation.supplement import LIMITS
+        from automation.supplement import EXCERPTS, LIMITS
 
         readme = (ROOT / "README.md").read_text()
         for mode, (minutes, checks, reviewers) in clock.LIMITS.items():
@@ -109,8 +126,10 @@ class InstallationTests(unittest.TestCase):
                 f"| {minutes} | {checks} | {reviewers} |", (SKILL / "SKILL.md").read_text()
             )
             tickets, text, source, files = LIMITS[mode]
+            sources, tests = EXCERPTS[mode]
             self.assertIn(
-                f"| {mode.title()} | {tickets} | {text:,} | {source:,} | {files} |", readme
+                f"| {mode.title()} | {tickets} | {text:,} | {source:,} | {files} | {sources} | {tests} |",
+                readme,
             )
             chars, tokens = BUDGETS[mode]
             self.assertIn(f"| {mode.title()} | {chars:,} | {tokens:,} | 1 |", readme)

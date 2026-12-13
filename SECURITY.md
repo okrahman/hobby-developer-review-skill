@@ -26,7 +26,8 @@ run project tests under its own permissions.
 | Source | Recipient | Permitted use |
 | --- | --- | --- |
 | GitHub PR, base guidance, nearby source and head checks | Configured model provider | Selected review evidence, including excerpts from the base revision of `AGENTS.md` |
-| Optional same-repository issues and related files | Configured model provider | Selected requirements and supporting context authorized for sharing |
+| Related source, tests, documentation and local workflows (default from v2.2.1) | Configured model provider | Selected redacted excerpts from the reviewed head |
+| Optional same-repository issues | Configured model provider | Selected requirements and supporting context authorized for sharing |
 | Allowed Linear ticket references | Linear API | Read matching tickets using the caller's restricted key |
 | Selected Linear content | Configured model provider | Assess private requirements |
 | Reviewed result | PR readers | Validated findings and coverage gaps subject to the privacy rules below |
@@ -55,7 +56,9 @@ failure paths. Never log credentials or raw prompts.
 - The [repository caller](.github/workflows/advisory-review.yml) restricts
   the PR author, original actor and triggering actor. Recheck the triggering
   actor when a failed-job rerun can reuse earlier preflight results.
-  Downstream callers choose their own restrictions.
+  Rejected starts and reruns use separate concurrency groups. Synchronization,
+  draft conversion and closure still cancel outdated work. Restricted callers
+  should check eligibility before entering the reusable workflow’s cancellation group.
 - Pass named secrets only. Analysis reads GitHub evidence and uses the
   provider and optional Linear credentials. Only the publisher needs PR
   write access. Keep provider and Linear credentials out of that job.
@@ -63,7 +66,8 @@ failure paths. Never log credentials or raw prompts.
   patch and constrain rendered content before publication. Serialize writes
   per PR, recheck eligibility and both commit SHAs immediately before
   writing, and update only the marked GitHub Actions bot comment. Preserve
-  each caller's publication history for that commit pair.
+  each caller's publication history for that commit pair. Preserve legacy
+  comments on failure unless the host heading proves the head changed.
 
 ## Distribution and local files
 
@@ -95,6 +99,10 @@ sanitized example privately. Omit credentials, private source, ticket text
 and raw logs. Keep vulnerability details out of public issues and PRs.
 
 ## Evidence limits and review costs
+
+Starting in v2.2.1, callers omitting `expanded_context` allow related-file discovery. Set `expanded_context: false` before upgrading if unchanged repository files cannot be shared. Nearby context in changed files and base guidance remain enabled. GitHub issues and Linear still require independent opt-ins. External workflow retrieval requires an explicit allowlist and a full commit SHA.
+
+Dependency lookup parses bounded source locally and follows one import level within eligible reviewed-head blobs. The provider receives filtered excerpts only. Preview performs the same reads. Optional retrieval stops starting requests after 60 seconds and shares mode-specific limits across related file types.
 
 The shared redaction module maps YAML scalar and collection values to source spans before excerpting. PyYAML composes nodes without constructing application objects. The parser rejects aliases, multiple documents, more than 200,000 characters, more than 20,000 nodes or nesting beyond 64 levels. Missing parser support, malformed YAML and ambiguous spans cause omission. Optional evidence omissions are reported separately from gaps in changed files.
 
