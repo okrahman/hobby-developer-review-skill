@@ -3,6 +3,8 @@
 import base64
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from test_review import CONFIG, HEAD, PR, REPO, completion, file, get
@@ -305,6 +307,43 @@ class ReportingTests(unittest.TestCase):
         for value in [PRIVATE, SECRET, "ABC-13", "linear.app", "private-fixture"]:
             self.assertNotIn(value, body + str(summary.call_args_list))
         self.assertIn("Ticket characters", str(summary.call_args_list))
+
+    @patch("automation.review.summary")
+    def test_review_without_linear_reference(self, summary):
+        pr = dict(
+            PR,
+            title="Update formatting",
+            body="Keep the output readable.",
+            head=dict(PR["head"], ref="codex/update-formatting"),
+        )
+
+        def get_fixture(path):
+            return pr if path == "/pulls/7" else get(path)
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            config = dict(
+                CONFIG,
+                LINEAR_ENABLED="true",
+                LINEAR_TEAM_KEYS="OMA",
+                LINEAR_API_KEY="linear-fixture",
+                GITHUB_OUTPUT=output,
+            )
+            with patch("automation.review.request", return_value=completion()) as request:
+                review.run_review(get_fixture, config)
+            comments = [
+                base64.b64decode(line.removeprefix("comment=")).decode()
+                for line in output.read_text().splitlines()
+                if line.startswith("comment=")
+            ]
+
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[0], CONFIG["API_BASE_URL"] + "/chat/completions")
+        self.assertEqual(len(comments), 1)
+        self.assertTrue(comments[0].startswith(review.MARKER))
+        self.assertIn("**CLEAR**", comments[0])
+        self.assertIn("Linear tickets: 0", comments[0])
+        summary.assert_called()
 
     def test_optional_gap_vs_material_gap(self):
         for gaps, expected in [([], "CLEAR"), (["Missing behavior contract"], "INCOMPLETE")]:

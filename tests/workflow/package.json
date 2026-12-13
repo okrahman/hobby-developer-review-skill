@@ -1,0 +1,8 @@
+{
+  "name": "advisory-review-workflow-tests",
+  "private": true,
+  "dependencies": {
+    "@actions/expressions": "0.3.62",
+    "yaml": "2.9.1"
+  }
+}
