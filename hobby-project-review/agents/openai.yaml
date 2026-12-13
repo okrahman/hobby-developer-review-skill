@@ -1,0 +1,4 @@
+interface:
+  display_name: "Hobby Project Review"
+  short_description: "Lean, evidence-based review for solo projects"
+  default_prompt: "Use $hobby-project-review to review this change with a bounded, hobby-sized workflow."

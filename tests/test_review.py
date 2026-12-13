@@ -1,0 +1,255 @@
+"""Synthetic data only. No network requests or live comments."""
+
+import base64
+import copy
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from automation import context as ctx
+from automation import review
+
+REPO = "example/project"
+HEAD = "c" * 40
+BASE = "a" * 40
+PR = {
+    "state": "open",
+    "number": 7,
+    "draft": False,
+    "changed_files": 1,
+    "head": {"sha": HEAD, "repo": {"full_name": REPO}},
+    "base": {"sha": BASE, "repo": {"full_name": REPO}},
+}
+CONFIG = dict(
+    GITHUB_REPOSITORY=REPO,
+    PR_NUMBER="7",
+    API_BASE_URL="https://example.com/api/v1",
+    MODEL="demo",
+    REVIEW_MODE="auto",
+    REVIEW_API_KEY="fake",
+    MAX_OUTPUT_TOKENS="4096",
+    MAX_DIFF_CHARS="100000",
+)
+EMPTY = {"findings": [], "gaps": []}
+
+
+def file(path="fmt.py", code="return 2"):
+    return dict(
+        filename=path, changes=2, status="modified", patch="@@ -1 +1 @@\n-return 1\n+" + code
+    )
+
+
+def get(path):
+    if path == "/pulls/7":
+        return PR
+    if path.startswith("/pulls/7/files?"):
+        return [file()]
+    if "/check-runs" in path:
+        return {
+            "check_runs": [
+                {"head_sha": HEAD, "name": "unit", "conclusion": "success"},
+                {"head_sha": BASE, "name": "other", "conclusion": "failure"},
+            ]
+        }
+    if path.startswith("/contents/"):
+        return {"type": "file", "encoding": "base64", "content": "eA=="}
+    raise AssertionError(path)
+
+
+def completion(data=EMPTY):
+    return {
+        "choices": [{"message": {"content": json.dumps(data)}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140},
+    }
+
+
+class ContextTests(unittest.TestCase):
+    def test_modes_and_priority(self):
+        cases = [
+            ("README.md", "quick"),
+            ("webhook.py", "risk"),
+            ("db/customer.py", "risk"),
+            ("alembic/versions/001.py", "release"),
+            ("app.py", "quick"),
+        ]
+        for name, expected in cases:
+            self.assertEqual(ctx.choose_mode([file(name)], "auto"), expected)
+        self.assertEqual(ctx.choose_mode([file()], "release"), "release")
+        self.assertEqual(ctx.choose_mode([file("migration/1.py")], "quick"), "release")
+        self.assertEqual(ctx.choose_mode([file()], "deep"), "deep")
+        guard = dict(file(), patch="@@ -1 +1 @@\n-if paused: stop()\n+send()")
+        self.assertEqual(ctx.choose_mode([guard], "auto"), "release")
+        patches, _, gaps = ctx.select([file(), guard], 3, 55)
+        self.assertTrue(gaps)
+        self.assertLessEqual(sum(map(len, patches)), 55)
+        self.assertIn("paused", patches[0])
+
+    def test_redaction_and_missing_patches(self):
+        secret = "sk-" + "x" * 20
+        text = ctx.redact(f"email: a@example.org phone +1 555 555 0123 value {secret}")
+        for sensitive in ("example.org", "555", secret):
+            self.assertNotIn(sensitive, text)
+        for name in [
+            ".env.test",
+            "a/secret.json",
+            "a/private.pem",
+            "credentials",
+            "x/access.log",
+            ".env",
+            "keys.jks",
+        ]:
+            self.assertEqual(ctx.select([file(name)], 1, 500)[0], [])
+        self.assertFalse(ctx.select([dict(file(), previous_filename=".env")], 1, 500)[0])
+        self.assertFalse(ctx.select([file(code="-----BEGIN PRIVATE KEY-----")], 1, 500)[0])
+        self.assertTrue(ctx.select([dict(file(), changes=200)], 1, 500)[2])
+        self.assertTrue(ctx.select([dict(file(), patch=None)], 1, 500)[2])
+
+    def test_context_uses_base_instructions(self):
+        fetch = Mock(side_effect=get)
+        ctx.extra_context(fetch, PR, {"file.py": {1}})
+        fetch.assert_any_call("/contents/AGENTS.md?ref=" + BASE)
+        fetch.assert_any_call("/contents/file.py?ref=" + HEAD)
+        self.assertEqual(len(review.checks_for(get, HEAD)), 1)
+        self.assertTrue(ctx.profile("example/Hermes_Leasing_Agent_V2"))
+        self.assertFalse(ctx.profile("example/unrelated"))
+
+    def test_hunks(self):
+        self.assertEqual(
+            ctx.changed_lines("@@ -2,2 +3,2 @@\n same\n-x\n+y\n@@ -9 +10 @@\n+z"), ({4, 10}, 3)
+        )
+
+
+class ReviewTests(unittest.TestCase):
+    def test_decision_examples(self):
+        for severity, confidence, gaps, expected in [
+            ("Critical", "Proven", ["missing test"], "BLOCK"),
+            ("High", "Proven", [], "BLOCK"),
+            ("High", "Supported", [], "FIX RECOMMENDED"),
+            ("Medium", "Proven", [], "FIX RECOMMENDED"),
+            ("Low", "Proven", ["missing contract"], "INCOMPLETE"),
+            ("Low", "Proven", [], "CLEAR"),
+        ]:
+            self.assertEqual(
+                review.verdict([dict(severity=severity, confidence=confidence)], gaps), expected
+            )
+
+    def test_safe_render_and_citation(self):
+        finding = dict(
+            severity="Medium",
+            confidence="Proven",
+            path="fmt.py",
+            line=1,
+            failure="empty input",
+            impact="@user <img> [x](https://example.org)",
+            fix="preserve input",
+        )
+        result = dict(findings=[finding], gaps=[])
+
+        def format_result():
+            return review.render("risk", HEAD, result, {"fmt.py": {1}}, [], [])
+
+        body = format_result()
+        self.assertIn("FIX RECOMMENDED", body)
+        self.assertIn("fmt.py:1", body)
+        for value in ["@user", "<img>", "example.org"]:
+            self.assertNotIn(value, body)
+        finding["line"] = 100
+        self.assertIn("INCOMPLETE", format_result())
+        result["findings"].append(dict(finding, severity="High", line=1))
+        self.assertIn("BLOCK", format_result())
+
+    @patch("automation.review.request")
+    def test_one_request_limits_and_usage(self, send):
+        send.return_value = completion()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "summary"
+            with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(path)):
+                body = review.analyze(get, PR, CONFIG)
+            self.assertIn("total_tokens: 140", path.read_text())
+        self.assertIn("CLEAR", body)
+        self.assertIn("1/1", body)
+        send.assert_called_once()
+        endpoint, _, data = send.call_args.args
+        self.assertEqual(endpoint, "https://example.com/api/v1/chat/completions")
+        self.assertEqual(data["model"], "demo")
+        self.assertEqual(data["max_tokens"], 1024)
+        self.assertNotIn("return 2", data["messages"][0]["content"])
+        self.assertIn("return 2", data["messages"][1]["content"])
+        for mode, caller, expected in [
+            ("risk", 999, 999),
+            ("risk", 3000, 2048),
+            ("release", 5000, 4096),
+            ("deep", 7000, 6144),
+        ]:
+            review.analyze(get, PR, dict(CONFIG, REVIEW_MODE=mode, MAX_OUTPUT_TOKENS=caller))
+            self.assertEqual(send.call_args.args[2]["max_tokens"], expected)
+
+    def test_provider_failures_and_gaps(self):
+        error = OSError("sensitive error message")
+        for reply in [
+            error,
+            {},
+            completion({"foo": "bar"}),
+            completion(dict(EMPTY, gaps=["missing consumer"])),
+            {"choices": [{"finish_reason": "length"}]},
+        ]:
+            with patch("automation.review.request", side_effect=[reply]) as send:
+                body = review.analyze(get, PR, CONFIG)
+                self.assertIn("INCOMPLETE", body)
+                self.assertNotIn("sensitive error", body)
+                send.assert_called_once()
+        with patch("automation.review.request", return_value=completion()) as send:
+            self.assertIn("INCOMPLETE", review.analyze(get, PR, dict(CONFIG, MAX_DIFF_CHARS=2)))
+            self.assertIn(
+                "INCOMPLETE", review.analyze(get, PR, dict(CONFIG, API_BASE_URL="http://bad"))
+            )
+            send.assert_not_called()
+            self.assertIn("INCOMPLETE", review.analyze(get, dict(PR, changed_files=2), CONFIG))
+
+    def test_missing_key(self):
+        with patch("automation.review.build_opener") as network:
+            result = review.analyze(get, PR, dict(CONFIG, REVIEW_API_KEY=""))
+            self.assertIn("INCOMPLETE", result)
+            network.assert_not_called()
+
+    def test_event_gates(self):
+        fork = copy.deepcopy(PR)
+        fork["head"]["repo"]["full_name"] = "external/project"
+        for pr in [fork, dict(PR, draft=True), dict(PR, state="closed")]:
+            self.assertFalse(review.eligible(pr, REPO))
+        with patch("automation.review.analyze") as run:
+            review.run_review(get, dict(CONFIG, EVENT_HEAD="old"))
+            run.assert_not_called()
+
+    def test_publish_or_refresh_latest_head(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "out"
+            with patch("automation.review.request", return_value=completion()):
+                review.run_review(get, dict(CONFIG, GITHUB_OUTPUT=out))
+            values = dict(row.split("=", 1) for row in out.read_text().splitlines())
+        self.assertEqual(values["head"], HEAD)
+        config = dict(
+            CONFIG,
+            **{
+                key: values[k]
+                for key, k in [("COMMENT", "comment"), ("BASE_SHA", "base"), ("HEAD_SHA", "head")]
+            },
+        )
+        body = base64.b64decode(config["COMMENT"]).decode()
+        self.assertIn(HEAD[:12], body)
+        fake = dict(id=99, user={"login": "someone"}, body=body)
+        bot = dict(fake, id=42, user={"login": "github-actions[bot]"})
+        for comments, endpoint, method in [
+            ([fake], "/issues/7/comments", "POST"),
+            ([fake, bot], "/issues/comments/42", "PATCH"),
+        ]:
+            api = Mock(side_effect=[comments, PR, {}])
+            review.publish(api, config)
+            api.assert_called_with(endpoint, body={"body": body}, method=method)
+        for override in [dict(HEAD_SHA="stale"), dict(BASE_SHA="stale")]:
+            api = Mock(side_effect=[[], PR])
+            review.publish(api, dict(config, **override))
+            self.assertEqual(api.call_count, 2)

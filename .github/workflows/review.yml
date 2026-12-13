@@ -1,0 +1,110 @@
+name: Hobby Developer Review
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request number for a manual run
+        type: number
+        default: 0
+      model:
+        description: Provider model ID
+        type: string
+        required: true
+      api_base_url:
+        type: string
+        default: https://openrouter.ai/api/v1
+      review_mode:
+        type: string
+        default: auto
+      max_diff_chars:
+        type: number
+        default: 100000
+      max_output_tokens:
+        type: number
+        default: 4096
+    secrets:
+      REVIEW_API_KEY:
+        required: true
+
+permissions: {}
+concurrency:
+  group: hobby-review-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && inputs.pr_number > 0 &&
+       github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      comment: ${{ steps.review.outputs.comment }}
+      head: ${{ steps.review.outputs.head }}
+      base: ${{ steps.review.outputs.base }}
+    steps:
+      - name: Verify workflow source identity
+        env:
+          SOURCE: ${{ job.workflow_repository }}
+          REVISION: ${{ job.workflow_sha }}
+        run: |
+          test -n "$SOURCE"
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+      - name: Load trusted reviewer
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Analyze static evidence
+        id: review
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          MODEL: ${{ inputs.model }}
+          API_BASE_URL: ${{ inputs.api_base_url }}
+          REVIEW_MODE: ${{ inputs.review_mode }}
+          MAX_DIFF_CHARS: ${{ inputs.max_diff_chars }}
+          MAX_OUTPUT_TOKENS: ${{ inputs.max_output_tokens }}
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m automation.review analyze
+
+  publish:
+    needs: analyze
+    if: needs.analyze.outputs.comment != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Verify workflow source identity
+        env:
+          SOURCE: ${{ job.workflow_repository }}
+          REVISION: ${{ job.workflow_sha }}
+        run: |
+          test -n "$SOURCE"
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+      - name: Load trusted publisher
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Refresh review comment
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          HEAD_SHA: ${{ needs.analyze.outputs.head }}
+          BASE_SHA: ${{ needs.analyze.outputs.base }}
+          COMMENT: ${{ needs.analyze.outputs.comment }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m automation.review publish
