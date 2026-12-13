@@ -31,8 +31,9 @@ caller or fixture through to the result a maintainer would see. Use the
 - Flag changes that turn one hosted review into multiple inference requests
   or let preview invoke the model or update a comment. Preview may fetch
   optional context. Check that expanded context still respects its own limits.
-  Suggested response length and the deprecated `max_output_tokens` input
-  provide no spending guarantee.
+  Check that positive `max_output_tokens` values reach the provider unchanged
+  and that zero or omitted values use the provider default. Neither prompt
+  suggestions nor output limits guarantee a dollar ceiling.
 
 ### Publication order
 
@@ -40,7 +41,8 @@ caller or fixture through to the result a maintainer would see. Use the
   comment, then an older run of A finishes. For the same head and base, B's
   update must preserve A's newer run number. Run numbers from different
   callers are independent. A manual replay may legitimately review a new
-  commit pair.
+  commit pair. Provider failures must never supersede completed assessments
+  of the same commits. Coverage-limited assessments count as completed.
 
 ### Portable installations
 

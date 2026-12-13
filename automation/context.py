@@ -106,21 +106,26 @@ class ReviewBudget:
             f"Sensitive omissions: {self.sensitive} · Eligible coverage: {self.coverage()}"
         )
 
-    def target(self, criteria):
-        return BUDGETS[self.mode][1] + 128 * criteria
+    def target(self, criteria, output_limit=0):
+        suggested = BUDGETS[self.mode][1] + 128 * criteria
+        return min(suggested, output_limit) if output_limit else suggested
 
-    def guidance(self, criteria):
+    def guidance(self, criteria, output_limit=0):
         if not self.adaptive:
             return ""
-        target = self.target(criteria)
+        target = self.target(criteria, output_limit)
+        instruction = (
+            f"Stay within the configured output limit of {output_limit:,} tokens."
+            if output_limit
+            else "Exceed this suggestion whenever necessary for correctness or material findings."
+        )
         return (
             f"\nAim for approximately {target:,} visible output tokens. Prioritize actionable "
             "findings, consolidate related issues and keep explanations concise. Always return "
-            "complete JSON and assess every supplied acceptance criterion. Exceed this "
-            "suggestion whenever necessary for correctness or material findings.\n"
+            f"complete JSON and assess every supplied acceptance criterion. {instruction}\n"
         )
 
-    def report(self, summary, criteria, preview):
+    def report(self, summary, criteria, preview, output_limit=0):
         selected = sum(map(len, self.patches))
         summary("### Review Budget Preview" if preview else "### Review budget")
         reason = "diff size" if self.mode != self.initial else "no escalation"
@@ -139,9 +144,10 @@ class ReviewBudget:
         summary(f"- Eligible diff: {self.eligible:,} characters · Selected: {selected:,}")
         if self.gaps:
             summary("- Overall coverage partial or unknown — " + " · ".join(self.gaps))
-        target = f"{self.target(criteria):,} tokens" if self.adaptive else "disabled"
+        target = f"{self.target(criteria, output_limit):,} tokens" if self.adaptive else "disabled"
         summary(f"- Acceptance criteria: {criteria} · Suggested response length: {target}")
-        summary("- API output limit: Provider default")
+        cap = f"{output_limit:,} tokens" if output_limit else "Provider default"
+        summary(f"- API output limit: {cap}")
 
 
 def complete_hunks(raw, sanitized):

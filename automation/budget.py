@@ -12,6 +12,7 @@ class InputBudget:
     maximum: int
     window: int
     reserve: int
+    output_limit: int = 0
 
     @classmethod
     def load(cls, config):
@@ -21,14 +22,16 @@ class InputBudget:
                 raise ReviewFailure(f"CONFIGURATION_ERROR: {name} must be a nonnegative integer")
             return int(raw)
 
+        output = number("MAX_OUTPUT_TOKENS")
         budget = cls(
             number("MAX_INPUT_TOKENS"),
             number("CONTEXT_WINDOW_TOKENS"),
-            number("RESERVED_OUTPUT_TOKENS", 8192),
+            max(number("RESERVED_OUTPUT_TOKENS", 8192), output),
+            output,
         )
         if budget.window and (not budget.maximum or budget.window <= budget.reserve):
             raise ReviewFailure(
-                "CONFIGURATION_ERROR: set max_input_tokens and a context window larger than the output reserve"
+                "CONFIGURATION_ERROR: set max_input_tokens and a context window larger than both the output reserve and limit"
             )
         return budget
 

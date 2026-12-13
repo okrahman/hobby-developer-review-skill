@@ -119,6 +119,9 @@ class Budgets(unittest.TestCase):
         w = yaml.load((root / ".github/workflows/review.yml").read_text(), Loader=yaml.BaseLoader)
         inputs = w["on"]["workflow_call"]["inputs"]
         self.assertEqual(inputs["max_diff_chars"]["default"], "150000")
+        self.assertEqual(inputs["max_output_tokens"]["default"], "0")
+        env = w["jobs"]["analyze"]["steps"][-1]["env"]
+        self.assertIn("inputs.max_output_tokens", env["MAX_OUTPUT_TOKENS"])
         self.assertEqual(inputs["adaptive_budgets"]["default"], "true")
         self.assertEqual(inputs["budget_preview"]["default"], "false")
         self.assertIn("inputs.budget_preview == false", w["jobs"]["publish"]["if"])
@@ -191,7 +194,7 @@ class Diagnostics(unittest.TestCase):
             self.assertNotIn(PRIVATE, failed + completed + out.getvalue())
             self.assertEqual(send.call_count, 2)
 
-    def test_legacy_limit_ignored_and_usage_read_only(self):
+    def test_positive_limit_and_usage(self):
         result = completion()
         result["usage"]["completion_tokens_details"] = {"reasoning_tokens": 17}
         with (
@@ -199,9 +202,70 @@ class Diagnostics(unittest.TestCase):
             patch("automation.review.summary") as summary,
             redirect_stdout(io.StringIO()) as out,
         ):
-            body = review.analyze(get, PR, dict(CONFIG, MAX_OUTPUT_TOKENS="1"))
-            self.assertEqual(set(send.call_args.args[2]), {"model", "messages"})
+            body = review.analyze(get, PR, dict(CONFIG, MAX_OUTPUT_TOKENS="512"))
+            request = send.call_args.args[2]
+            self.assertEqual(request["max_tokens"], 512)
+            self.assertNotIn("max_completion_tokens", request)
+            self.assertIn("512 visible output tokens", request["messages"][0]["content"])
+            self.assertNotIn("Exceed this suggestion", request["messages"][0]["content"])
             self.assertIn("CLEAR", body)
-            self.assertIn("::warning::max_output_tokens is deprecated", out.getvalue())
+            self.assertNotIn("::warning::", out.getvalue())
+            self.assertIn("API output limit: 512 tokens", str(summary.call_args_list))
             self.assertIn("reasoning_tokens: 17", str(summary.call_args_list))
             self.assertIn("Duration:", str(summary.call_args_list))
+
+    def test_output_limit_by_endpoint_independent_of_mode(self):
+        for url, field in [
+            ("https://api.openai.com/v1/", "max_completion_tokens"),
+            ("https://openrouter.ai/api/v1", "max_tokens"),
+            ("https://example.com/v1", "max_tokens"),
+        ]:
+            for value in (None, 0, "8192"):
+                cfg = dict(CONFIG, API_BASE_URL=url, ADAPTIVE_BUDGETS="false")
+                if value is not None:
+                    cfg["MAX_OUTPUT_TOKENS"] = value
+                with (
+                    self.subTest(url=url, value=value),
+                    patch("automation.review.request", return_value=completion()) as send,
+                ):
+                    self.assertIn("CLEAR", review.analyze(get, PR, cfg))
+                    send.assert_called_once()
+                    payload = send.call_args.args[2]
+                    extras = {k: v for k, v in payload.items() if k not in ("model", "messages")}
+                    self.assertEqual(extras, {field: 8192} if value else {})
+
+    def test_invalid_limits_never_send_or_retry_uncapped(self):
+        for value in ("-1", "3.5", "private-invalid-value", "20000"):
+            cfg = dict(
+                CONFIG,
+                MAX_OUTPUT_TOKENS=value,
+                MAX_INPUT_TOKENS="10000",
+                CONTEXT_WINDOW_TOKENS="20000",
+            )
+            with self.subTest(value=value), patch("automation.review.request") as send:
+                body = review.analyze(get, PR, cfg)
+                self.assertIn("CONFIGURATION_ERROR", body)
+                self.assertNotIn("private-invalid-value", body)
+                send.assert_not_called()
+        result = {"choices": [{"finish_reason": "length"}]}
+        with patch("automation.review.request", return_value=result) as send:
+            body = review.analyze(get, PR, dict(CONFIG, MAX_OUTPUT_TOKENS=32))
+            self.assertIn("OUTPUT_TOKEN_LIMIT", body)
+            send.assert_called_once()
+
+    def test_preview_reports_cap_and_reserves_context(self):
+        cfg = dict(
+            CONFIG,
+            BUDGET_PREVIEW="true",
+            MAX_OUTPUT_TOKENS="12000",
+            MAX_INPUT_TOKENS="40000",
+            CONTEXT_WINDOW_TOKENS="40000",
+        )
+        with (
+            patch("automation.review.request") as send,
+            patch("automation.review.summary") as report,
+        ):
+            self.assertIsNone(review.analyze(get, PR, cfg))
+            send.assert_not_called()
+            self.assertIn("API output limit: 12,000 tokens", str(report.call_args_list))
+            self.assertIn("Effective: 25,200", str(report.call_args_list))

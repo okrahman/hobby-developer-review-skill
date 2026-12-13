@@ -180,6 +180,66 @@ class Publishing(unittest.TestCase):
         body = api.call_args.kwargs["body"]["body"]
         return dict(id=77, user=dict(login="github-actions[bot]"), body=body)
 
+    def attempt(self, number, response, existing=None, **overrides):
+        with patch("automation.review.request", side_effect=[response]) as send:
+            body = review.analyze(get, PR, CONFIG)
+        send.assert_called_once()
+        config = dict(
+            self.cfg,
+            COMMENT=base64.b64encode(body.encode()).decode(),
+            GITHUB_RUN_NUMBER=str(number),
+            **overrides,
+        )
+        api = Mock(side_effect=[[existing] if existing else [], PR, {}])
+        review.publish(api, config)
+        if api.call_count == 2:
+            return None
+        return dict(
+            id=77, user={"login": "github-actions[bot]"}, body=api.call_args.kwargs["body"]["body"]
+        )
+
+    def test_delayed_completion_beats_newer_failure(self):
+        failed = self.attempt(22, TimeoutError())
+        self.assertIn("REQUEST_TIMEOUT", failed["body"])
+        self.assertNotIn("<!-- hobby-run:", failed["body"])
+        completed = self.attempt(21, completion(), failed)
+        self.assertIn("CLEAR", completed["body"])
+        self.assertIn(f":21:{HEAD}:{BASE} -->", completed["body"])
+        self.assertNotIn("hobby-failure:", completed["body"])
+        self.assertIsNone(self.attempt(20, completion(), completed))
+
+    def test_failures_never_displace_completed_assessments(self):
+        for gaps in ([], ["unverified change"]):
+            completed = self.attempt(21, completion(dict(EMPTY, gaps=gaps)))
+            self.assertIn("INCOMPLETE" if gaps else "CLEAR", completed["body"])
+            with patch("automation.review.summary") as report:
+                self.assertIsNone(self.attempt(22, TimeoutError(), completed))
+                self.assertIn("REQUEST_TIMEOUT", str(report.call_args_list))
+                self.assertIn("Kept the completed review", str(report.call_args_list))
+            self.assertIsNone(self.attempt(21, {}, completed))
+            self.assertIsNone(
+                self.attempt(
+                    5,
+                    TimeoutError(),
+                    completed,
+                    GITHUB_WORKFLOW_REF=f"{REPO}/.github/workflows/b.yml@refs/heads/main",
+                )
+            )
+            self.assertIsNone(self.attempt(20, completion(), completed))
+
+    def test_failures_ordered_separately_and_scoped_to_commit_pair(self):
+        failed = self.attempt(22, TimeoutError())
+        self.assertIsNone(self.attempt(21, {}, failed))
+        newer = self.attempt(23, {}, failed)
+        self.assertIn("MISSING_RESPONSE", newer["body"])
+        self.assertNotIn("REQUEST_TIMEOUT", newer["body"])
+        self.assertIn("CLEAR", self.attempt(23, completion(), newer)["body"])
+        for ref in ("head", "base"):
+            previous = dict(PR, **{ref: dict(PR[ref], sha="d" * 40)})
+            refreshed = self.attempt(20, TimeoutError(), self.published_comment(previous))
+            self.assertIn("REQUEST_TIMEOUT", refreshed["body"])
+            self.assertNotIn("<!-- hobby-run:", refreshed["body"])
+
     def test_replay_cannot_replace_newer_result_for_same_commits(self):
         bot = self.published_comment()
         api = Mock(side_effect=[[bot], PR])
@@ -194,7 +254,8 @@ class Publishing(unittest.TestCase):
         first = self.published_comment()
         first_marker = first["body"].splitlines()[-1]
         second_config = dict(
-            self.cfg, GITHUB_WORKFLOW_REF=f"{REPO}/.github/workflows/other.yml@refs/heads/main",
+            self.cfg,
+            GITHUB_WORKFLOW_REF=f"{REPO}/.github/workflows/other.yml@refs/heads/main",
             GITHUB_RUN_NUMBER="5",
         )
         api = Mock(side_effect=[[first], PR, {}])
@@ -204,7 +265,9 @@ class Publishing(unittest.TestCase):
         shared_body = api.call_args.kwargs["body"]["body"]
         self.assertIn(first_marker, shared_body)
         shared = dict(first, body=shared_body)
-        second_marker = next(line for line in shared_body.splitlines() if f":5:{HEAD}:{BASE} -->" in line)
+        second_marker = next(
+            line for line in shared_body.splitlines() if f":5:{HEAD}:{BASE} -->" in line
+        )
 
         api = Mock(side_effect=[[shared], PR])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))

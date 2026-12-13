@@ -20,13 +20,17 @@ from .context import (
     read_source,
     select,
 )
-from .diagnostics import ReviewFailure, deprecation, parse_chat, provider_error, warn
+from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
 from .redaction import redact
 from .supplement import CATEGORIES, CONTRACT, collect
 from .tickets import LINEAR_GRAPHQL, TICKET
 
 MARKER = "<!-- hobby-project-review:v2 -->"
-RUN_MARKER = re.compile(r"<!-- hobby-run:([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->")
+# Only the host appends this internal signal, after rendering an unassessed result.
+FALLBACK = "\n\n<!-- hobby-review-unavailable -->"
+RUN_MARKER = re.compile(
+    r"<!-- hobby-(run|failure):([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->"
+)
 SEVERITY = ("Critical", "High", "Medium", "Low")
 
 
@@ -199,7 +203,7 @@ def ci_report(checks):
     return "\n".join(rows)
 
 
-def provider(config, prompt, data, selected):
+def provider(config, prompt, data, selected, output_limit):
     base = config.get("API_BASE_URL", "").rstrip("/")
     try:
         parts = urlsplit(base)
@@ -225,6 +229,9 @@ def provider(config, prompt, data, selected):
             {"role": "user", "content": data},
         ],
     }
+    if output_limit:
+        field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
+        body[field] = output_limit
     summary(f"- Inference requests: 1 · Submitted diff: {selected:,} characters")
     try:
         response = request(base + "/chat/completions", config["REVIEW_API_KEY"], body)
@@ -342,7 +349,6 @@ def coverage_report(budget, private, commands=()):
 def analyze(get, pr, config):
     started = time.monotonic()
     preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
-    deprecation(config, summary)
     mode, gaps, checks, supplement = "auto", [], None, None
     coverage = ""
     category = "UNKNOWN_ERROR"
@@ -371,7 +377,7 @@ def analyze(get, pr, config):
         mode, gaps = budget.mode, budget.gaps
         category = "UNKNOWN_ERROR"
         if not budget.patches:
-            budget.report(summary, 0, preview)
+            budget.report(summary, 0, preview, limits.output_limit)
             coverage = coverage_report(budget, False)
             raise ReviewFailure("NO_USABLE_PATCH")
         checks = checks_for(get, pr["head"]["sha"], config["GITHUB_REPOSITORY"])
@@ -384,7 +390,7 @@ def analyze(get, pr, config):
             extra["supplement"] = supplement.payload()
             criteria = sum(len(t["criteria"]) for t in supplement.tickets)
         prompt = instructions(config["GITHUB_REPOSITORY"], mode) + (CONTRACT if supplement else "")
-        prompt += budget.guidance(criteria)
+        prompt += budget.guidance(criteria, limits.output_limit)
         commands = configured_commands(budget.patches, supplement)
         if commands:
             extra["configured_test_commands_unverified"] = commands
@@ -399,7 +405,7 @@ def analyze(get, pr, config):
         gaps = budget.gaps
         if supplement:
             supplement.report(summary)
-        budget.report(summary, criteria, preview)
+        budget.report(summary, criteria, preview, limits.output_limit)
         coverage = coverage_report(
             budget,
             supplement and supplement.private,
@@ -409,7 +415,7 @@ def analyze(get, pr, config):
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
             return None
         category = "INVALID_REVIEW_SCHEMA"
-        result = provider(config, prompt, data, sum(map(len, budget.patches)))
+        result = provider(config, prompt, data, sum(map(len, budget.patches)), limits.output_limit)
         coverage += "  \nInference requests: 1"
         decision, body = render(
             mode,
@@ -458,7 +464,7 @@ def analyze(get, pr, config):
             assessed=False,
             coverage=coverage,
         )
-        return body
+        return body + FALLBACK
     finally:
         summary(f"- Duration: {time.monotonic() - started:.1f}s")
 
@@ -512,15 +518,27 @@ def publish(api, config):
         summary("Skipped publication because the pull request changed.")
         return
 
-    published_runs = {}
+    # Completed assessments (including coverage-limited INCOMPLETE) always take
+    # precedence over diagnostics for the same pair, across all callers.
+    fallback = body.endswith(FALLBACK)
+    body = body.removesuffix(FALLBACK)
+    history = {"run": {}, "failure": {}}
     if existing:
         for line in reversed(existing["body"].rstrip().splitlines()):
             marker = RUN_MARKER.fullmatch(line)
             if marker is None:
                 break
-            scope, run_number, reviewed_head, reviewed_base = marker.groups()
+            kind, scope, run_number, reviewed_head, reviewed_base = marker.groups()
             if (reviewed_head, reviewed_base) == (head, base):
-                published_runs[scope] = max(published_runs.get(scope, 0), int(run_number))
+                history[kind][scope] = max(history[kind].get(scope, 0), int(run_number))
+
+    if fallback and history["run"]:
+        summary(
+            "Kept the completed review for these commits. See the analysis warning for the failed attempt."
+        )
+        return
+    kind = "failure" if fallback else "run"
+    published_runs = history[kind]
 
     # Replays keep their original run number, but manual replays can review new commits.
     if config.get("GITHUB_RUN_NUMBER") and config.get("GITHUB_WORKFLOW_REF"):
@@ -528,12 +546,14 @@ def publish(api, config):
         scope = hashlib.sha256(workflow.encode()).hexdigest()[:16]
         run_number = int(config["GITHUB_RUN_NUMBER"])
         if published_runs.get(scope, 0) > run_number:
-            summary("Skipped publication because a newer run already reviewed these commits.")
+            summary(
+                "Skipped publication because a newer run already published this type of result."
+            )
             return
         published_runs[scope] = run_number
     if published_runs:
         footer = "\n".join(
-            f"<!-- hobby-run:{scope}:{run_number}:{head}:{base} -->"
+            f"<!-- hobby-{kind}:{scope}:{run_number}:{head}:{base} -->"
             for scope, run_number in sorted(published_runs.items())
         )
         body += f"\n\n{footer}"

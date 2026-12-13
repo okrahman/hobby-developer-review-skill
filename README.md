@@ -51,9 +51,11 @@ $hobby-project-review --full Include broader validation within the current budge
 | Release | 100,000 | 4,000 | 1 |
 | Deep | 150,000 | 6,000 | 1 |
 
-**Migration from v2.1.0.** The skill no longer caps output tokens. Remove the deprecated `max_output_tokens` input. An old nonzero value triggers a warning and is ignored. The provider chooses its native output and reasoning defaults, so a response can cost more or still be truncated. Configure provider-side spending controls before upgrading if you need a financial limit.
+**Migration from v2.1.0.** Omit `max_output_tokens` or set it to zero to use the provider default. Earlier releases applied a mode-specific ceiling even when callers omitted this setting. To keep an explicit cap, pass a positive integer such as `max_output_tokens: 4096`. The requested value is sent unchanged, even when it exceeds the mode's suggested length. Review your limit before upgrading because the previous mode ceiling may have been lower.
 
-In Actions, `adaptive_budgets` defaults to true. The requested depth and risk classification set the minimum. The reviewer measures eligible redacted patches including headers and escalates to the smallest mode that fits, up to Deep. Each retrieved acceptance criterion adds 128 tokens to the prompt suggestion. A 107,851-character diff with ten criteria selects Deep and suggests 7,280 visible tokens. The model can exceed that target to finish complete JSON and preserve important findings. Setting `adaptive_budgets: false` disables size escalation and length suggestions. Interactive review limits stay unchanged.
+The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` to other compatible endpoints. Confirm that your model supports the corresponding field. A tight cap may leave too little room for reasoning and a complete JSON response. The reviewer reports truncation or rejection and never retries without the cap. A token cap does not guarantee a dollar ceiling. Configure provider-side spending controls for that.
+
+In Actions, `adaptive_budgets` defaults to true. The requested depth and risk classification set the minimum. The reviewer measures eligible redacted patches including headers and escalates to the smallest mode that fits, up to Deep. Each retrieved acceptance criterion adds 128 tokens to the prompt suggestion. A 107,851-character diff with ten criteria selects Deep and suggests 7,280 visible tokens. The prompt target is limited to any explicit output cap. Without a cap the model can exceed the target to finish complete JSON and preserve important findings. Setting `adaptive_budgets: false` disables size escalation and length suggestions. Interactive review limits stay unchanged.
 
 The default `max_diff_chars` is now 150,000. An explicit lower value still caps submitted evidence, even after escalation. Coverage is the character share of eligible patches selected. Unavailable, sensitive or incomplete patches can leave overall coverage partial even if every eligible character fits.
 
@@ -67,7 +69,7 @@ context_window_tokens: 128000
 reserved_output_tokens: 8192
 ```
 
-The effective input target is 90% of the smaller of the configured maximum and the context window minus the output reserve. This example allows 72,000 estimated input tokens. Omit the window (default zero) to apply the margin to the maximum alone. The reserve defaults to 8,192 and only applies to a declared window. It places no limit on the response. A positive window requires a positive maximum and must exceed the reserve.
+The effective input target is 90% of the smaller of the configured maximum and the context window minus the output reserve. This example allows 72,000 estimated input tokens. Omit the window (default zero) to apply the margin to the maximum alone. For a declared window, the reviewer sets aside the larger of `reserved_output_tokens` (default 8,192) and the explicit output cap. The reserve alone places no limit on the response. A positive window requires a positive input maximum and must exceed both output settings.
 
 The estimate divides the combined UTF-8 byte length of the instructions and serialized user evidence by three and rounds up. Actual tokenization, message framing and cost vary by provider. The margin cannot guarantee that the request fits. Set spending limits with your provider. Both character ceilings and any configured input budget apply even with automatic escalation disabled. Optional excerpts and ticket descriptions yield before patches. Explicit acceptance criteria and sampled checks stay in the request. If the required evidence and a complete hunk cannot fit, the reviewer skips inference and reports the problem.
 
@@ -167,7 +169,9 @@ The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub r
 
 ### Reruns and restricted callers
 
-In v2.2.0, automatic first attempts for the same PR and caller workflow ref can cancel superseded work. When migrating existing callers, include `github.workflow_ref` alongside the PR number in the automatic group. This separates workflows with identical display names and prevents a restricted caller from canceling a different review before its actor check runs. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and verifies the live PR head and base before posting. For the same caller and commit pair, a review from a higher-numbered run takes precedence.
+In v2.2.0, automatic first attempts for the same PR and caller workflow ref can cancel superseded work. When migrating existing callers, include `github.workflow_ref` alongside the PR number in the automatic group. This separates workflows with identical display names and prevents a restricted caller from canceling a different review before its actor check runs. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and verifies the live PR head and base before posting. For the same caller and commit pair, a completed review from a higher-numbered run takes precedence.
+
+A failure to obtain or render a review cannot displace a completed assessment of the same head and base, even across callers. The failed run still reports its diagnostic in Actions. If no completed assessment exists for those commits, the bot can post a failure message. A completed review can replace that message even when it started earlier. An assessment that returns `INCOMPLETE` because of coverage gaps counts as completed.
 
 The [restricted example](examples/pr-review-restricted.yml) requires the repository variable `REVIEW_ALLOWED_ACTORS` to be a JSON array of GitHub logins such as `["maintainer","release-bot[bot]"]`. It checks the original actor, the rerun actor and, for automatic reviews, the PR author. An authorized manual dispatch can review another author's eligible PR from the default branch. An empty list disables this caller. The other examples omit this restriction.
 
@@ -200,12 +204,13 @@ with:
   review_mode: auto
   adaptive_budgets: true
   max_diff_chars: 150000
+  max_output_tokens: 0
   budget_preview: false
 ```
 
 Use `auto`, `quick`, `risk`, `release`, or `deep`. Classification uses simple path and patch signals. Override the mode upward for a subtle risk. Set the model with the caller's `REVIEW_MODEL` variable. The workflow leaves reasoning effort at the provider default. Review depth is independent of that setting. The model must return a single JSON object as text.
 
-For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **before** configuring the key, and use an OpenAI Chat Completions model ID as `REVIEW_MODEL`. Otherwise the default destination is OpenRouter. The workflow validates findings, calculates the verdict, and posts or updates the bot's comment. Provider errors and malformed reviews produce INCOMPLETE when publication is available.
+For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **before** configuring the key, and use an OpenAI Chat Completions model ID as `REVIEW_MODEL`. Otherwise the default destination is OpenRouter. The workflow validates findings, calculates the verdict, and posts or updates the bot's comment. Provider errors and malformed responses produce an INCOMPLETE diagnostic when there is no completed review for those commits.
 
 ## Context retrieval
 

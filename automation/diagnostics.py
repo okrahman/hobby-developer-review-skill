@@ -99,8 +99,3 @@ def parse_chat(response, summary):
 def warn(message, summary):
     print(f"::warning::{message}")
     summary(f"- Warning: {message}")
-
-
-def deprecation(config, summary):
-    if str(config.get("MAX_OUTPUT_TOKENS", "0")) not in ("", "0"):
-        warn("max_output_tokens is deprecated and ignored. Provider output limits apply.", summary)
