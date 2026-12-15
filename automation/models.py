@@ -1,0 +1,73 @@
+"""Standard text rates per million tokens. No provider lookups at runtime."""
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+
+@dataclass(frozen=True)
+class Model:
+    window: int
+    inputs: int
+    outputs: int
+    verified: str
+
+    def estimate(self, inputs, outputs, cached=0, writes=0):
+        long = inputs > 272_000
+        cost = (inputs - cached - writes) * 2 + cached * Decimal("0.10") + writes * Decimal("2.50")
+        return (cost * (2 if long else 1) + outputs * (15 if long else 10)) / 1_000_000
+
+
+# https://developers.openai.com/api/docs/models/gpt-6.2-sol
+REGISTRY = {
+    ("https://api.openai.com/v1", "gpt-6.2-sol"): Model(1050000, 922000, 128000, "2026-12-14")
+}
+
+
+def lookup(config):
+    return REGISTRY.get((config.get("API_BASE_URL", "").rstrip("/"), config.get("MODEL")))
+
+
+def preview(model, inputs, outputs, summary):
+    if not model:
+        summary("- Projected cost unavailable")
+        return
+    summary(
+        f"- Projected input: ${model.estimate(inputs, 0):.4f} · Illustrative output: ${model.estimate(inputs, outputs) - model.estimate(inputs, 0):.4f} · Projected review: ${model.estimate(inputs, outputs):.4f} (uncached standard rates, verified {model.verified})"
+    )
+
+
+def usage_report(config, usage, summary):
+    unavailable = "Estimated cost unavailable"
+    if not isinstance(usage, dict):
+        return unavailable
+    # https://openrouter.ai/docs/guides/guides/usage-accounting
+    charge = usage.get("cost")
+    if (
+        config.get("API_BASE_URL", "").rstrip("/") == "https://openrouter.ai/api/v1"
+        and type(charge) in (int, float)
+        and 0 <= charge < 10**9
+    ):
+        summary(f"- OpenRouter reported charge (USD credits): ${Decimal(str(charge)):.4f}")
+    model = lookup(config)
+    if model:
+        summary(f"- OpenAI standard text rates verified {model.verified} (30m cache writes)")
+    inputs = usage.get("prompt_tokens", usage.get("input_tokens"))
+    outputs = usage.get("completion_tokens", usage.get("output_tokens"))
+    details = usage.get("prompt_tokens_details", usage.get("input_tokens_details", {}))
+    if not isinstance(details, dict):
+        return unavailable
+    cached = details.get("cached_tokens", 0)
+    writes = details.get("cache_write_tokens", 0)
+    if (
+        not all(type(x) is int and 0 <= x < 10**12 for x in (inputs, outputs, cached, writes))
+        or cached + writes > inputs
+    ):
+        return unavailable
+    if usage.get("total_tokens", inputs + outputs) != inputs + outputs:
+        return unavailable
+    cost = (
+        f"Estimated cost: ${model.estimate(inputs, outputs, cached, writes):.4f}"
+        if model
+        else unavailable
+    )
+    return f"Input tokens: {inputs:,} · Cached: {cached:,} · Cache writes: {writes:,} · Output tokens: {outputs:,} · {cost}"

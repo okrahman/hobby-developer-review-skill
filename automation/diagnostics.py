@@ -25,7 +25,7 @@ def classify(status, code):
     if status == 429 or code in ("rate_limit_exceeded", "insufficient_quota"):
         return "RATE_LIMITED"
     if status in (408, 504) or code == "timeout":
-        return "REQUEST_TIMEOUT"
+        return "PROVIDER_TIMEOUT"
     if status >= 500 or code in ("server_error", "service_unavailable"):
         return "PROVIDER_UNAVAILABLE"
     if status in (400, 404, 422) or code == "model_not_found":

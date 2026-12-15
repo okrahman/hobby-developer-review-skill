@@ -6,15 +6,9 @@ from .discovery import discover
 from .tickets import TICKET, enabled, retrieve, size
 
 # Combined issue count, issue chars, additional repository chars, additional files.
-LIMITS = {
-    "quick": (1, 2_000, 6_000, 2),
-    "risk": (2, 5_000, 15_000, 5),
-    "release": (3, 10_000, 25_000, 8),
-    "deep": (5, 15_000, 40_000, 12),
-}
-EXCERPTS = {"quick": (1, 1), "risk": (3, 2), "release": (5, 3), "deep": (8, 4)}
+LIMITS = dict.fromkeys(("quick", "risk", "release", "deep"), (5, 15000, 40000, 12))
+EXCERPTS = dict.fromkeys(LIMITS, (8, 4))
 STATUSES = ("Satisfied", "Partially satisfied", "Missing", "Unverified")
-
 # With private input, never reflect model prose in public comments.
 CATEGORIES = {
     "retry": "Retry or duplicate effect. Check replay after a partial failure.",
@@ -47,6 +41,7 @@ class Supplement:
     tickets: list = field(default_factory=list)
     related: list = field(default_factory=list)
     notes: set = field(default_factory=set)
+    omitted: set = field(default_factory=set)
     stats: dict = field(default_factory=dict)
 
     @property
@@ -54,7 +49,18 @@ class Supplement:
         return any(ticket["id"].startswith("L") for ticket in self.tickets)
 
     def payload(self):
-        return dict(tickets=self.tickets, related=self.related, limitations=sorted(self.notes))
+        tickets = [
+            dict(
+                t,
+                criteria={k: v for k, v in t["criteria"].items() if k not in self.omitted},
+            )
+            for t in self.tickets
+        ]
+        return dict(
+            tickets=[t for t in tickets if t["criteria"] or t.get("description")],
+            related=self.related,
+            limitations=sorted(self.notes),
+        )
 
     def counts(self):
         github = sum(ticket["id"].startswith("G") for ticket in self.tickets)
@@ -116,7 +122,7 @@ class Supplement:
                 "|---|---|---|",
             ]
             for key, text in ticket["criteria"].items():
-                answer = indexed.get(key) or {}
+                answer = {} if key in self.omitted else indexed.get(key) or {}
                 status = answer.get("status")
                 path, line = answer.get("path"), answer.get("line")
                 if (
@@ -148,7 +154,18 @@ def expanded_context(config):
 
 
 def collect(
-    get, send, config, pr, mode, files, patches, nearby, summary, read_json, *, sources=None
+    get,
+    send,
+    config,
+    pr,
+    mode,
+    files,
+    patches,
+    nearby,
+    summary,
+    read_json,
+    *,
+    sources=None,
 ):
     tickets_on = enabled(config, "LINEAR_ENABLED") or enabled(
         config, "REVIEW_GITHUB_ISSUES_ENABLED"

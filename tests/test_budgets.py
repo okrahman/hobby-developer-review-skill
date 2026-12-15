@@ -60,12 +60,12 @@ class Budgets(unittest.TestCase):
             preview = str(report.call_args_list)
             for field in [
                 "Initial mode: Risk",
-                "Selected mode: Deep",
-                "diff size",
+                "Selected mode: Risk",
+                "no escalation",
                 "Full: 12",
                 "107,851",
                 "100%",
-                "7,280 tokens",
+                "3,280 tokens",
                 "Inference requests: 0",
                 "$0.00",
             ]:
@@ -75,17 +75,17 @@ class Budgets(unittest.TestCase):
             review.analyze(fetch, pr, CONFIG)
             send.assert_called_once()
             messages = send.call_args.args[2]["messages"]
-            self.assertIn("7,280 visible output tokens", messages[0]["content"])
+            self.assertIn("3,280 visible output tokens", messages[0]["content"])
             self.assertEqual(sum(map(len, json.loads(messages[1]["content"])["patches"])), 107851)
             self.assertIn("Submitted diff: 107,851", str(report.call_args_list))
 
     def test_boundaries_and_floors(self):
         for chars, mode in [
             (20000, "quick"),
-            (20001, "risk"),
-            (60001, "release"),
-            (100001, "deep"),
-            (150001, "deep"),
+            (20001, "quick"),
+            (60001, "quick"),
+            (100001, "quick"),
+            (150001, "quick"),
         ]:
             with self.subTest(chars=chars):
                 budget = context.select([sized_file("fmt.py", chars)], 1, 150000)
@@ -101,8 +101,8 @@ class Budgets(unittest.TestCase):
         budget = context.select(files, 1, 100000)
         self.assertLessEqual(sum(map(len, budget.patches)), 100000)
         self.assertIn("Diff limit reached", budget.gaps)
-        self.assertEqual(budget.partial, 0)
-        self.assertEqual(budget.patches, [])
+        self.assertEqual(budget.partial, 1)
+        self.assertIn("[partial]", budget.patches[0])
         fixed = context.select(files, 1, 150000, adaptive=False)
         self.assertEqual(fixed.mode, "quick")
         self.assertEqual(fixed.guidance(10), "")
@@ -118,7 +118,7 @@ class Budgets(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         w = yaml.load((root / ".github/workflows/review.yml").read_text(), Loader=yaml.BaseLoader)
         inputs = w["on"]["workflow_call"]["inputs"]
-        self.assertEqual(inputs["max_diff_chars"]["default"], "150000")
+        self.assertEqual(inputs["max_diff_chars"]["default"], "0")
         self.assertEqual(inputs["max_output_tokens"]["default"], "0")
         env = w["jobs"]["analyze"]["steps"][-1]["env"]
         self.assertIn("inputs.max_output_tokens", env["MAX_OUTPUT_TOKENS"])

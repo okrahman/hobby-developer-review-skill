@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+import signal
 import sys
 import time
 from collections import Counter
@@ -13,10 +14,12 @@ from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from . import models, recovery
 from .budget import InputBudget
 from .context import (
     extra_context,
     instructions,
+    profile,
     read_source,
     select,
 )
@@ -75,8 +78,11 @@ def read_json(req, timeout, max_bytes):
 def github(path, **kwargs):
     if path.startswith(("/contents/", "/git/trees/")) or re.fullmatch(r"/issues/\d+", path):
         kwargs.update(
-            timeout=6, max_bytes=6_000_000 if path.startswith("/git/trees/") else 1_500_000
+            timeout=6,
+            max_bytes=6_000_000 if path.startswith("/git/trees/") else 1_500_000,
         )
+    if path.startswith(("/compare/", "/git/blobs/")):
+        kwargs.update(timeout=6, max_bytes=16000000 if path.startswith("/compare/") else 1600000)
     return request(
         "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
         os.environ["GH_TOKEN"],
@@ -167,7 +173,13 @@ def ci_report(checks):
     if checks["truncated"]:
         rows[0] += " · Sample truncated"
     for result, label in CHECK_LABELS.items():
-        if counts[result] or result in ("success", "failure", "skipped", "cancelled", "pending"):
+        if counts[result] or result in (
+            "success",
+            "failure",
+            "skipped",
+            "cancelled",
+            "pending",
+        ):
             rows.append(f"- {label}: {counts[result]}")
     if checks.get("head_sha"):
         rows.append(f"Check revision: `{checks['head_sha'][:12]}`")
@@ -179,7 +191,11 @@ def ci_report(checks):
     return "\n".join(rows)
 
 
-def provider(config, prompt, data, selected, output_limit):
+def deadline_expired(signum, frame):
+    raise TimeoutError
+
+
+def provider(config, prompt, data, selected, output_limit, metrics):
     base = config.get("API_BASE_URL", "").rstrip("/")
     try:
         parts = urlsplit(base)
@@ -209,10 +225,21 @@ def provider(config, prompt, data, selected, output_limit):
         field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
         body[field] = output_limit
     summary(f"- Inference requests: 1 · Submitted diff: {selected:,} characters")
+    timeout = int(config.get("MODEL_TIMEOUT_SECONDS", 600))
+    metrics.append(f"Inference requests: 1 · Timeout: {timeout}s")
+    previous = signal.signal(signal.SIGALRM, deadline_expired)
     try:
-        response = request(base + "/chat/completions", config["REVIEW_API_KEY"], body)
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        response = request(
+            base + "/chat/completions", config["REVIEW_API_KEY"], body, timeout=timeout
+        )
     except (OSError, ValueError) as exc:
         raise ReviewFailure(provider_error(exc)) from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    if isinstance(response, dict):
+        metrics.append(models.usage_report(config, response.get("usage"), summary))
     return parse_chat(response, summary)
 
 
@@ -237,7 +264,16 @@ def verdict(findings, gaps):
 
 
 def render(
-    mode, sha, result, locations, gaps, checks, supplement=None, *, assessed=True, coverage=""
+    mode,
+    sha,
+    result,
+    locations,
+    gaps,
+    checks,
+    supplement=None,
+    *,
+    assessed=True,
+    coverage="",
 ):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
@@ -289,7 +325,32 @@ def render(
             )
         rows.append((SEVERITY.index(item["severity"]), row))
     decision = verdict(valid, missing)
-    parts = [MARKER, "## Hobby Developer Review", f"**{decision}** · {mode.title()} · `{sha[:12]}`"]
+    parts = [
+        MARKER,
+        "## Hobby Developer Review",
+        f"**{decision}** · {mode.title()} · `{sha[:12]}`",
+    ]
+    recommendation = result.get("recommended_mode")
+    reason = result.get("escalation_reason")
+    if (
+        isinstance(reason, dict)
+        and recommendation in ("risk", "release")
+        and (mode == "quick" or (mode == "risk" and recommendation == "release"))
+    ):
+        path, line, why = reason.get("path"), reason.get("line"), reason.get("reason")
+        if (
+            isinstance(path, str)
+            and 0 < len(path.strip()) <= 500
+            and type(line) is int
+            and line in locations.get(path, ())
+            and isinstance(why, str)
+            and 0 < len(why.strip()) <= 300
+        ):
+            parts[-1] = f"**{decision}** · {recommendation.title()} · `{sha[:12]}`"
+            detail = (
+                "Private context withheld" if private else f"{clean(path)}:{line} — {clean(why)}"
+            )
+            parts.append(f"**Review mode** — {mode.title()} → {recommendation.title()} · {detail}")
     parts.extend(context_rows)
     parts.extend(row for _, row in sorted(rows))
     if private and rows:
@@ -365,10 +426,11 @@ def analyze(get, pr, config):
         summary(f"- Diff retrieval: {time.monotonic() - started:.1f}s")
         category = "CONFIGURATION_ERROR"
         limits = InputBudget.load(config)
+        recovery.recover(files, pr, get)
         selection = (
             files,
             pr["changed_files"],
-            int(config.get("MAX_DIFF_CHARS", 150000)),
+            int(config.get("MAX_DIFF_CHARS", 0)),
             config["REVIEW_MODE"],
             str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
         )
@@ -394,8 +456,15 @@ def analyze(get, pr, config):
         optional_get = window.guard(get)
         sources = {}
         extra = extra_context(
-            optional_get, pr, budget.locations, expanded=expanded_context(config), sources=sources
+            optional_get,
+            pr,
+            budget.locations,
+            expanded=expanded_context(config),
+            sources=sources,
         )
+        guidance = profile(config["GITHUB_REPOSITORY"])
+        if guidance:
+            extra["profile"] = guidance
         nearby_count = sum(" from L" in key for key in extra)
         nearby_reads = window.files
         supplement = collect(
@@ -454,20 +523,39 @@ def analyze(get, pr, config):
             extra.get("configured_test_commands_unverified", ()),
         )
         if preview:
+            models.preview(
+                models.lookup(config),
+                budget.estimated,
+                budget.target(criteria, limits.output_limit),
+                summary,
+            )
             summary(
                 f"- Material selection gaps: {len(gaps)} · Context notes: {len(supplement.notes) if supplement else 0}"
             )
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
             return None
         category = "INVALID_REVIEW_SCHEMA"
+        metrics = []
         inference = time.monotonic()
         try:
             result = provider(
-                config, prompt, data, sum(map(len, budget.patches)), limits.output_limit
+                config,
+                prompt,
+                data,
+                sum(map(len, budget.patches)),
+                limits.output_limit,
+                metrics,
             )
         finally:
-            summary(f"- Model request: {time.monotonic() - inference:.1f}s")
-        coverage += "  \nInference requests: 1"
+            elapsed = time.monotonic() - inference
+            summary(f"- Model request: {elapsed:.1f}s")
+            if metrics:
+                if len(metrics) == 1:
+                    metrics.append("Cost unavailable — provider usage not returned")
+                metrics.append(f"Duration: {elapsed:.1f}s")
+                for metric in metrics:
+                    summary("- " + metric)
+                coverage += "  \n" + "  \n".join(metrics)
         decision, body = render(
             mode,
             pr["head"]["sha"],
