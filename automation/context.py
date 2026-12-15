@@ -272,14 +272,16 @@ def select(
                 rows = hunk.split("\n")[1:]
                 for i, row in enumerate(rows):
                     if row.startswith(("+", "-")):
-                        break
-                    if row.startswith(" "):
+                        prefix = (
+                            "\n" if pieces else ""
+                        ) + f"@@ -{old_start} +{start} @@ [partial]\n"
+                        if fits(prefix + row):
+                            break
+                    if row.startswith((" ", "+")):
                         start += 1
+                    if row.startswith((" ", "-")):
                         old_start += 1
                 else:
-                    continue
-                prefix = ("\n" if pieces else "") + f"@@ -{old_start} +{start} @@ [partial]\n"
-                if not rows or not fits(prefix + row):
                     continue
                 lo, hi = i + 1, len(rows)
                 while lo < hi:

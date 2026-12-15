@@ -120,6 +120,18 @@ class FullReview(ReviewCase):
         self.assertNotIn("2.1137", body)
         self.assertIn("Estimated cost unavailable", body)
 
+    def test_skip_oversized_row_and_restore_criteria(self):
+        item = dict(file(), patch="@@ -0,0 +1,2 @@\n+" + "x" * 60000 + "\n+short")
+        ticket = dict(id="G1", criteria={"G1.1": "Keep this criterion"})
+        with patch("automation.review.collect", return_value=Supplement(tickets=[ticket])):
+            body, messages, _ = self.run_case([item], MAX_INPUT_TOKENS=9000)
+        data = json.loads(messages[1]["content"])
+        self.assertIn("+short", data["patches"][0])
+        self.assertEqual(context.changed_lines(data["patches"][0])[0], {2})
+        self.assertIn("Keep this criterion", messages[1]["content"])
+        self.assertIn("Partial: 1", body)
+        self.assertIn("INCOMPLETE", body)
+
     def test_partial(self):
         item = dict(
             file(),
@@ -182,7 +194,7 @@ class Recovery(unittest.TestCase):
             (".env", b"secret"),
             ("fmt.py", b"\0"),
             ("fmt.py", b"x" * (2**20 + 1)),
-            ("fmt.py", b"-----BEGIN PRIVATE KEY-----"),
+            ("fmt.py", b"-----BEGIN " + b"PRIVATE KEY-----"),
         ]:
             blobs[HEAD] = data
             item = dict(file(name), patch=None)

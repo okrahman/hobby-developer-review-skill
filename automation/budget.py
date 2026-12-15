@@ -64,57 +64,83 @@ class InputBudget:
         data = payload(budget.patches)
         if bounded and size(data) > limit:
             reduced = True
-            patch_cost = size(data) - size(payload([]))
+            # Select the diff once against the bare envelope. Then pack whole
+            # optional items into the actual space left by those hunks.
+            candidates = extra.copy()
+            extra.clear()
+            sampled = checks
+            checks = None
+            bare = size(payload([]))
+            if bare >= limit:
+                raise ReviewFailure(
+                    "INPUT_BUDGET_TOO_SMALL: increase max_input_tokens or context window"
+                )
+            if size(payload(budget.patches)) > limit:
+                budget = reselect(limit - bare)
+            patch_cost = size(payload(budget.patches)) - bare
 
-            def too_big():
-                return size(payload([])) + patch_cost > limit
+            def fits():
+                return size(payload([])) + patch_cost <= limit
 
-            def refresh():
-                extra["supplement"] = supplement.payload()
+            def try_item(key, value):
+                extra[key] = value
+                if fits():
+                    return True
+                del extra[key]
+                return False
+
+            def try_supplement():
+                # Keep host diagnostics separate from the model payload.
+                content = supplement.payload()
+                content["limitations"] = []
+                previous = extra.pop("supplement", None)
+                if try_item("supplement", content):
+                    return True
+                if previous is not None:
+                    extra["supplement"] = previous
+                return False
 
             if supplement:
-                for ticket in reversed(supplement.tickets):
-                    if too_big() and ticket.get("description"):
-                        ticket["description"] = ""
-                        supplement.notes.add("Ticket descriptions reduced for input budget")
-                        refresh()
-                for item in list(reversed(supplement.related)):
-                    if too_big() and item["kind"] == "doc":
-                        supplement.related.remove(item)
-                        supplement.notes.add("Related context reduced for input budget")
-                        refresh()
-            if too_big() and checks:
-                checks = None
-                budget.ci_omitted = True
-            for key in reversed(list(extra)):
-                if key not in ("base_guidance_excerpt", "profile", "supplement") and too_big():
-                    del extra[key]
-            if supplement:
-                while supplement.related and too_big():
-                    supplement.related.pop()
-                    supplement.notes.add("Related context reduced for input budget")
-                    refresh()
-            for key in ("profile", "base_guidance_excerpt"):
-                if too_big():
-                    extra.pop(key, None)
-            if supplement:
-                for ticket in reversed(supplement.tickets):
-                    for key in reversed(ticket["criteria"]):
-                        if too_big():
+                related = supplement.related
+                supplement.related = []
+                descriptions = [ticket.pop("description", "") for ticket in supplement.tickets]
+                supplement.omitted.update(k for t in supplement.tickets for k in t["criteria"])
+                for ticket in supplement.tickets:
+                    for key in ticket["criteria"]:
+                        supplement.omitted.remove(key)
+                        if not try_supplement():
                             supplement.omitted.add(key)
                             supplement.notes.add("Criteria omitted for input budget")
-                            refresh()
-                if too_big():
-                    extra.pop("supplement", None)
-            if too_big():
-                remaining = limit - size(payload([]))
-                if remaining <= 0:
-                    raise ReviewFailure(
-                        "INPUT_BUDGET_TOO_SMALL: increase max_input_tokens or context window"
-                    )
-                selected = reselect(remaining)
-                selected.ci_omitted = budget.ci_omitted
-                budget = selected
+
+            for key in ("base_guidance_excerpt", "profile"):
+                if key in candidates:
+                    try_item(key, candidates.pop(key))
+
+            def add_related(docs):
+                for item in related:
+                    if (item["kind"] == "doc") == docs:
+                        supplement.related.append(item)
+                        if not try_supplement():
+                            supplement.related.pop()
+                            supplement.notes.add("Related context reduced for input budget")
+
+            if supplement:
+                add_related(False)
+            for key, value in candidates.items():
+                if key not in ("supplement", "configured_test_commands_unverified"):
+                    try_item(key, value)
+            checks = sampled
+            if not fits():
+                checks = None
+                budget.ci_omitted = True
+            if supplement:
+                add_related(True)
+                for ticket, description in zip(supplement.tickets, descriptions, strict=True):
+                    if description:
+                        ticket["description"] = description
+                        if not try_supplement():
+                            del ticket["description"]
+                            supplement.notes.add("Ticket descriptions reduced for input budget")
             data = payload(budget.patches)
             if not budget.patches or size(data) > limit:
                 raise ReviewFailure("INPUT_BUDGET_TOO_SMALL: no usable excerpt fits")
@@ -125,7 +151,7 @@ class InputBudget:
         if self.window:
             budget.tokens += f" · Window: {self.window:,} · Output reserve: {self.reserve:,}"
         else:
-            budget.tokens += " · Model capacity unverified"
+            budget.tokens += " · Model capacity unverified. Provider may reject large inputs."
         if reduced:
             budget.tokens += " · Optional context reduced for input budget"
         if budget.ci_omitted:
