@@ -116,7 +116,7 @@ class InstallationTests(unittest.TestCase):
             self.assertNotIn("update", sync("--dry-run"))
 
     def test_docs_limits(self):
-        from automation.context import BUDGETS
+        from automation.context import TARGETS
         from automation.supplement import EXCERPTS, LIMITS
 
         readme = (ROOT / "README.md").read_text()
@@ -131,5 +131,5 @@ class InstallationTests(unittest.TestCase):
                 f"| {mode.title()} | {tickets} | {text:,} | {source:,} | {files} | {sources} | {tests} |",
                 readme,
             )
-            chars, tokens = BUDGETS[mode]
-            self.assertIn(f"| {mode.title()} | {chars:,} | {tokens:,} | 1 |", readme)
+            tokens = TARGETS[mode]
+            self.assertIn(f"| {mode.title()} | Unlimited | {tokens:,} | 1 |", readme)

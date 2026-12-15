@@ -39,16 +39,16 @@ Reserve the final 15% for reporting, including any material gaps. Quick uses the
 
 The [shared workflow](.github/workflows/review.yml) classifies changed paths and patches locally, then asks the model for one static review of the supplied evidence. It reads existing CI results without executing project tests, delegating to additional reviewers or automatically retrying inference.
 
-| Mode | Maximum diff characters | Suggested visible tokens | Maximum inference requests |
-|---|---:|---:|---:|
-| Quick | 20,000 | 1,000 | 1 |
-| Risk | 60,000 | 2,000 | 1 |
-| Release | 100,000 | 4,000 | 1 |
-| Deep | 150,000 | 6,000 | 1 |
+| Mode | Mode-specific diff allowance | Suggested visible tokens | Maximum inference requests |
+|---|---|---:|---:|
+| Quick | Unlimited | 1,000 | 1 |
+| Risk | Unlimited | 2,000 | 1 |
+| Release | Unlimited | 4,000 | 1 |
+| Deep | Unlimited | 6,000 | 1 |
 
-The requested mode and risk classification set the minimum. With adaptive budgeting, a large diff can select **Deep automatically**. Each eligible rerun can incur another charge. Draft PRs and pushes alone do not start a new review.
+The host chooses a minimum mode from changed paths, patch content and caller preferences. During that same request the model can examine a newly discovered risk in greater depth. The host accepts a higher Risk or Release mode only with a valid changed-line citation and explanation. Deep requires an explicit request. Diff size never sets depth.
 
-**Timing.** Eight successful advisory runs on December 13, 2026 took about **36–95 seconds** from workflow start to completion with the previous stable reviewer ([shortest run](https://github.com/okrahman/hobby-developer-review-skill/actions/runs/49127611263), [longest run](https://github.com/okrahman/hobby-developer-review-skill/actions/runs/49136168589)). This historical sample includes workflow overhead. Provider response time, evidence retrieval and runner availability vary. The analysis and publication jobs have separate timeout limits of eight and three minutes.
+**Timing.** The model has 600 seconds by default. Analysis and publication jobs have separate 25-minute and three-minute deadlines. Provider deadlines can be shorter. Each eligible rerun can incur another charge.
 
 ## Keeping AI review costs under control
 
@@ -57,12 +57,13 @@ Start with [budget preview](#preview-without-inference) to see which changes fit
 | Workflow input | Default | What it controls |
 |---|---:|---|
 | `expanded_context` | `true` | Include selected related source, test, documentation and workflow excerpts |
-| `adaptive_budgets` | `true` | Escalation by diff size and suggested response length |
-| `max_diff_chars` | `150000` | Redacted patch characters, including file headers |
+| `adaptive_budgets` | `true` | Suggested response length |
+| `max_diff_chars` | `0` | Optional redacted diff ceiling including headers. Zero removes this limit |
 | `max_input_tokens` | `0` | A positive value enables estimation for the full input |
 | `context_window_tokens` | `0` | Optional model capacity supplied by the caller |
 | `reserved_output_tokens` | `8192` | Response space within a declared context window |
 | `max_output_tokens` | `0` | A positive value requests a provider-enforced output cap |
+| `model_timeout_seconds` | `600` | Model request deadline, 1–1,200 seconds |
 | `budget_preview` | `false` | When enabled, skip inference and comment publication |
 
 ### Three caller configurations
@@ -93,10 +94,11 @@ budget_preview: true
 
 ### How the budgets interact
 
-- **Diff selection.** The lower of the mode and caller character ceilings applies. Higher-risk files come first. A patch that no longer fits leaves room for smaller patches. A file larger than the whole budget can contribute complete hunks. Eligible coverage measures selected characters. Sensitive files and unavailable patches can leave overall coverage incomplete even at 100% eligible coverage.
-- **Input estimate.** Divide the UTF-8 bytes of instructions and serialized evidence by three and round up. This includes checks, project guidance, excerpts and tickets. The reviewer uses 90% of the configured maximum, or 36,000 estimated tokens in the example. It trims optional context before patches and preserves acceptance criteria and check outcomes. It skips inference if the required evidence and one complete hunk cannot fit.
-- **Model capacity.** Supply a verified context window with a positive input maximum. The reviewer reserves the larger of the output reserve and explicit output cap, then applies the 10% margin to the smaller of the input maximum and remaining window. The window must exceed both output settings. The reserve alone leaves provider output uncapped. Actual tokenization and framing vary.
-- **Response guidance.** With adaptive budgeting, the prompt adds 128 suggested tokens per supplied criterion, up to any explicit output cap. Ten criteria in Deep give a 7,280-token suggestion before capping. Disabling adaptive budgeting turns off size escalation and length suggestions. Explicit input, output and character limits still apply.
+- **Diff selection.** Core instructions and the response contract come first, followed by the full eligible diff. Remaining space goes to explicit criteria, repository guidance, related code and tests, CI evidence, then docs and background. Omitted criteria stay Unverified. The comment still shows sampled checks separately. Under a real limit, the reviewer prioritizes consequential patches, complete hunks and line-aligned excerpts. Material omissions prevent CLEAR even at 100% eligible coverage.
+- **Recovery.** Missing or truncated regular text patches can be reconstructed from merge-base and exact head blobs. The reviewer checks changed-line counts and applies the same redaction rules. Recovery allows 20 blob reads, 1 MiB each, 10 MiB total, and 60 seconds. Unsupported files or failed reconstruction leave visible gaps.
+- **Input estimate.** Divide serialized UTF-8 message bytes by three and round up. The reviewer reserves the larger of the output reserve and output cap within the context window, then uses 90% of the smallest applicable input constraint. A window can be supplied independently. Estimates can differ from provider tokenization.
+- **Model capacity.** Direct OpenAI `gpt-6.2-sol` uses a verified 1,050,000-token window and 922,000 input maximum. Other endpoints and models use caller settings. Without known capacity the reviewer warns and attempts the full eligible diff subject to explicit limits.
+- **Response guidance.** Adaptive guidance adds 128 suggested tokens per criterion, up to an explicit output cap. Disabling guidance leaves capacity and review depth unchanged.
 
 ### Migration from v2.1.0
 
@@ -105,6 +107,10 @@ Earlier releases applied mode-specific output ceilings. In v2.2.0, a missing or 
 The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` to other compatible endpoints. Confirm support for the selected model. A tight cap can truncate a response before the model finishes its JSON. A rejected or truncated request never triggers an uncapped retry.
 
 ### Understanding API costs
+
+Live reviews estimate standard USD costs from returned token counts. Preview projects uncached input and an illustrative response without calling the model. The [OpenAI Sol rates](https://developers.openai.com/api/docs/models/gpt-6.2-sol) verified December 14, 2026 are $2 input, $0.10 cached input, $2.50 for 30-minute cache writes and $10 output per million tokens. Above 272,000 input tokens, double input and cache rates and multiply output by 1.5 for the full request. Reasoning tokens already included in output count once.
+
+PR comments show standard estimates only. Actions summaries include the verification date and available OpenRouter USD credit charges. Anyone with Actions access can see those summaries. Unknown usage or pricing is unavailable. A timeout can still incur charges. Discounts, retention, service tiers and routing can change the actual bill.
 
 At **illustrative** prices of $1 per million input tokens and $4 per million output tokens, 20,000 input tokens cost $0.020 and 2,000 output tokens cost $0.008. That totals **$0.028 per review** or **$2.80 for 100 similar reviews**. Reasoning, caching, provider routing and runner charges can change the actual bill.
 
@@ -175,7 +181,7 @@ Edit the canonical checkout. The full offline suite uses PyYAML (Ubuntu package 
 3. Open a ready PR from a branch in the same repository, or mark a draft ready. Expect one advisory summary comment. The workflow never approves a PR or merges changes.
 4. To refresh the comment after pushing fixes, use **Actions → Review PR → Run workflow** on the default branch and enter the PR number. This resolves the latest head. Reopening and pushing alone do not trigger reviews. The comment identifies the reviewed commit.
 
-The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The examples target `@v2.2.1`. Before release, replace the tag with the full SHA of the reviewed implementation. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.2.1^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
+The [shared workflow](.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The examples target `@v2.2.2`. Before release, replace the tag with the full SHA of the reviewed implementation. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.2.2^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
 
 ### Reruns and restricted callers
 
@@ -212,9 +218,6 @@ with:
   model: ${{ vars.REVIEW_MODEL }}
   api_base_url: https://openrouter.ai/api/v1
   review_mode: auto
-  adaptive_budgets: true
-  max_diff_chars: 150000
-  max_output_tokens: 0
   budget_preview: false
 ```
 
@@ -223,6 +226,10 @@ Use `auto`, `quick`, `risk`, `release`, or `deep`. Classification uses simple pa
 For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **before** configuring the key, and use an OpenAI Chat Completions model ID as `REVIEW_MODEL`. Otherwise the default destination is OpenRouter. The workflow validates findings, calculates the verdict, and posts or updates the bot's comment. Provider errors and malformed responses produce an INCOMPLETE diagnostic when there is no completed review for those commits.
 
 ## Context retrieval
+
+### Upgrading to v2.2.2
+
+**Callers following `@advisory-stable` may send more source and ticket context to the provider and incur higher costs automatically.** Review provider sharing permissions before upgrading. Omit limits for full-PR selection or set `max_diff_chars: 150000` to keep the old overall ceiling. Smaller mode ceilings no longer apply. Existing explicit caps still apply. Use `max_input_tokens` for a separate input limit. Preview first to inspect projected usage. No new secrets are required.
 
 ### Upgrading to v2.2.1
 
@@ -235,7 +242,7 @@ with:
   expanded_context: false
 ```
 
-This repository uses `max_input_tokens: 80000` for a target of 72,000 estimated input tokens after the margin. Downstream callers still default to character limits alone. Use [preview](#preview-without-inference) to compare the evidence and input estimate before a live review.
+This repository uses `max_input_tokens: 80000` for a target of 72,000 estimated input tokens after the margin. Use [preview](#preview-without-inference) to compare the evidence and input estimate before a live review.
 
 | Copy one complete caller example | What it adds to the usual diff, head checks, nearby code, and base guidance |
 |---|---|
@@ -260,7 +267,7 @@ Caller and target reads share the extra file budget below, including failed read
 
 ### Upgrade from v2.0.0
 
-In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.1`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
+In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.2`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
 
 ```yaml
 with:
@@ -319,16 +326,16 @@ The Actions summary counts masked diff rows and uncertain patches. Comment-only 
 
 | Mode | Total tickets | Ticket characters | Extra code, workflow and doc characters | Extra file reads | Source excerpts | Test excerpts |
 |---|---:|---:|---:|---:|---:|---:|
-| Quick | 1 | 2,000 | 6,000 | 2 | 1 | 1 |
-| Risk | 2 | 5,000 | 15,000 | 5 | 3 | 2 |
-| Release | 3 | 10,000 | 25,000 | 8 | 5 | 3 |
+| Quick | 5 | 15,000 | 40,000 | 12 | 8 | 4 |
+| Risk | 5 | 15,000 | 40,000 | 12 | 8 | 4 |
+| Release | 5 | 15,000 | 40,000 | 12 | 8 | 4 |
 | Deep | 5 | 15,000 | 40,000 | 12 | 8 | 4 |
 
 Ticket sources alternate when both qualify. Explicit GitHub references lead. With one slot, an explicit Linear reference outranks a native-only link. Selected tickets split the text budget and contribute up to 12 explicit criteria each. Unavailable or shortened evidence is flagged. Extra file reads include unsuccessful candidates.
 
 The table covers related evidence. Nearby code has a separate allowance of six changed source files, up to 50 lines and 4,000 characters per window, with 20,000 characters total. Disabling expanded context reduces these limits to three files, 22 lines, 2,000 characters per window and 6,000 total. Direct definitions and tests take priority over lower-ranked related excerpts when input space runs short.
 
-Optional discovery stops starting requests after 60 seconds. An in-flight request can finish. The review continues with the evidence collected. The Actions summary reports retrieval, discovery, model and total analysis times, reads, retained excerpts and budget reductions. Preview skips the model and reports selection only. The eight-minute analysis and three-minute publication timeouts are unchanged.
+Optional discovery stops starting requests after 60 seconds. An in-flight request can finish. The review continues with the evidence collected. The Actions summary reports retrieval, discovery, model and total analysis times, reads, retained excerpts and budget reductions. Preview skips the model and reports selection only. The 25-minute analysis and three-minute publication timeouts are independent.
 
 Additional evidence contributes to the [full input estimate](#how-the-budgets-interact). Check the job summary for provider-reported usage when available.
 
@@ -344,7 +351,8 @@ INCOMPLETE reviews raise an Actions warning while the workflow stays advisory. T
 | Category | What to check |
 |---|---|
 | `AUTHENTICATION_FAILED`, `CONFIGURATION_ERROR` | Check credentials, endpoint, model and workflow inputs. |
-| `RATE_LIMITED`, `PROVIDER_UNAVAILABLE`, `REQUEST_TIMEOUT` | Check provider availability and quota. Verify an uncertain request before manually rerunning. |
+| `REQUEST_TIMEOUT` | Client deadline reached. Check elapsed time and consider increasing `model_timeout_seconds`. |
+| `RATE_LIMITED`, `PROVIDER_UNAVAILABLE`, `PROVIDER_TIMEOUT` | Check provider availability and quota. Verify an uncertain request before manually rerunning. |
 | `INPUT_BUDGET_TOO_SMALL` | Increase the estimated input budget or confirm the model window and output reserve. Use preview before requesting another review. |
 | `OUTPUT_TOKEN_LIMIT`, `CONTEXT_LIMIT` | The provider explicitly reported truncation or a context limit. Reduce input or choose a model with more capacity. |
 | `MODEL_REFUSAL`, `MISSING_RESPONSE`, `INVALID_JSON`, `INVALID_REVIEW_SCHEMA` | Check the provider response format and model compatibility. |

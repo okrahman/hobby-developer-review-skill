@@ -112,3 +112,9 @@ An optional input budget estimates the full message contents locally. It never s
 
 
 Automatic caller and analysis groups use separate prefixes plus repository, caller workflow ref and PR number. Different callers can run independently and can each incur inference costs. Manual runs and retries use run and attempt IDs. Publication continues to share one queue per repository and PR, with revision and replay checks before writing.
+
+## v2.2.2 evidence and usage
+
+Full-diff selection and shared retrieval limits can increase the volume of source and enabled ticket context sent to the configured provider. Recovery reads regular blobs at the merge base and reviewed head, checks counts and applies the normal patch filters. Repository code is never executed. Model-recommended escalation cannot trigger another request or determine the verdict.
+
+PR comments can show token counts and public standard price estimates. Provider charges stay in Actions summaries, which may also be visible to readers of public repositories. No billing credentials or provider pricing calls are needed.

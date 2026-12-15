@@ -350,7 +350,7 @@ class Publishing(unittest.TestCase):
             caller = load(path)
             job = caller["jobs"]["review"]
             self.assertEqual(job["with"]["expanded_context"], "true")
-            self.assertTrue(job["uses"].endswith("@v2.2.1"))
+            self.assertTrue(job["uses"].endswith("@v2.2.2"))
             for key, field in (("inputs", "with"), ("secrets", "secrets")):
                 self.assertLessEqual(job[field].keys(), contract[key].keys())
                 for name, spec in contract[key].items():

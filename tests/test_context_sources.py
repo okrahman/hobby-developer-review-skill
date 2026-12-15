@@ -299,7 +299,8 @@ class ReportingTests(unittest.TestCase):
 
         with patch("automation.review.request", side_effect=send) as network:
             body = review.analyze(issue_get, LINKS, CONFIG_ALL)
-        self.assertEqual(network.call_count, 3)
+        self.assertEqual(network.call_count, 4)
+        self.assertEqual(sum(c.args[0].endswith("/chat/completions") for c in network.call_args_list), 1)
         self.assertIn("GitHub issue #42", body)
         self.assertIn("Keep the header", body)
         self.assertIn("BLOCK", body)

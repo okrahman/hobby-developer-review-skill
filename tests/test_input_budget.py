@@ -54,7 +54,6 @@ class InputTests(ReviewCase):
         for settings in [
             dict(MAX_INPUT_TOKENS="-1"),
             dict(MAX_INPUT_TOKENS="1.5"),
-            dict(CONTEXT_WINDOW_TOKENS=60000),
             dict(MAX_INPUT_TOKENS=100, CONTEXT_WINDOW_TOKENS=8192),
             dict(RESERVED_OUTPUT_TOKENS=-1),
             dict(MAX_INPUT_TOKENS=1),
@@ -78,8 +77,8 @@ class InputTests(ReviewCase):
         self.assertIn("large.py", body)
         self.assertEqual(len(messages), 2)
         data = json.loads(messages[1]["content"])
-        self.assertEqual(len(data["patches"]), 1)
-        self.assertIn("small.py", data["patches"][0])
+        self.assertEqual(len(data["patches"]), 2)
+        self.assertIn("small.py", data["patches"][1])
         count = (sum(len(m["content"].encode()) for m in messages) + 2) // 3
         self.assertLessEqual(count, 10800)
         for output in [body, summary]:

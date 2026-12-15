@@ -44,6 +44,8 @@ Use isolated fixtures, mocks, disposable databases, and documented dry runs. Kee
 
 In automated static reviews, use only supplied evidence. Do not run commands, delegate, request more model calls, or assume access to missing files. Follow the host's structured output contract. Report material gaps even if a confident conclusion would be shorter.
 
+Prioritize all supplied changed code over supplementary evidence. For hosted reviews, examine higher-risk behavior during the same request and report any supported escalation using the host contract. Keep Deep explicit. Flag omitted requirements and material gaps.
+
 When a review involves a feature flag already in use, inspect both settings and the behavior when configuration is missing. Distinguish a safe default in source from an observed runtime setting. Never require a flag service for an unrelated change.
 
 If a review crosses multiple components, start with one end-to-end example. For instance, follow a retry from the original event to the external write and back to the recorded outcome. Test what happens if the write succeeds but the acknowledgment never arrives. Avoid expanding into a general audit of the surrounding system.
