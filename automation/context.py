@@ -417,7 +417,11 @@ Distinguish observed behavior from assumptions about missing or truncated workfl
 
 
 def evidence(mode, patches, context, checks):
+    payload = dict(mode=mode, patches=patches, context=context, checks=checks)
+    if "follow_up" in context:
+        payload["context"] = context.copy()
+        payload["follow_up"] = payload["context"].pop("follow_up")
     return json.dumps(
-        dict(mode=mode, patches=patches, context=context, checks=checks),
+        payload,
         ensure_ascii=False,
     )

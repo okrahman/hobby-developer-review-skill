@@ -14,7 +14,7 @@ from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from . import models, recovery
+from . import followup, models, recovery
 from .budget import InputBudget
 from .context import (
     extra_context,
@@ -39,7 +39,7 @@ LEGACY_HEADING = re.compile(
     re.escape(MARKER) + r"\n\n## Hobby Developer Review\n\n"
     r"\*\*(?:CLEAR|INCOMPLETE|FIX RECOMMENDED|BLOCK)\*\* · (?:Quick|Risk|Release|Deep|Auto) · `([0-9a-f]{12})`(?:\n|$)"
 )
-SEVERITY = ("Critical", "High", "Medium", "Low")
+SEVERITY = followup.SEVERITY
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -81,7 +81,7 @@ def github(path, **kwargs):
             timeout=6,
             max_bytes=6_000_000 if path.startswith("/git/trees/") else 1_500_000,
         )
-    if path.startswith(("/compare/", "/git/blobs/")):
+    if path.startswith(("/compare/", "/git/blobs/")) or "/comments?" in path:
         kwargs.update(timeout=6, max_bytes=16000000 if path.startswith("/compare/") else 1600000)
     return request(
         "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
@@ -274,6 +274,7 @@ def render(
     *,
     assessed=True,
     coverage="",
+    tracking=None,
 ):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
@@ -306,6 +307,8 @@ def render(
         ):
             missing.append("A finding had an unverifiable citation or severity")
             continue
+        if tracking and tracking.prior and item["severity"] == "Low" and not tracking.known_low(item):
+            continue
         valid.append(item)
         location = clean(TICKET.sub("[ticket]", path) if private else path) + (
             f":{line}" if line else " (deletion)"
@@ -324,6 +327,7 @@ def render(
                 f"**Suggested fix** — {clean(item['fix'])}"
             )
         rows.append((SEVERITY.index(item["severity"]), row))
+    prior_rows = tracking.reconcile(result, valid, missing, private, clean) if tracking else []
     decision = verdict(valid, missing)
     parts = [
         MARKER,
@@ -351,11 +355,15 @@ def render(
                 "Private context withheld" if private else f"{clean(path)}:{line} — {clean(why)}"
             )
             parts.append(f"**Review mode** — {mode.title()} → {recommendation.title()} · {detail}")
+    if tracking and tracking.prior:
+        parts.append(f"**Follow-up · Pass {tracking.state['pass']}** — reviewing the full eligible PR")
+        if prior_rows:
+            parts.append("**Previous findings** (Low is optional)\n" + "\n".join(prior_rows))
     parts.extend(context_rows)
     parts.extend(row for _, row in sorted(rows))
     if private and rows:
         parts.append("Private context used. Finding descriptions use fixed categories.")
-    if decision == "CLEAR" and not rows:
+    if decision == "CLEAR" and not rows and not prior_rows:
         parts.append("No actionable defects found in the supplied changes.")
     if missing:
         parts.append("**Coverage** — " + " · ".join(missing))
@@ -415,6 +423,33 @@ class DiscoveryWindow:
         return fetch
 
 
+def bot_comment(api, path, limit):
+    return next(
+        (
+            item
+            for item in pages(api, path, limit)
+            if item["user"]["login"] == "github-actions[bot]"
+            and item["body"].startswith((MARKER + "\n", MARKER + "\r\n"))
+        ),
+        None,
+    )
+
+
+def history(get, pr, config):
+    strategy = config.get("REVIEW_STRATEGY", "auto")
+    if strategy == "full":
+        return None
+    if strategy != "auto":
+        raise ValueError("invalid review strategy")
+    try:
+        existing = bot_comment(get, f"/issues/{pr['number']}/comments", 3)
+        if existing:
+            return followup.decode(existing["body"], config["GITHUB_REPOSITORY"], pr["number"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        summary("- Review history unavailable. Using a full review.")
+    return None
+
+
 def analyze(get, pr, config):
     started = time.monotonic()
     preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
@@ -454,11 +489,14 @@ def analyze(get, pr, config):
         checks = checks_for(get, pr["head"]["sha"], config["GITHUB_REPOSITORY"])
         window = DiscoveryWindow()
         optional_get = window.guard(get)
+        prior = history(optional_get, pr, config)
+        tracking = followup.Review(pr, config["GITHUB_REPOSITORY"], prior, files, optional_get)
+        summary(f"- Review strategy: {'follow-up' if prior else 'full'} · Pass {tracking.state['pass']}")
         sources = {}
         extra = extra_context(
             optional_get,
             pr,
-            budget.locations,
+            tracking.prioritize(budget.locations),
             expanded=expanded_context(config),
             sources=sources,
         )
@@ -479,6 +517,7 @@ def analyze(get, pr, config):
             summary,
             window.guard(read_json, external_file=True),
             sources=sources,
+            follow_up=bool(prior),
         )
         if supplement and supplement.stats:
             # A deadline can suppress reserved reads before any request starts.
@@ -497,10 +536,13 @@ def analyze(get, pr, config):
             extra["supplement"] = supplement.payload()
             criteria = sum(len(t["criteria"]) for t in supplement.tickets)
         prompt = instructions(config["GITHUB_REPOSITORY"], mode) + (CONTRACT if supplement else "")
+        prompt += followup.CONTRACT
         prompt += budget.guidance(criteria, limits.output_limit)
         commands = configured_commands(budget, supplement, snapshots)
         if commands:
             extra["configured_test_commands_unverified"] = commands
+        if prior:
+            extra["follow_up"] = tracking.payload()
         budget, data = limits.fit(
             budget,
             prompt,
@@ -509,6 +551,9 @@ def analyze(get, pr, config):
             supplement,
             lambda remaining: select(*selection, patch_bytes=remaining, yaml_head=yaml_head),
         )
+        tracking.supplied(extra, budget.locations)
+        if prior and "follow_up" not in extra:
+            summary("- Previous findings omitted for input budget")
         gaps = budget.gaps
         nearby = [value for key, value in extra.items() if " from L" in key]
         summary(
@@ -565,7 +610,13 @@ def analyze(get, pr, config):
             checks,
             supplement,
             coverage=coverage,
+            tracking=tracking,
         )
+        metadata = followup.encode(tracking.state)
+        if len(body.encode()) + len(metadata) + 2 <= 45_000:
+            body += "\n\n" + metadata
+        else:
+            summary("- Review history omitted for comment size")
         if len(body.encode()) > 45_000:
             raise ReviewFailure("OVERSIZED_REVIEW")
         if decision == "INCOMPLETE":
@@ -638,15 +689,7 @@ def publish(api, config):
     if not body.startswith(MARKER + "\n") or len(body.encode()) > 45_000:
         raise ValueError("invalid comment")
     path = f"/issues/{number}/comments"
-    existing = next(
-        (
-            item
-            for item in pages(api, path, 100)
-            if item["user"]["login"] == "github-actions[bot]"
-            and item["body"].startswith((MARKER + "\n", MARKER + "\r\n"))
-        ),
-        None,
-    )
+    existing = bot_comment(api, path, 100)
     pr = api(f"/pulls/{number}")
     head, base = config["HEAD_SHA"], config["BASE_SHA"]
     if (
@@ -685,6 +728,13 @@ def publish(api, config):
             "Kept the completed review for these commits. See the analysis warning for the failed attempt."
         )
         return
+    if fallback and existing:
+        previous = followup.decode(existing["body"], config["GITHUB_REPOSITORY"], number)
+        if previous:
+            note = f"Last completed assessment retained from `{previous['head'][:12]}`."
+            retained = body + "\n\n" + note + "\n\n" + followup.encode(previous)
+            if len(retained.encode()) <= 45_000:
+                body = retained
     kind = "failure" if fallback else "run"
     published_runs = history[kind]
 

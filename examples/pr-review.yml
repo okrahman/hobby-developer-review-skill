@@ -37,6 +37,8 @@ jobs:
       pull-requests: write
     uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.2.2
     with:
+      # After upgrading beyond v2.2.2 to a revision with follow-ups, auto is the default.
+      # review_strategy: full  # Start fresh on every push.
       pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
       budget_preview: ${{ inputs.budget_preview || false }}
       expanded_context: true

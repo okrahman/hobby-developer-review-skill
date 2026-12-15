@@ -116,6 +116,9 @@ class InputBudget:
                 if key in candidates:
                     try_item(key, candidates.pop(key))
 
+            if "follow_up" in candidates:
+                try_item("follow_up", candidates.pop("follow_up"))
+
             def add_related(docs):
                 for item in related:
                     if (item["kind"] == "doc") == docs:

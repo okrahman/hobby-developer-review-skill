@@ -166,6 +166,7 @@ def collect(
     read_json,
     *,
     sources=None,
+    follow_up=False,
 ):
     tickets_on = enabled(config, "LINEAR_ENABLED") or enabled(
         config, "REVIEW_GITHUB_ISSUES_ENABLED"
@@ -193,9 +194,12 @@ def collect(
             sources=sources,
             caps=EXCERPTS[mode],
             stats=extra.stats,
+            follow_up=follow_up,
         )
         # fit() drops from the end. Preserve exact definitions and tests first.
         rank = {"test": 1, "workflow": 2, "dependency": 3, "caller": 4, "doc": 5}
+        if follow_up:
+            rank["caller"] = 0
         extra.related.sort(key=lambda item: 0 if item.get("direct") else rank[item["kind"]])
         extra.stats["selected"] = len(extra.related)
     return extra

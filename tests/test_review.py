@@ -42,6 +42,8 @@ def file(path="fmt.py", code="return 2"):
 
 
 def get(path):
+    if path.startswith("/issues/7/comments?"):
+        return []
     if path == "/pulls/7":
         return PR
     if path.startswith("/pulls/7/files?"):
