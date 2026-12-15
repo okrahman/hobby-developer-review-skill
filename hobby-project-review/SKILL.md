@@ -7,6 +7,14 @@ description: Review a local diff, commit, branch, or pull request for a solo mai
 
 Help a solo developer decide what to fix before merging or deploying. Start with the change and the people, data, or callers it affects. A clean review can have zero suggestions.
 
+## Follow-up reviews
+
+When the conversation or supplied history identifies a previous assessment of this same PR or change, use follow-up priorities automatically, including after rebases. A request for a full, fresh review overrides this. Never apply history from an unrelated target. Hosted reviews use the supplied follow_up field.
+
+Review the full eligible diff on every pass. First recheck each previous failure against the current code, trace direct callers of the fixes and check affected tests. Then look for other material defects. Report each prior finding as Resolved, Still open or Unverified. Verify moved or removed lines against current evidence or a confirmed revert. Disappearance alone proves nothing. A material uncertainty prevents CLEAR.
+
+Keep previously reported Low findings visible and optional. Skip new Low findings, cosmetic suggestions and unrelated cleanup on follow-ups. Report new Medium, High and Critical defects under the usual confidence and verdict rules. Never claim a caller check without evidence.
+
 ## Choose the target and depth
 
 Start timing before exploration. Establish the intended behavior, exact base and head, and requested scope. For a working tree, check staged and unstaged diffs plus `git status --short --untracked-files=all`. Include relevant untracked files without opening private configuration. Keep local edits separate from a clean commit's CI results. For a PR use its actual head and merge-base diff. Note missing, binary, generated, or truncated content when it matters.

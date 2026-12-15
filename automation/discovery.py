@@ -87,6 +87,7 @@ def discover(
     sources=None,
     caps=(8, 4),
     stats=None,
+    follow_up=False,
 ):
     excerpts, spent = workflows(get, read_json, pr, files, allowlist, limit, chars, notes)
     if stats is None:
@@ -123,6 +124,10 @@ def discover(
     # One request per path. A single file may provide several disjoint definitions.
     queue = [(path, "test" if TEST.search(path) else "dependency") for path in direct]
     queue.extend((path, kind) for _, path, kind in ranked if path not in direct)
+    if follow_up:
+        # Give the strongest caller candidates a turn before dependencies exhaust the budget.
+        callers = [item for item in queue if item[1] == "caller"][:2]
+        queue = callers + [item for item in queue if item not in callers]
     remaining = dict(source=caps[0], test=caps[1])
     for path, kind in queue:
         group = "test" if kind == "test" else "source"

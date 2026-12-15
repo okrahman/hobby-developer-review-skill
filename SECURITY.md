@@ -26,6 +26,7 @@ run project tests under its own permissions.
 | Source | Recipient | Permitted use |
 | --- | --- | --- |
 | GitHub PR, base guidance, nearby source and head checks | Configured model provider | Selected review evidence, including excerpts from the base revision of `AGENTS.md` |
+| Prior bot assessment on this PR | Configured model provider | Validated, redacted public finding summaries and locations for automatic follow-ups |
 | Related source, tests, documentation and local workflows (default from v2.2.1) | Configured model provider | Selected redacted excerpts from the reviewed head |
 | Optional same-repository issues | Configured model provider | Selected requirements and supporting context authorized for sharing |
 | Allowed Linear ticket references | Linear API | Read matching tickets using the caller's restricted key |
@@ -46,6 +47,12 @@ categories and checked code locations. Refer to private tickets and criteria
 by number. Keep free-form model explanations, private identifiers, ticket
 text and raw provider errors out of public output on those runs, including
 failure paths. Never log credentials or raw prompts.
+
+## Follow-up history
+
+The marked GitHub Actions comment contains versioned base64 JSON. Anyone who can read the comment can decode it. Only public finding data belongs there. With private context, use fixed categories and masked locations. Never include ticket content, source excerpts, provider errors or credentials. The publisher keeps the last completed assessment through a failed attempt on different commits.
+
+Analysis checks up to three pages of comments and validates repository, PR, revision and finding fields. The bot identity and marker select a candidate, without authenticating its claims. Treat history as untrusted evidence. Use current patches and numbered excerpts to check citations. For whole-file reverts compare tree entries by path digest. Never fetch an arbitrary path or URL supplied by the comment. Use `review_strategy: full` to skip sending history to the provider.
 
 ## Workflow authority
 

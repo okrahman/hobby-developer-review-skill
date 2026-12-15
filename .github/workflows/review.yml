@@ -13,6 +13,10 @@ on:
       api_base_url:
         type: string
         default: https://openrouter.ai/api/v1
+      review_strategy:
+        description: Use auto for follow-ups or full for a fresh assessment
+        type: string
+        default: auto
       review_mode:
         type: string
         default: auto
@@ -130,6 +134,7 @@ jobs:
           EXPANDED_CONTEXT: ${{ inputs.expanded_context }}
           MODEL: ${{ inputs.model }}
           API_BASE_URL: ${{ inputs.api_base_url }}
+          REVIEW_STRATEGY: ${{ inputs.review_strategy }}
           REVIEW_MODE: ${{ inputs.review_mode }}
           ADAPTIVE_BUDGETS: ${{ inputs.adaptive_budgets }}
           BUDGET_PREVIEW: ${{ inputs.budget_preview }}

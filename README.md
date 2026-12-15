@@ -50,6 +50,26 @@ The host chooses a minimum mode from changed paths, patch content and caller pre
 
 **Timing.** The model has 600 seconds by default. Analysis and publication jobs have separate 25-minute and three-minute deadlines. Provider deadlines can be shorter. Each eligible rerun can incur another charge.
 
+## Follow-up reviews
+
+The default `review_strategy: auto` uses the last completed assessment on the same PR, including after a rebase. Each pass still reviews the full eligible diff within the configured limits. It checks previous failures and direct callers first, then looks for new Medium, High and Critical defects. Existing Low findings remain visible and optional. New Low suggestions are suppressed. The verdict rules below still apply.
+
+A follow-up lists prior findings as **Resolved**, **Still open** or **Unverified**. The host checks current citations, while the reviewer interprets whether the fix works. For a path that leaves the diff, matching complete Git trees at the earlier merge base and current head can establish a whole-file revert. Missing proof for a material finding prevents CLEAR. Caller discovery is best effort and respects `expanded_context`.
+
+The same head and base keep their pass number. A changed pair advances it. A failed attempt retains the earlier assessment for retry. Missing, legacy, malformed or oversized history starts a fresh review. The local skill uses supplied history or the current conversation for the same change. Ask for a fresh full review to reset priorities.
+
+### Upgrading callers
+
+Existing callers need no new permissions, secrets or inputs. After pinning a workflow revision that includes follow-ups, use this optional setting under `with` to start fresh every run and skip history lookup during analysis.
+
+```yaml
+review_strategy: full
+```
+
+The [examples](examples/) remain pinned to v2.2.2, which predates this input. Upgrade the pin before enabling it. The strategy is independent of `review_mode`, which sets depth.
+
+Review history is public to PR readers. In auto mode, the model can receive sanitized summaries from the bot comment, including when issue retrieval is disabled. History comes last in the serialized request to preserve common prefixes. It adds tokens and does not guarantee cache hits or savings. Check the reported usage for your provider.
+
 ## Keeping AI review costs under control
 
 Start with [budget preview](#preview-without-inference) to see which changes fit. For a hard spending limit, configure controls at your provider. Check actual usage in the Actions summary and your provider’s billing dashboard.
@@ -94,7 +114,7 @@ budget_preview: true
 
 ### How the budgets interact
 
-- **Diff selection.** Core instructions and the response contract come first, followed by the full eligible diff. Remaining space goes to explicit criteria, repository guidance, related code and tests, CI evidence, then docs and background. Omitted criteria stay Unverified. The comment still shows sampled checks separately. Under a real limit, the reviewer prioritizes consequential patches, complete hunks and line-aligned excerpts. Material omissions prevent CLEAR even at 100% eligible coverage.
+- **Diff selection.** Core instructions and the response contract come first, followed by the full eligible diff. Remaining space goes to explicit criteria, repository guidance, follow-up history, related code and tests, CI evidence, then docs and background. Omitted criteria stay Unverified. The comment still shows sampled checks separately. Under a real limit, the reviewer prioritizes consequential patches, complete hunks and line-aligned excerpts. Material omissions prevent CLEAR even at 100% eligible coverage.
 - **Recovery.** Missing or truncated regular text patches can be reconstructed from merge-base and exact head blobs. The reviewer checks changed-line counts and applies the same redaction rules. Recovery allows 20 blob reads, 1 MiB each, 10 MiB total, and 60 seconds. Unsupported files or failed reconstruction leave visible gaps.
 - **Input estimate.** Divide serialized UTF-8 message bytes by three and round up. The reviewer reserves the larger of the output reserve and output cap within the context window, then uses 90% of the smallest applicable input constraint. A window can be supplied independently. Estimates can differ from provider tokenization.
 - **Model capacity.** Direct OpenAI `gpt-6.2-sol` uses a verified 1,050,000-token window and 922,000 input maximum. Other endpoints and models use caller settings. Without known capacity the reviewer warns and attempts the full eligible diff subject to explicit limits.
