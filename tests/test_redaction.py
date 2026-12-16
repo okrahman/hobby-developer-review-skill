@@ -47,6 +47,40 @@ class Redaction(unittest.TestCase):
                     result.locations["config.yaml"], set(range(1, len(text.splitlines()) + 1))
                 )
 
+    def test_aliases_keep_source_spans_without_expanding(self):
+        text = "defaults: &base {token: hidden, public: visible}\ncopy: *base\nagain: *base"
+        result = context.select([added("job.yml", text)], 1, 1000)
+        self.assertFalse(result.gaps)
+        self.assertNotIn("hidden", result.patches[0])
+        self.assertEqual(result.patches[0].count("visible"), 1)
+        self.assertIn("+again: *base", result.patches[0])
+        self.assertEqual(result.locations["job.yml"], {1, 2, 3})
+        for suffix in ("token: *base", "token: [*base]", "*base: val", "<<: *base", "x: *bad"):
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(redaction.safe_source("job.yml", "value: &base data\n" + suffix))
+
+    def test_anchor_in_first_hunk_checks_unseen_tail(self):
+        change = dict(file("job.yml"), patch="@@ -1 +1 @@\n-x: &a old\n+x: &a new")
+        result = context.select(
+            [change], 1, 1000, yaml_head=lambda _: "x: &a new\ntoken: *a"
+        )
+        self.assertFalse(result.patches)
+        self.assertTrue(result.gaps)
+
+    @patch("automation.review.summary")
+    def test_file_and_eligible_coverage(self, summary):
+        files = [added(f"x{i}.py", "ok") for i in range(40)]
+        files.extend(added(f"ABC-42/job{i}.yaml", "bad: *unknown") for i in range(13))
+        budget = context.select(files, 53, 0)
+        body = review.coverage_report(budget, True)
+        self.assertIn("Full file coverage: 75.5%", body)
+        self.assertIn("Eligible coverage: 100%", body)
+        self.assertIn("job12.yaml — Patch withheld", body)
+        self.assertNotIn("ABC-42", body + str(summary.call_args_list))
+        self.assertEqual(review.verdict([], budget.gaps), "INCOMPLETE")
+        hidden = context.select([added(".env", "private")], 1, 0)
+        self.assertNotIn(".env", review.coverage_report(hidden, False))
+
     def test_sibling_fields_preserved(self):
         for text in ("token:\npublic: visible", "env: {token: sample-key, public: visible}"):
             safe = redaction.redact_yaml(text)
@@ -112,7 +146,7 @@ class Redaction(unittest.TestCase):
     def test_pinned_yaml_reads_bounded_across_reselection(self):
         files = [
             dict(file(f"c{i}.yaml"), patch="@@ -2 +2 @@\n-value: old\n+value: new")
-            for i in range(13)
+            for i in range(65)
         ]
         files.append(file("big.py", "x" * 50000))
         reads = []
@@ -138,9 +172,10 @@ class Redaction(unittest.TestCase):
                 dict(PR, changed_files=len(files)),
                 dict(CONFIG, BUDGET_PREVIEW="true", MAX_INPUT_TOKENS=12000),
             )
-        self.assertEqual(len(reads), 12)
-        self.assertEqual(len(set(reads)), 12)
+        self.assertEqual(len(reads), 64)
+        self.assertEqual(len(set(reads)), 64)
         self.assertTrue(all(path.endswith("?ref=" + HEAD) for path in reads))
+        self.assertIn("YAML snapshot read limit reached", str(report.call_args_list))
         self.assertIn("Uncertain patches withheld: 1", str(report.call_args_list))
         self.assertIn("Input token budget reached", str(report.call_args_list))
         send.assert_not_called()

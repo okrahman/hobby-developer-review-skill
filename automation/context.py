@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
-from .redaction import KEY, private_path, redact, redact_patch, safe_source
+from .redaction import KEY, UncertainRedaction, private_path, redact, redact_patch, safe_source
 
 SKILL = Path(__file__).resolve().parents[1] / "hobby-project-review"
 # Suggested visible response lengths.
@@ -103,10 +103,15 @@ class ReviewBudget:
         )
 
     def details(self):
+        full = len(self.patches) - self.partial
+        share = "unknown"
+        if self.total:
+            share = "100%" if full == self.total else f"{min(99.9, full * 100 / self.total):.1f}%"
         return (
-            f"Changed files: {self.total} · Full: {len(self.patches) - self.partial} · "
+            f"Changed files: {self.total} · Full: {full} · "
             f"Partial: {self.partial} · Omitted: {max(0, self.total - len(self.patches))} · "
-            f"Reconstructed patches: {self.reconstructed} · Sensitive omissions: {self.sensitive} · Eligible coverage: {self.coverage()}"
+            f"Full file coverage: {share} · Reconstructed patches: {self.reconstructed} · "
+            f"Sensitive omissions: {self.sensitive} · Eligible coverage: {self.coverage()}"
         )
 
     def target(self, criteria, output_limit=0):
@@ -213,9 +218,13 @@ def select(
             continue
         label = path if old == path else f"{old} -> {path}"
         header = f"{file['status']} {label}\n"
-        sanitized = redact_patch(path, old, raw, yaml_head)
-        if sanitized is None:
+        try:
+            sanitized = redact_patch(
+                path, old, raw, yaml_head, modified=file["status"] not in ("added", "removed")
+            )
+        except UncertainRedaction as exc:
             gaps.add("Patch withheld: uncertain redaction")
+            result.exclusions.append((path, f"Patch withheld · {exc.reason}"))
             result.uncertain += 1
             continue
         result.masked_rows += sum(

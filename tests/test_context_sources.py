@@ -269,6 +269,44 @@ class ReportingTests(unittest.TestCase):
             self.assertIn("INCOMPLETE", self.render(rows))
 
     @patch("automation.review.summary")
+    def test_linear_finding_prose_default(self, summary):
+        finding = dict(
+            severity="Medium",
+            confidence="Proven",
+            path="fmt.py",
+            line=1,
+            failure="Midnight delivery fails for ABC-13.",
+            impact=PRIVATE,
+            fix="Retry the notification. token: hidden",
+            category="retry",
+        )
+
+        def send(url, token, body, **kw):
+            if url.endswith("/chat/completions"):
+                return completion(
+                    dict(
+                        findings=[finding],
+                        assessments=[self.row],
+                        gaps=[SECRET],
+                        limitations=[SECRET],
+                    )
+                )
+            return graphql(url, token, body, **kw)
+
+        with patch("automation.review.request", side_effect=send) as network:
+            body = review.analyze(issue_get, LINKS, CONFIG_ALL)
+        self.assertEqual(
+            sum(c.args[0].endswith("/chat/completions") for c in network.call_args_list), 1
+        )
+        self.assertIn("FIX RECOMMENDED", body)
+        self.assertIn("Midnight delivery fails", body)
+        self.assertIn(PRIVATE, body)
+        self.assertIn("Suggested fix** — Retry the notification", body)
+        self.assertNotIn(PRIVATE, str(summary.call_args_list))
+        for text in ("ABC-13", "hidden", SECRET, "fixed categories"):
+            self.assertNotIn(text, body)
+
+    @patch("automation.review.summary")
     def test_full_pipeline_one_model_call_no_private_output(self, summary):
         private = f"{PRIVATE} {SECRET} ABC-13 https://linear.app/example/issue/ABC-13"
 
@@ -298,7 +336,7 @@ class ReportingTests(unittest.TestCase):
             return graphql(url, token, body, **kw)
 
         with patch("automation.review.request", side_effect=send) as network:
-            body = review.analyze(issue_get, LINKS, CONFIG_ALL)
+            body = review.analyze(issue_get, LINKS, dict(CONFIG_ALL, ALLOW_PRIVATE_PROSE="false"))
         self.assertEqual(network.call_count, 4)
         self.assertEqual(sum(c.args[0].endswith("/chat/completions") for c in network.call_args_list), 1)
         self.assertIn("GitHub issue #42", body)
