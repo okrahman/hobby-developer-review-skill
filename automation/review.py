@@ -31,6 +31,7 @@ from .workflows import configured_commands
 
 MARKER = "<!-- hobby-project-review:v2 -->"
 # Only the host appends this internal signal, after rendering an unassessed result.
+COMMENT_BYTES = 45_000
 FALLBACK = "\n\n<!-- hobby-review-unavailable -->"
 RUN_MARKER = re.compile(
     r"<!-- hobby-(run|failure):([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->"
@@ -366,11 +367,25 @@ def render(
         parts.append("**Informational limitations** — " + note)
     if assessed:
         summary(f"- Material gaps: {len(missing)} · Informational limitations: {len(limitations)}")
+    footer = [ci_report(checks), "Static review · no tests executed by this reviewer."]
     if coverage:
+        # Fit optional exclusion rows after reserving space for findings and CI.
+        available = COMMENT_BYTES - len("\n\n".join(parts + footer).encode()) - 2
+        if not assessed:
+            available -= len(FALLBACK.encode())
+        if len(coverage.encode()) > available:
+            lines = coverage.split("  \n")
+            required = [line for line in lines if not line.startswith("- ")]
+            remaining = available - len("  \n".join(required).encode())
+            for line in lines:
+                if line.startswith("- "):
+                    remaining -= len(line.encode()) + 3
+                    if remaining < 0:
+                        break
+                    required.append(line)
+            coverage = "  \n".join(required)
         parts.append(coverage)
-    parts.append(ci_report(checks))
-    parts.append("Static review · no tests executed by this reviewer.")
-    return decision, "\n\n".join(parts)
+    return decision, "\n\n".join(parts + footer)
 
 
 def coverage_report(budget, private, commands=()):
@@ -578,7 +593,7 @@ def analyze(get, pr, config):
             coverage=coverage,
             allow_private_prose=str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true",
         )
-        if len(body.encode()) > 45_000:
+        if len(body.encode()) > COMMENT_BYTES:
             raise ReviewFailure("OVERSIZED_REVIEW")
         if decision == "INCOMPLETE":
             warn("Review incomplete. Check coverage and acceptance criteria.", summary)
@@ -647,7 +662,7 @@ def run_review(get, config):
 def publish(api, config):
     number = int(config["PR_NUMBER"])
     body = base64.b64decode(config["COMMENT"], validate=True).decode()
-    if not body.startswith(MARKER + "\n") or len(body.encode()) > 45_000:
+    if not body.startswith(MARKER + "\n") or len(body.encode()) > COMMENT_BYTES:
         raise ValueError("invalid comment")
     path = f"/issues/{number}/comments"
     existing = next(

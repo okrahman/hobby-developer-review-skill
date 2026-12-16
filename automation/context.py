@@ -237,6 +237,9 @@ def select(
         if incomplete:
             gaps.add("Incomplete patch from GitHub")
             result.exclusions.append((path, "GitHub patch incomplete"))
+            # An unseen YAML tail can refer to an anchor under a sensitive key.
+            if "&" in raw and any(p.lower().endswith((".yaml", ".yml")) for p in (path, old)):
+                continue
         if not patch:
             continue
         result.eligible += len(header) + len(patch)

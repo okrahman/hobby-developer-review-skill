@@ -81,6 +81,32 @@ class Redaction(unittest.TestCase):
         hidden = context.select([added(".env", "private")], 1, 0)
         self.assertNotIn(".env", review.coverage_report(hidden, False))
 
+    def test_incomplete_anchored_file_is_withheld(self):
+        item = dict(added("job.yml", "x: &a value"), changes=2)
+        budget = context.select([item], 1, 0)
+        self.assertFalse(budget.patches)
+        self.assertIn("Incomplete patch from GitHub", budget.gaps)
+
+    @patch("automation.review.summary")
+    def test_exclusions_yield_to_findings_and_metrics(self, summary):
+        budget = context.select([added("job.py", "ok")], 1, 0)
+        budget.exclusions = [(f"job{i}.yaml", "unavailable") for i in range(100)]
+        coverage = review.coverage_report(budget, False) + "  \nDuration: 2s"
+        findings = [dict(
+            path="job.py", line=1, severity="Medium", confidence="Proven",
+            failure="é" * 700, impact="y" * 1400, fix="z" * 1450,
+        )] * 10
+        decision, body = review.render(
+            "release", HEAD, dict(findings=findings, gaps=[]), budget.locations, [], None,
+            coverage=coverage,
+        )
+        self.assertEqual(decision, "FIX RECOMMENDED")
+        self.assertLessEqual(len(body.encode()), 45000)
+        self.assertEqual(body.count("Suggested fix"), 10)
+        self.assertIn("Duration: 2s", body)
+        self.assertNotIn("job99.yaml", body)
+        self.assertIn("job99.yaml", str(summary.call_args_list))
+
     def test_sibling_fields_preserved(self):
         for text in ("token:\npublic: visible", "env: {token: sample-key, public: visible}"):
             safe = redaction.redact_yaml(text)
