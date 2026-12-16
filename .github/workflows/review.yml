@@ -24,6 +24,10 @@ on:
         description: Include allowed Linear tickets as private requirements
         type: boolean
         default: false
+      allow_private_prose:
+        description: Publish finding explanations that may disclose Linear context to PR readers
+        type: boolean
+        default: true
       linear_team_keys:
         description: Comma-separated Linear team keys
         type: string
@@ -124,6 +128,7 @@ jobs:
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           REVIEW_GITHUB_ISSUES_ENABLED: ${{ inputs.github_issues_enabled }}
           LINEAR_ENABLED: ${{ inputs.linear_enabled }}
+          ALLOW_PRIVATE_PROSE: ${{ inputs.allow_private_prose }}
           LINEAR_TEAM_KEYS: ${{ inputs.linear_team_keys }}
           LINEAR_API_KEY: ${{ inputs.linear_enabled && secrets.LINEAR_API_KEY || '' }}
           WORKFLOW_REPOSITORY_ALLOWLIST: ${{ inputs.workflow_repository_allowlist }}

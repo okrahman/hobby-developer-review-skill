@@ -111,6 +111,18 @@ class WorkflowContext(unittest.TestCase):
         self.assertNotIn("private-value", str(items))
         self.assertEqual(self.local.call_count, 1)
 
+    def test_release_workflow_budget(self):
+        from automation.supplement import LIMITS
+
+        _, _, chars, reads = LIMITS["release"]
+        content = "jobs: {}\n" + "# details\n" * 900
+        refs = [f"./.github/workflows/job{i}.yml" for i in range(15)]
+        items = self.read(refs, limit=reads, chars=chars, content=content)
+        self.assertGreater(len(items), 11)
+        self.assertEqual(items[0]["text"], content.rstrip())
+        self.assertIn("Reusable workflow truncated", self.notes)
+        self.assertFalse(self.read([REMOTE], "org/tools", content="token: *unknown"))
+
     def test_excluded_sources(self):
         self.assertFalse(self.read([REMOTE]))
         self.public.assert_not_called()
@@ -344,13 +356,15 @@ class Publishing(unittest.TestCase):
         reusable = load(ROOT / ".github/workflows/review.yml")
         contract = reusable["on"]["workflow_call"]
         self.assertEqual(contract["inputs"]["expanded_context"]["default"], "true")
+        self.assertEqual(contract["inputs"]["allow_private_prose"]["default"], "true")
+        self.assertIn("ALLOW_PRIVATE_PROSE", str(reusable["jobs"]["analyze"]))
         groups = reusable["jobs"]["publish"]["concurrency"]
         self.assertEqual(groups["queue"], "max")
         for path in (ROOT / "examples").glob("*.yml"):
             caller = load(path)
             job = caller["jobs"]["review"]
             self.assertEqual(job["with"]["expanded_context"], "true")
-            self.assertTrue(job["uses"].endswith("@v2.2.2"))
+            self.assertTrue(job["uses"].endswith("@v2.3.0"))
             for key, field in (("inputs", "with"), ("secrets", "secrets")):
                 self.assertLessEqual(job[field].keys(), contract[key].keys())
                 for name, spec in contract[key].items():

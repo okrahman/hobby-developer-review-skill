@@ -41,11 +41,16 @@ publication but can still contact enabled evidence services.
 
 A PR author can reference any ticket within the allowed Linear scope. Limit
 the key to read access and the intended teams, and configure the team
-allowlist. When Linear content reaches the model, public findings use fixed
-categories and checked code locations. Refer to private tickets and criteria
-by number. Keep free-form model explanations, private identifiers, ticket
-text and raw provider errors out of public output on those runs, including
-failure paths. Never log credentials or raw prompts.
+allowlist. With Linear enabled, the default `allow_private_prose: true`
+allows the model’s failure explanation, impact and suggested fix at validated
+locations to reach **all PR readers**. This can reveal private requirements,
+even with filtering of recognizable IDs, links and credentials. Treat enabling
+Linear with this default as authorizing disclosure of selected content to
+that audience. Check existing callers before upgrading. Set
+`allow_private_prose: false` to keep fixed categories and checked locations.
+Both modes number Linear criteria and suppress model gap, limitation and
+escalation prose when Linear context is present. Keep raw provider errors,
+credentials, prompts and finding text out of diagnostics.
 
 ## Workflow authority
 
@@ -104,9 +109,9 @@ Starting in v2.2.1, callers omitting `expanded_context` allow related-file disco
 
 Dependency lookup parses bounded source locally and follows one import level within eligible reviewed-head blobs. The provider receives filtered excerpts only. Preview performs the same reads. Optional retrieval stops starting requests after 60 seconds and shares mode-specific limits across related file types.
 
-The shared redaction module maps YAML scalar and collection values to source spans before excerpting. PyYAML composes nodes without constructing application objects. The parser rejects aliases, multiple documents, more than 200,000 characters, more than 20,000 nodes or nesting beyond 64 levels. Missing parser support, malformed YAML and ambiguous spans cause omission. Optional evidence omissions are reported separately from gaps in changed files.
+The shared redaction module maps YAML scalar and collection values to source spans before excerpting. PyYAML composes nodes without constructing application objects. Aliases to completed anchors remain opaque and are never expanded. Unresolved or recursive references, alias keys, merge keys and aliases inside sensitive values cause omission during redaction. The parser rejects multiple documents, more than 200,000 characters, more than 20,000 nodes or nesting beyond 64 levels. Missing parser support, malformed YAML and ambiguous spans cause omission. Optional evidence omissions are reported separately from gaps in changed files.
 
-The reviewer treats both diff sides separately. For changed YAML with missing context it may make up to 12 additional contents reads pinned to the head SHA. It reconstructs the old side using the patch and checks that the new side matches the snapshot. These reads require no new permissions. Comment labels do not arm continuation masking. Redaction is best effort, especially where a diff lacks the declaration. Keep credentials out of source files. Sensitive omissions appear as counts. Non-sensitive excluded paths, sampled check names, validated same-repository GitHub links and selected configured test commands may appear in the comment and summary. Workflow text is untrusted. The reviewer neither runs those commands nor reads CI logs.
+The reviewer treats both diff sides separately. For changed YAML with missing context or possible anchors it may make up to 64 additional contents reads pinned to the head SHA. It reconstructs the old side using the patch and checks that the new side matches the snapshot. These reads require no new permissions. Comment labels do not arm continuation masking. Redaction is best effort, especially where a diff lacks the declaration. Keep credentials out of source files. Sensitive omissions appear as counts. Non-sensitive excluded paths, sampled check names, validated same-repository GitHub links and selected configured test commands may appear in the comment and summary. Workflow text is untrusted. The reviewer neither runs those commands nor reads CI logs.
 
 An optional input budget estimates the full message contents locally. It never sends code to a separate tokenizer service. The output reserve is planning headroom only. A positive `max_output_tokens` requests a provider cap. If the provider rejects it, the reviewer does not retry uncapped. Use provider-side controls for actual spending limits. Preview skips inference and comment publication while retaining enabled evidence reads.
 

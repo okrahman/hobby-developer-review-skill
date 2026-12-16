@@ -24,13 +24,14 @@ from .context import (
     select,
 )
 from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
-from .redaction import redact
+from .redaction import YamlReadLimit, redact
 from .supplement import CATEGORIES, CONTRACT, collect, expanded_context
 from .tickets import LINEAR_GRAPHQL, TICKET
 from .workflows import configured_commands
 
 MARKER = "<!-- hobby-project-review:v2 -->"
 # Only the host appends this internal signal, after rendering an unassessed result.
+COMMENT_BYTES = 45_000
 FALLBACK = "\n\n<!-- hobby-review-unavailable -->"
 RUN_MARKER = re.compile(
     r"<!-- hobby-(run|failure):([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->"
@@ -273,6 +274,7 @@ def render(
     supplement=None,
     *,
     assessed=True,
+    allow_private_prose=True,
     coverage="",
 ):
     findings = result["findings"]
@@ -311,7 +313,7 @@ def render(
             f":{line}" if line else " (deletion)"
         )
         row = f"**{item['severity']} · {item['confidence']}** — {location}\n\n"
-        if private:
+        if private and not allow_private_prose:
             category = item.get("category")
             row += (
                 CATEGORIES.get(category, CATEGORIES["other"])
@@ -319,10 +321,11 @@ def render(
                 else CATEGORIES["other"]
             )
         else:
-            row += (
-                f"{clean(item['failure'])} {clean(item['impact'])} "
-                f"**Suggested fix** — {clean(item['fix'])}"
-            )
+            def prose(field):
+                value = item[field]
+                return clean(TICKET.sub("[ticket]", value) if private else value)
+
+            row += f"{prose('failure')} {prose('impact')} **Suggested fix** — {prose('fix')}"
         rows.append((SEVERITY.index(item["severity"]), row))
     decision = verdict(valid, missing)
     parts = [
@@ -353,7 +356,7 @@ def render(
             parts.append(f"**Review mode** — {mode.title()} → {recommendation.title()} · {detail}")
     parts.extend(context_rows)
     parts.extend(row for _, row in sorted(rows))
-    if private and rows:
+    if private and rows and not allow_private_prose:
         parts.append("Private context used. Finding descriptions use fixed categories.")
     if decision == "CLEAR" and not rows:
         parts.append("No actionable defects found in the supplied changes.")
@@ -364,11 +367,25 @@ def render(
         parts.append("**Informational limitations** — " + note)
     if assessed:
         summary(f"- Material gaps: {len(missing)} · Informational limitations: {len(limitations)}")
+    footer = [ci_report(checks), "Static review · no tests executed by this reviewer."]
     if coverage:
+        # Fit optional exclusion rows after reserving space for findings and CI.
+        available = COMMENT_BYTES - len("\n\n".join(parts + footer).encode()) - 2
+        if not assessed:
+            available -= len(FALLBACK.encode())
+        if len(coverage.encode()) > available:
+            lines = coverage.split("  \n")
+            required = [line for line in lines if not line.startswith("- ")]
+            remaining = available - len("  \n".join(required).encode())
+            for line in lines:
+                if line.startswith("- "):
+                    remaining -= len(line.encode()) + 3
+                    if remaining < 0:
+                        break
+                    required.append(line)
+            coverage = "  \n".join(required)
         parts.append(coverage)
-    parts.append(ci_report(checks))
-    parts.append("Static review · no tests executed by this reviewer.")
-    return decision, "\n\n".join(parts)
+    return decision, "\n\n".join(parts + footer)
 
 
 def coverage_report(budget, private, commands=()):
@@ -378,11 +395,18 @@ def coverage_report(budget, private, commands=()):
             "Configured commands (execution unverified): "
             + ", ".join(f"`{command}`" for command in commands)
         )
-    for path, reason in budget.exclusions[:12]:
+    shown = 0
+    remaining = 6_000
+    for path, reason in budget.exclusions:
         label = TICKET.sub("[ticket]", path) if private else path
-        rows.append(f"- {clean(label[:140].strip() or 'Unnamed file')} — {reason}")
-    if len(budget.exclusions) > 12:
-        rows.append(f"- {len(budget.exclusions) - 12} more exclusions")
+        row = f"- {clean(label[:140].strip() or 'Unnamed file')} — {reason}"
+        remaining -= len(row.encode()) + 3
+        if remaining < 0:
+            break
+        shown += 1
+        rows.append(row)
+    if shown < len(budget.exclusions):
+        rows.append(f"- {len(budget.exclusions) - shown} more exclusions")
     for row in rows:
         summary(row)
     details = ["**Review coverage** — " + budget.details()]
@@ -434,15 +458,17 @@ def analyze(get, pr, config):
             config["REVIEW_MODE"],
             str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
         )
-        # Only changed YAML fragments with missing context need a pinned head read.
+        # Reconstruct YAML fragments with missing context or potential anchors.
         # Cache failures too, so re-selection for token limits cannot double the reads.
         snapshots = {}
 
         def yaml_head(path):
-            if path not in snapshots and len(snapshots) < 12:
+            if path not in snapshots:
+                if len(snapshots) >= 64:
+                    raise YamlReadLimit
                 source = read_source(get, path, pr["head"]["sha"])
                 snapshots[path] = source if len(source) <= 200_000 else ""
-            return snapshots.get(path, "")
+            return snapshots[path]
 
         budget = select(*selection, yaml_head=yaml_head)
         mode, gaps = budget.mode, budget.gaps
@@ -565,8 +591,9 @@ def analyze(get, pr, config):
             checks,
             supplement,
             coverage=coverage,
+            allow_private_prose=str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true",
         )
-        if len(body.encode()) > 45_000:
+        if len(body.encode()) > COMMENT_BYTES:
             raise ReviewFailure("OVERSIZED_REVIEW")
         if decision == "INCOMPLETE":
             warn("Review incomplete. Check coverage and acceptance criteria.", summary)
@@ -635,7 +662,7 @@ def run_review(get, config):
 def publish(api, config):
     number = int(config["PR_NUMBER"])
     body = base64.b64decode(config["COMMENT"], validate=True).decode()
-    if not body.startswith(MARKER + "\n") or len(body.encode()) > 45_000:
+    if not body.startswith(MARKER + "\n") or len(body.encode()) > COMMENT_BYTES:
         raise ValueError("invalid comment")
     path = f"/issues/{number}/comments"
     existing = next(

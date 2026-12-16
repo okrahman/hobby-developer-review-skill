@@ -53,7 +53,7 @@ def resolve(ref, repo, head, allowed):
 
 
 def excerpt(source, label, budget, notes):
-    source = safe_source(label, source)
+    source = safe_source(label.split("@", 1)[0], source)
     if not source:
         notes.add("Reusable workflow unavailable")
         return None
@@ -134,7 +134,7 @@ def workflows(get, read_json, pr, files, allowlist, limit, chars, notes):
                 source = read_source(fetch, workflow, sha)
             except UNAVAILABLE:
                 source = ""
-            budget = min(8_000, chars - size(results) - 2)
+            budget = min(24_000 if chars >= 120_000 else 8_000, chars - size(results) - 2)
             item = excerpt(source, label, budget, notes)
             if item:
                 results.append(item)

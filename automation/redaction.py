@@ -69,13 +69,21 @@ def private_path(path):
 class UncertainRedaction(ValueError):
     """Masking would obscure potentially unrelated changed code."""
 
+    reason = "uncertain redaction"
+
+
+class YamlReadLimit(UncertainRedaction):
+    reason = "YAML snapshot read limit reached"
+
 
 class UnsafeYaml(UncertainRedaction):
     """The source cannot be safely mapped back to its original lines."""
 
+    reason = "YAML could not be safely parsed or matched to the patch"
+
 
 def yaml_tree(source):
-    """Compose bounded nodes only. Reject aliases instead of following shared spans."""
+    """Keep aliases as opaque source spans. Never expand the referenced subtree."""
     if len(source) > 200_000 or KEY.search(source) or "\x00" in source:
         raise UnsafeYaml
     try:
@@ -83,16 +91,31 @@ def yaml_tree(source):
     except ImportError:
         raise UnsafeYaml from None
 
+    class Alias(yaml.Node):
+        id = "alias"
+
     class Loader(yaml.BaseLoader):
         remaining = 20_000
         depth = 0
 
+        def __init__(self, stream):
+            super().__init__(stream)
+            self.complete = set()
+
         def compose_node(self, parent, index):
-            if self.remaining <= 0 or self.depth >= 64 or self.check_event(yaml.AliasEvent):
+            if self.remaining <= 0 or self.depth >= 64:
                 raise UnsafeYaml
             self.remaining -= 1
+            event = self.peek_event()
+            if isinstance(event, yaml.AliasEvent):
+                if event.anchor not in self.complete:
+                    raise UnsafeYaml
+                self.get_event()
+                return Alias(None, None, event.start_mark, event.end_mark)
             self.depth += 1
             node = super().compose_node(parent, index)
+            if event.anchor:
+                self.complete.add(event.anchor)
             self.depth -= 1
             return node
 
@@ -105,20 +128,23 @@ def yaml_tree(source):
 SENSITIVE_KEY = re.compile(FIELD + r"$", re.I)
 
 
-def sensitive_spans(node):
+def sensitive_spans(node, protected=False):
     if node is None:
         return
+    if node.id == "alias" and protected:
+        # Masking the reference alone would leave its definition visible.
+        raise UnsafeYaml
     if node.id == "mapping":
         for key, value in node.value:
-            if key.id != "scalar":
+            if key.id != "scalar" or key.value == "<<":
                 raise UnsafeYaml
-            if SENSITIVE_KEY.search(key.value.strip()):
+            sensitive = bool(SENSITIVE_KEY.search(key.value.strip()))
+            if sensitive and not protected:
                 yield value.start_mark.index, value.end_mark.index
-            else:
-                yield from sensitive_spans(value)
+            yield from sensitive_spans(value, protected or sensitive)
     elif node.id == "sequence":
         for child in node.value:
-            yield from sensitive_spans(child)
+            yield from sensitive_spans(child, protected)
 
 
 def redact_yaml(source):
@@ -148,7 +174,7 @@ def safe_source(path, source):
         return None
 
 
-def yaml_patch(path, raw, read_head):
+def yaml_patch(path, raw, read_head, *, modified=False):
     """Reverse the diff against the head so both revisions have scalar boundaries."""
     rows = raw.split("\n")
     head = None
@@ -184,6 +210,12 @@ def yaml_patch(path, raw, read_head):
                 after.append(row[1:])
         elif row and row != r"\ No newline at end of file":
             raise UnsafeYaml
+    # A later, unchanged sensitive field could refer to an anchor in the first hunk.
+    if head is None and modified and "&" in raw:
+        source = read_head(path) if read_head else ""
+        if not source or len(source) > 200_000:
+            raise UnsafeYaml
+        head = source.split("\n")
     if head is not None:
         if head[: len(after)] != after:
             raise UnsafeYaml
@@ -199,10 +231,7 @@ def yaml_patch(path, raw, read_head):
     return "\n".join(rows)
 
 
-def redact_patch(path, old, raw, read_head=None):
-    try:
-        if any(name.lower().endswith((".yml", ".yaml")) for name in (path, old)):
-            return yaml_patch(path, raw, read_head)
-        return redact(raw, diff=True, strict=True)
-    except UncertainRedaction:
-        return None
+def redact_patch(path, old, raw, read_head=None, *, modified=False):
+    if any(name.lower().endswith((".yml", ".yaml")) for name in (path, old)):
+        return yaml_patch(path, raw, read_head, modified=modified)
+    return redact(raw, diff=True, strict=True)

@@ -6,10 +6,15 @@ from .discovery import discover
 from .tickets import TICKET, enabled, retrieve, size
 
 # Combined issue count, issue chars, additional repository chars, additional files.
-LIMITS = dict.fromkeys(("quick", "risk", "release", "deep"), (5, 15000, 40000, 12))
+LIMITS = {
+    "quick": (5, 15000, 40000, 12),
+    "risk": (5, 15000, 40000, 12),
+    "release": (5, 15000, 120000, 64),
+    "deep": (5, 15000, 120000, 64),
+}
 EXCERPTS = dict.fromkeys(LIMITS, (8, 4))
 STATUSES = ("Satisfied", "Partially satisfied", "Missing", "Unverified")
-# With private input, never reflect model prose in public comments.
+# Fixed descriptions for callers who disable private finding prose.
 CATEGORIES = {
     "retry": "Retry or duplicate effect. Check replay after a partial failure.",
     "state": "Incorrect state transition. Check existing and partially updated records.",
