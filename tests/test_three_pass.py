@@ -105,6 +105,65 @@ class HostedTurns(unittest.TestCase):
             self.assertIn(label, c[2]["content"])
             self.assertNotIn(label, str(logs.call_args_list) + body)
 
+    def test_draft_reviews_check_eligibility_before_every_pass(self):
+        draft = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        config = dict(DEFAULTS, DRAFT_ADVISORY_ENABLED="true")
+        for after in (1, 2):
+            for stale in (
+                dict(draft, draft=False),
+                dict(draft, state="closed"),
+                dict(draft, head=dict(draft["head"], sha="d" * 40)),
+                dict(draft, base=dict(draft["base"], sha="e" * 40)),
+                dict(draft, base=dict(draft["base"], ref="other")),
+                TimeoutError(),
+            ):
+                with self.subTest(after=after, stale=stale):
+                    # Initial read, quiet period, then one check per paid pass.
+                    live = Mock(side_effect=[draft] * (2 + after) + [stale])
+
+                    def fetch(path):
+                        return live() if path == "/pulls/7" else get(path)
+
+                    with (
+                        tempfile.TemporaryDirectory() as folder,
+                        patch.object(review, "_pause"),
+                        patch.object(review, "request", return_value=completion()) as send,
+                    ):
+                        output = Path(folder) / "outputs"
+                        review.run_review(fetch, dict(config, GITHUB_OUTPUT=output))
+                        self.assertEqual(send.call_count, after)
+                        self.assertFalse(output.exists())
+
+    def test_current_draft_completes_deep_review_and_publishes_once(self):
+        draft = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        config = dict(
+            DEFAULTS, DRAFT_ADVISORY_ENABLED="true", DRAFT_ADVISORY_EXPECTED_BASE_REF="main"
+        )
+        fetch = Mock(side_effect=lambda path: draft if path == "/pulls/7" else get(path))
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(review, "_pause") as pause,
+            patch.object(review, "request", return_value=completion()) as send,
+        ):
+            output = Path(folder) / "outputs"
+            review.run_review(fetch, dict(config, GITHUB_OUTPUT=output))
+            pause.assert_called_once_with(review.DRAFT_QUIET_SECONDS)
+            self.assertEqual(send.call_count, 3)
+            for request in send.call_args_list:
+                evidence = json.loads(request.args[2]["messages"][1]["content"])
+                self.assertEqual(evidence["mode"], "deep")
+                self.assertNotIn("checks", evidence)
+            values = dict(row.split("=", 1) for row in output.read_text().splitlines())
+        api = Mock(side_effect=[[], draft, {}])
+        review.publish(
+            api,
+            dict(config, HEAD_SHA=values["head"], BASE_SHA=values["base"], COMMENT=values["comment"]),
+        )
+        self.assertEqual([c.kwargs.get("method") for c in api.call_args_list], [None, None, "POST"])
+        body = api.call_args.kwargs["body"]["body"]
+        self.assertIn("Pass 3/3", body)
+        self.assertNotIn("**CI status**", body)
+
     def test_ready_pr_change_before_each_call_and_publish(self):
         for stale in [
             dict(PR, draft=True),

@@ -210,7 +210,7 @@ Treat the actor check as a scheduling rule. Contributors with write access may c
 
 To opt in, pin a revision that supports `draft_advisory_enabled: true` and allow the `opened`, `reopened`, `synchronize`, and `converted_to_draft` pull request events. The [repository caller](.github/workflows/advisory-review.yml) shows how to restrict trusted authors and actors before calling the reviewer. Set `draft_advisory_base_ref` to restrict the base branch. An empty value accepts any base branch in the same repository.
 
-With draft mode enabled, only first attempts for eligible drafts can analyze or publish. Draft reviews omit CI status. The reviewer checks live draft state and both commit SHAs before inference and checks them again before publication. Keep ready PR reviews and manual dispatch on callers with draft mode off. If a required CI check is deferred for drafts, reserve its name for runs that execute the tests.
+With draft mode enabled, only first attempts for eligible drafts can analyze or publish. Draft reviews omit CI status. The reviewer checks live draft state, the base branch and both commit SHAs before each model request. It rechecks eligibility and both commits before publication. Keep ready PR reviews and manual dispatch on callers with draft mode off. If a required CI check is deferred for drafts, reserve its name for runs that execute the tests.
 
 This repository defers CI for events received while a PR is a draft. A test run already scheduled by a ready event may finish if the PR moves back to draft.
 

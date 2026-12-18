@@ -152,6 +152,7 @@ def draft_current(get, pr, config, checkpoint):
             eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
             and head["sha"] == pr["head"]["sha"]
             and base["sha"] == pr["base"]["sha"]
+            and base["ref"] == pr["base"]["ref"]
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn(f"Draft freshness check unavailable {checkpoint}. Skipping review.", summary)
@@ -561,6 +562,8 @@ class DiscoveryWindow:
 
 def review_current(get, pr, config):
     """Avoid paying for a review after its evidence has been superseded."""
+    if draft_mode(config)[0]:
+        return draft_current(get, pr, config, "before inference")
     try:
         live = get(f"/pulls/{pr['number']}")
         current = (
@@ -719,9 +722,6 @@ def analyze(get, pr, config):
                 f"- Material selection gaps: {len(gaps)} · Context notes: {len(supplement.notes) if supplement else 0}"
             )
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
-            return None
-        # This is the last freshness check before the single paid request.
-        if draft_advisory and not draft_current(get, pr, config, "before inference"):
             return None
         category = "INVALID_REVIEW_SCHEMA"
         metrics, candidates = [], []
