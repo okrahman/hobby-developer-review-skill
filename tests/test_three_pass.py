@@ -251,6 +251,7 @@ class HostedTurns(unittest.TestCase):
             finding("x" * 1320, severity="Low"),
             finding("x" * 1100, severity="Low"),
             finding("x" * 1100, severity="High", confidence="Supported"),
+            finding("x" * 1100, severity="Critical", confidence="Supported"),
             finding("x" * 1320, severity="Critical"),
         ):
             for order in ([other, high], [high, other]):
@@ -263,6 +264,33 @@ class HostedTurns(unittest.TestCase):
                 self.assertEqual(json.loads(suffix.removeprefix(review.SYNTHESIS)), [[high], [high]])
                 self.assertEqual(body.count("Candidate findings omitted"), 1)
                 self.assertIn("INCOMPLETE", body)
+
+    def test_overlong_candidate_skips_only_that_finding(self):
+        high = finding("important", severity="High")
+        for field in ("failure", "impact", "fix"):
+            with self.subTest(field=field):
+                verbose = finding("verbose", severity="Critical", **{field: "x" * 1501})
+                boundary = finding("boundary", **{field: "y" * 1500})
+                response = completion({"findings": [verbose, high, boundary], "gaps": []})
+                with patch.object(
+                    review, "request", side_effect=[response, completion(), completion()]
+                ) as send:
+                    body = review.analyze(get, PR, DEFAULTS)
+                self.assertEqual(send.call_count, 3)
+                suffix = send.call_args.args[2]["messages"][-1]["content"]
+                self.assertEqual(
+                    json.loads(suffix.removeprefix(review.SYNTHESIS)), [[high, boundary], []]
+                )
+                self.assertEqual(body.count("Candidate findings omitted"), 1)
+                self.assertIn("INCOMPLETE", body)
+                self.assertFalse(body.endswith(review.FALLBACK))
+
+    def test_overlong_candidate_still_requires_valid_fields(self):
+        for fix in (None, "  "):
+            with patch.object(review, "request", return_value=report("x" * 1501, fix=fix)) as send:
+                body = review.analyze(get, PR, DEFAULTS)
+            send.assert_called_once()
+            self.assertIn("INVALID_REVIEW_SCHEMA", body)
 
     def test_dropped_candidates_never_turn_into_clear(self):
         for response in [

@@ -209,6 +209,10 @@ SYNTHESIS = (
 )
 
 
+def is_blocker(finding):
+    return finding["severity"] in SEVERITY[:2] and finding["confidence"] == "Proven"
+
+
 def candidate_findings(result, locations, gaps, capacity):
     """Forward only bounded, cited claims. Earlier omissions must not become CLEAR."""
     findings = result["findings"]
@@ -226,25 +230,30 @@ def candidate_findings(result, locations, gaps, capacity):
         candidates.append(item)
 
     candidates.sort(
-        key=lambda item: (SEVERITY.index(item["severity"]), item["confidence"] != "Proven")
+        key=lambda item: (
+            not is_blocker(item),
+            SEVERITY.index(item["severity"]),
+            item["confidence"] != "Proven",
+        )
     )
     rows = []
-    omitted = "Candidate findings omitted for synthesis budget"
     for item in candidates:
+        prose = {key: item[key] for key in ("failure", "impact", "fix")}
+        if any(not isinstance(value, str) or not value.strip() for value in prose.values()):
+            raise ReviewFailure("INVALID_REVIEW_SCHEMA")
+        if any(len(value) > 1500 for value in prose.values()):
+            continue
         row = {key: item[key] for key in ("path", "line", "severity", "confidence")}
-        for key in ("failure", "impact", "fix"):
-            value = item[key]
-            if not isinstance(value, str) or not value.strip() or len(value) > 1500:
-                raise ReviewFailure("INVALID_REVIEW_SCHEMA")
-            row[key] = redact(value)
+        row.update({key: redact(value) for key, value in prose.items()})
         # ASCII escaping makes the character count equal to the wire byte count.
         encoded = json.dumps(row, separators=(",", ":"))
         if len(encoded) + 1 > capacity:
-            if omitted not in gaps:
-                gaps.append(omitted)
             continue
         capacity -= len(encoded) + 1
         rows.append(encoded)
+    omitted = "Candidate findings omitted for synthesis budget"
+    if len(rows) < len(candidates) and omitted not in gaps:
+        gaps.append(omitted)
     return "[" + ",".join(rows) + "]"
 
 
@@ -300,7 +309,7 @@ def clean(value):
 
 
 def verdict(findings, gaps):
-    if any(f["severity"] in SEVERITY[:2] and f["confidence"] == "Proven" for f in findings):
+    if any(is_blocker(f) for f in findings):
         return "BLOCK"
     if any(
         f["severity"] in SEVERITY[:2] or (f["severity"] == "Medium" and f["confidence"] == "Proven")

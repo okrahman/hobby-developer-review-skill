@@ -117,7 +117,7 @@ The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` 
 
 ### Understanding API costs
 
-Each request uses the same instructions and evidence prefix. Only the last message changes. The reviewer reserves up to 12,000 serialized bytes per candidate list, each at most 1/16 of a configured effective input budget in bytes. If that reserve prevents a usable patch from fitting, the reviewer fits the patch first and splits the remaining space equally between the two lists. It prioritizes findings by severity and then confidence, skipping oversized entries so smaller findings can still fit. Dropped candidates and earlier material gaps prevent CLEAR.
+Each request uses the same instructions and evidence prefix. Only the last message changes. The reviewer reserves up to 12,000 serialized bytes per candidate list, each at most 1/16 of a configured effective input budget in bytes. If that reserve prevents a usable patch from fitting, the reviewer fits the patch first and splits the remaining space equally between the two lists. It prioritizes Proven Critical and Proven High findings, then orders the rest by severity and confidence. It skips individual candidates that exceed the remaining space or the 1,500-character limit for any explanation, impact or fix. Dropped candidates and earlier material gaps prevent CLEAR.
 
 Input and output limits apply per request. Preview estimates all passes at the reserved input size. [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) and [OpenRouter](https://openrouter.ai/docs/guides/best-practices/prompt-caching) can reuse matching prefixes depending on model and routing. Cache hits are not guaranteed. Cache counts appear only when reported.
 
