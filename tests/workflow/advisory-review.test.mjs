@@ -302,6 +302,15 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
   assert.equal(review.with.draft_advisory_base_ref, 'main');
 });
 
+test('repository caller pins the immutable shared revision and passes only defined inputs', () => {
+  assert.match(review.uses, /@f8e730d7bfabdce4576ace9b47a61cbc2bf20ca2$/);
+  assert.match(review.uses, /@[0-9a-f]{40}$/);
+  const defined = shared.on.workflow_call.inputs;
+  for (const key of Object.keys(review.with)) {
+    assert.ok(key in defined, `${key} is not defined by the pinned shared workflow`);
+  }
+});
+
 test('repository caller enables expanded evidence within its input budget', () => {
   assert.equal(review.with.expanded_context, true);
   assert.equal(review.with.max_input_tokens, 80000);

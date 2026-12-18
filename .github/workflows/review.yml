@@ -74,9 +74,10 @@ on:
         default: 0
       draft_advisory_enabled:
         description: >-
-          Opt in to advisory review of trusted same-repository draft PRs on
-          opened, reopened, synchronize and converted_to_draft. Default false
-          preserves ready-only behavior for existing callers.
+          Opt in to draft-only advisory review of trusted same-repository draft
+          PRs on opened, reopened, synchronize and converted_to_draft. Ready
+          PRs are rejected in this mode. Default false preserves ready-only
+          behavior for existing callers.
         type: boolean
         default: false
       draft_advisory_base_ref:
