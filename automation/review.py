@@ -132,17 +132,33 @@ def _pause(seconds):
     time.sleep(seconds)
 
 
-def draft_current(get, pr, config):
+def draft_current(get, pr, config, checkpoint):
     try:
         live = get(f"/pulls/{pr['number']}")
+        head, base = live["head"], live["base"]
+        head_repo = head["repo"]
+        if not (
+            live["number"] == pr["number"]
+            and live["state"] in ("open", "closed")
+            and isinstance(live["draft"], bool)
+            and (head_repo is None or isinstance(head_repo["full_name"], str))
+            and all(
+                isinstance(value, str)
+                for value in (head["sha"], base["sha"], base["ref"], base["repo"]["full_name"])
+            )
+        ):
+            raise ValueError("invalid pull request response")
+        current = (
+            eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
+            and head["sha"] == pr["head"]["sha"]
+            and base["sha"] == pr["base"]["sha"]
+        )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        warn(f"Draft freshness check unavailable {checkpoint}. Skipping review.", summary)
         return False
-    allow_draft, expected_base_ref = draft_mode(config)
-    return (
-        eligible(live, config["GITHUB_REPOSITORY"], allow_draft, expected_base_ref)
-        and live["head"]["sha"] == pr["head"]["sha"]
-        and live["base"]["sha"] == pr["base"]["sha"]
-    )
+    if not current:
+        summary(f"- Skipped {checkpoint}: the draft is no longer eligible or its commits changed.")
+    return current
 
 
 CHECK_LABELS = {
@@ -493,8 +509,7 @@ def analyze(get, pr, config):
     try:
         if draft_advisory and not preview:
             _pause(DRAFT_QUIET_SECONDS)
-            if not draft_current(get, pr, config):
-                summary("- Skipped: draft head superseded or no longer a draft")
+            if not draft_current(get, pr, config, "after the quiet period"):
                 return None
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
         summary(f"- Diff retrieval: {time.monotonic() - started:.1f}s")
@@ -614,11 +629,8 @@ def analyze(get, pr, config):
             )
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
             return None
-        if draft_advisory and not draft_current(get, pr, config):
-            # The provider call below is single-shot (no retries), so this is
-            # the last point where superseded work can avoid paid inference.
-            # A request already submitted cannot be cancelled.
-            summary("- Skipped before inference: draft head changed during analysis")
+        # This is the last freshness check before the single paid request.
+        if draft_advisory and not draft_current(get, pr, config, "before inference"):
             return None
         category = "INVALID_REVIEW_SCHEMA"
         metrics = []

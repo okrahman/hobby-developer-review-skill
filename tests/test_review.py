@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from automation import context as ctx
 from automation import review
@@ -405,6 +405,68 @@ class ReviewTests(unittest.TestCase):
         pause.assert_called_once_with(review.DRAFT_QUIET_SECONDS)
         self.assertEqual(send.call_count, 1)
         self.assertIn("marked ready for configured callers", body)
+
+    def test_draft_freshness_skips_without_analysis_outputs(self):
+        draft = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        for checkpoint, fresh_reads in [
+            ("after the quiet period", [draft]),
+            ("before inference", [draft, draft]),
+        ]:
+            for result, expected in [
+                (dict(draft, draft=False), f"Skipped {checkpoint}"),
+                (dict(draft, state="closed"), f"Skipped {checkpoint}"),
+                (dict(draft, base=dict(draft["base"], sha="d" * 40)), f"Skipped {checkpoint}"),
+                (TimeoutError("fixture API detail"), f"check unavailable {checkpoint}"),
+                ({"state": "open", "draft": False}, f"check unavailable {checkpoint}"),
+            ]:
+                with self.subTest(checkpoint=checkpoint, expected=expected):
+                    responses = Mock(side_effect=[*fresh_reads, result])
+
+                    def fetch(path):
+                        return responses() if path == "/pulls/7" else get(path)
+
+                    with (
+                        tempfile.TemporaryDirectory() as folder,
+                        patch("automation.review._pause"),
+                        patch("automation.review.request") as send,
+                        patch("automation.review.summary") as report,
+                        patch("automation.diagnostics.print", create=True) as log,
+                    ):
+                        out = Path(folder) / "outputs"
+                        review.run_review(
+                            fetch, dict(CONFIG, DRAFT_ADVISORY_ENABLED="true", GITHUB_OUTPUT=out)
+                        )
+                        self.assertFalse(out.exists())
+                    self.assertEqual(responses.call_count, len(fresh_reads) + 1)
+                    send.assert_not_called()
+                    self.assertIn(expected, str(report.call_args_list))
+                    self.assertNotIn("fixture API detail", str(report.call_args_list))
+                    self.assertNotIn("fixture API detail", str(log.call_args_list))
+                    self.assertEqual(log.call_count, int("unavailable" in expected))
+
+    def test_draft_preview_uses_no_inference_or_publication_outputs(self):
+        draft = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        fetch = Mock(side_effect=lambda path: draft if path == "/pulls/7" else get(path))
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("automation.review._pause") as pause,
+            patch("automation.review.request") as send,
+        ):
+            out = Path(folder) / "outputs"
+            review.run_review(
+                fetch,
+                dict(
+                    CONFIG,
+                    DRAFT_ADVISORY_ENABLED="true",
+                    BUDGET_PREVIEW="true",
+                    REVIEW_API_KEY="",
+                    GITHUB_OUTPUT=out,
+                ),
+            )
+            self.assertFalse(out.exists())
+        self.assertEqual(fetch.call_args_list.count(call("/pulls/7")), 1)
+        pause.assert_not_called()
+        send.assert_not_called()
 
     def test_legacy_mode_never_waits_or_rechecks_draft(self):
         with (

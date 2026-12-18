@@ -97,7 +97,18 @@ concurrency:
   group: >-
     hobby-review-${{ github.repository }}-${{
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
-      format('{0}-{1}', github.workflow_ref, github.event.pull_request.number) ||
+      ((!inputs.draft_advisory_enabled &&
+        format('{0}-{1}', github.workflow_ref, github.event.pull_request.number)) ||
+       (inputs.draft_advisory_enabled &&
+        (github.event.action == 'opened' || github.event.action == 'reopened' ||
+         github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
+        github.event.pull_request.state == 'open' && github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.base.repo.full_name == github.repository &&
+        (inputs.draft_advisory_base_ref == '' ||
+         github.event.pull_request.base.ref == inputs.draft_advisory_base_ref) &&
+        format('draft-{0}-{1}-{2}', github.workflow_ref, github.event.pull_request.number,
+               github.event.pull_request.head.sha))) ||
       format('run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
@@ -150,6 +161,10 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
+      - name: Verify reviewer checkout
+        env:
+          REVISION: ${{ job.workflow_sha }}
+        run: test "$(git rev-parse HEAD)" = "$REVISION"
       - name: Analyze static evidence
         id: review
         env:
@@ -184,7 +199,10 @@ jobs:
       group: hobby-publish-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
       queue: max
     needs: analyze
-    if: inputs.budget_preview == false && needs.analyze.outputs.comment != ''
+    # A publish-only rerun can reuse analysis outputs from attempt one.
+    if: >-
+      inputs.budget_preview == false && needs.analyze.outputs.comment != '' &&
+      (!inputs.draft_advisory_enabled || github.run_attempt == '1')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -204,6 +222,10 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
+      - name: Verify publisher checkout
+        env:
+          REVISION: ${{ job.workflow_sha }}
+        run: test "$(git rev-parse HEAD)" = "$REVISION"
       - name: Refresh review comment
         env:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
