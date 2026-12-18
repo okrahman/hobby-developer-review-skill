@@ -311,7 +311,7 @@ def candidate_findings(result, locations, gaps, capacity):
     return "[" + ",".join(rows) + "]"
 
 
-def provider(config, prompt, data, suffix, output_limit, metrics, timeout):
+def provider(config, prompt, data, suffix, output_limit, timeout):
     base = config.get("API_BASE_URL", "").rstrip("/")
     try:
         parts = urlsplit(base)
@@ -338,19 +338,22 @@ def provider(config, prompt, data, suffix, output_limit, metrics, timeout):
         ],
     }
     if suffix:
+        if base == "https://api.openai.com/v1" and config["MODEL"] == "gpt-6.2-sol":
+            # End the reusable prefix before the task and synthesis candidates vary.
+            body["prompt_cache_options"] = {"mode": "explicit"}
+            body["messages"][1]["content"] = [
+                {"type": "text", "text": data, "prompt_cache_breakpoint": {"mode": "explicit"}}
+            ]
         body["messages"].append({"role": "user", "content": suffix})
     if output_limit:
         field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
         body[field] = output_limit
     try:
-        response = request(
+        return request(
             base + "/chat/completions", config["REVIEW_API_KEY"], body, timeout=timeout
         )
     except (OSError, ValueError) as exc:
         raise ReviewFailure(provider_error(exc)) from None
-    if isinstance(response, dict):
-        metrics.append(models.usage_report(config, response.get("usage"), summary))
-    return parse_chat(response, summary)
 
 
 def clean(value):
@@ -725,6 +728,7 @@ def analyze(get, pr, config):
             return None
         category = "INVALID_REVIEW_SCHEMA"
         metrics, candidates = [], []
+        totals = models.UsageTotals()
         timeout = int(config.get("MODEL_TIMEOUT_SECONDS", 600))
         inference = time.monotonic()
         deadline = inference + timeout
@@ -747,7 +751,12 @@ def analyze(get, pr, config):
                     raise ReviewFailure("REQUEST_TIMEOUT")
                 summary(f"- Inference pass {turn} of {turns} · Submitted diff: {sum(map(len, budget.patches)):,} characters")
                 metrics.append(f"Pass {turn}/{turns}")
-                result = provider(config, prompt, data, suffix, limits.output_limit, metrics, remaining)
+                response = provider(config, prompt, data, suffix, limits.output_limit, remaining)
+                if isinstance(response, dict):
+                    metrics.append(
+                        models.usage_report(config, response.get("usage"), summary, totals=totals)
+                    )
+                result = parse_chat(response, summary)
                 if turn < turns:
                     candidates.append(candidate_findings(result, budget.locations, gaps, capacity))
         except TimeoutError:
@@ -761,6 +770,8 @@ def analyze(get, pr, config):
             if metrics:
                 if metrics[-1].startswith("Pass "):
                     metrics.append("Cost unavailable — provider usage not returned")
+                if turns > 1:
+                    metrics.append(totals.report(turns))
                 metrics.append(f"Timeout: {timeout}s · Duration: {elapsed:.1f}s")
                 for metric in metrics:
                     summary("- " + metric)
@@ -826,6 +837,12 @@ def summary(line):
             print(line, file=out)
 
 
+def base_ref_hash(pr):
+    """Compare branch names across jobs without writing raw refs to Actions outputs."""
+    ref = pr["base"].get("ref")
+    return hashlib.sha256(ref.encode()).hexdigest() if isinstance(ref, str) and ref else ""
+
+
 def run_review(get, config):
     number = int(config["PR_NUMBER"])
     pr = get(f"/pulls/{number}")
@@ -841,6 +858,8 @@ def run_review(get, config):
         return
     with open(config["GITHUB_OUTPUT"], "a") as output:
         print(f"head={head}\nbase={base}", file=output)
+        if draft_mode(config)[0]:
+            print(f"base_ref_hash={base_ref_hash(pr)}", file=output)
         print("comment=" + base64.b64encode(body.encode()).decode(), file=output)
 
 
@@ -861,10 +880,13 @@ def publish(api, config):
     )
     pr = api(f"/pulls/{number}")
     head, base = config["HEAD_SHA"], config["BASE_SHA"]
+    draft, expected_ref = draft_mode(config)
+    analyzed_ref = config.get("BASE_REF_HASH")
     if (
-        not eligible(pr, config["GITHUB_REPOSITORY"], *draft_mode(config))
+        not eligible(pr, config["GITHUB_REPOSITORY"], draft, expected_ref)
         or pr["head"]["sha"] != head
         or pr["base"]["sha"] != base
+        or (draft and (not analyzed_ref or base_ref_hash(pr) != analyzed_ref))
     ):
         summary("Skipped publication because the pull request changed.")
         return

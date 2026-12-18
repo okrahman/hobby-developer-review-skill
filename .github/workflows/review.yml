@@ -151,6 +151,7 @@ jobs:
       comment: ${{ steps.review.outputs.comment }}
       head: ${{ steps.review.outputs.head }}
       base: ${{ steps.review.outputs.base }}
+      base_ref_hash: ${{ steps.review.outputs.base_ref_hash }}
     steps:
       - name: Verify workflow source identity
         env:
@@ -236,6 +237,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           HEAD_SHA: ${{ needs.analyze.outputs.head }}
           BASE_SHA: ${{ needs.analyze.outputs.base }}
+          BASE_REF_HASH: ${{ needs.analyze.outputs.base_ref_hash }}
           DRAFT_ADVISORY_ENABLED: ${{ inputs.draft_advisory_enabled }}
           DRAFT_ADVISORY_EXPECTED_BASE_REF: ${{ inputs.draft_advisory_base_ref }}
           COMMENT: ${{ needs.analyze.outputs.comment }}

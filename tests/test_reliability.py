@@ -350,14 +350,15 @@ class Publishing(unittest.TestCase):
             self.assertEqual(api.call_count, 2)
 
     def test_draft_publication_requires_confirmed_draft(self):
-        cfg = dict(self.cfg, DRAFT_ADVISORY_ENABLED="true")
+        pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        cfg = dict(self.cfg, DRAFT_ADVISORY_ENABLED="true", BASE_REF_HASH=review.base_ref_hash(pr))
         for draft in ("false", "true", 1, False):
             with self.subTest(draft=draft):
-                api = Mock(side_effect=[[], dict(PR, draft=draft)])
+                api = Mock(side_effect=[[], dict(pr, draft=draft)])
                 review.publish(api, cfg)
                 self.assertEqual(api.call_count, 2)
 
-        api = Mock(side_effect=[[], dict(PR, draft=True), {}])
+        api = Mock(side_effect=[[], pr, {}])
         review.publish(api, cfg)
         self.assertEqual(api.call_args.kwargs["method"], "POST")
 
