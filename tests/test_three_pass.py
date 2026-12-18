@@ -102,7 +102,7 @@ class HostedTurns(unittest.TestCase):
         self.assertIn("Cached: 32", body)
         self.assertIn(
             "**Total** · Input tokens: 300 · Cache reads: unavailable · Cache writes: unavailable"
-            " · Output tokens: 120 · Estimated cost: unavailable",
+            " · Output tokens: 120 · Estimated cost unavailable",
             body,
         )
         for label in ("first-only", "second-only"):
@@ -136,6 +136,22 @@ class HostedTurns(unittest.TestCase):
         self.assertIn(
             "**Total** · Input tokens: 300,000 · Cache reads: 90 · Cache writes: 30"
             " · Output tokens: 120 · Estimated cost: $0.6010",
+            body,
+        )
+        self.assertNotIn("assumes zero", body)
+
+    def test_missing_cache_count_labels_only_affected_estimates(self):
+        config = dict(DEFAULTS, API_BASE_URL="https://api.openai.com/v1", MODEL="gpt-6.2-sol")
+        responses = [completion() for _ in range(3)]
+        for response in responses:
+            response["usage"]["prompt_tokens_details"] = {"cached_tokens": 0, "cache_write_tokens": 0}
+        del responses[1]["usage"]["prompt_tokens_details"]["cache_write_tokens"]
+        with patch.object(review, "request", side_effect=responses):
+            body = review.analyze(get, PR, config)
+        self.assertEqual(body.count("assumes zero for unreported cache counts"), 2)
+        self.assertIn(
+            "**Total** · Input tokens: 300 · Cache reads: 0 · Cache writes: unavailable"
+            " · Output tokens: 120 · Estimated cost: $0.0018 (assumes zero for unreported cache counts)",
             body,
         )
 
