@@ -34,6 +34,8 @@ function githubContext({
   baseRepo = repo,
   baseRef = 'main',
   state = 'open',
+  headSha = 'a'.repeat(40),
+  runAttempt = '1',
   draft = false,
   author = maintainer,
   actor = maintainer,
@@ -41,7 +43,7 @@ function githubContext({
 } = {}) {
   return {
     repository: repo,
-    run_attempt: '1',
+    run_attempt: runAttempt,
     run_id: '501',
     actor,
     triggering_actor: triggeringActor,
@@ -52,7 +54,7 @@ function githubContext({
         draft,
         state,
         base: { ref: baseRef, repo: { full_name: baseRepo } },
-        head: { sha: 'a'.repeat(40), repo: { full_name: headRepo } },
+        head: { sha: headSha, repo: { full_name: headRepo } },
         user: { login: author },
       },
     },
@@ -104,7 +106,7 @@ test('eligible draft events admit both trusted accounts', () => {
     for (const actor of [maintainer, bot]) {
       const github = githubContext({ action, author: actor, actor, draft: true });
       assert.equal(evaluate(preflight.if, { github }), 'true', [action, actor].join(' '));
-      assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-pr-7');
+      assert.equal(groupKey(workflow.concurrency.group, github), `advisory-pr-7-${'a'.repeat(40)}`);
       assert.equal(groupKey(workflow.concurrency.group, {...github, run_attempt: '2'}),
         'advisory-run-501-2');
     }
@@ -123,12 +125,14 @@ test('preflight rejects non-drafts, forks and untrusted actors independently', (
     'untrusted author': { draft: true, author: outsider },
     'untrusted original actor': { draft: true, actor: outsider, triggeringActor: maintainer },
     'untrusted rerun actor': { draft: true, triggeringActor: outsider },
+    'rerun attempt 2': { draft: true, runAttempt: '2' },
   };
   for (const [name, options] of Object.entries(scenarios)) {
     const github = githubContext({ action: 'opened', ...options });
     assert.equal(evaluate(preflight.if, { github }), 'false', name);
     if (!['ready', 'closed'].includes(name)) {
-      assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-run-501-1', name);
+      assert.equal(groupKey(workflow.concurrency.group, github),
+        `advisory-run-501-${github.run_attempt}`, name);
     }
   }
 });
@@ -140,22 +144,33 @@ test('pushes, draft conversions, readiness and closure cancel without starting a
     ['opened', 'reopened', 'ready_for_review', ...cancellationEvents].sort(),
   );
   assert.equal(workflow.concurrency['cancel-in-progress'], true);
-  for (const action of cancellationEvents) {
-    const github = githubContext({action, actor: outsider, draft: true});
-    assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-pr-7');
+  for (const action of ['synchronize', 'converted_to_draft']) {
+    const github = githubContext({action, actor: outsider, triggeringActor: outsider, draft: true});
+    assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-run-501-1',
+      `${action} by a non-allowlisted actor cannot cancel an in-flight review`);
     assert.equal(evaluate(preflight.if, { github }), 'false', action);
   }
+  const closed = githubContext({action: 'closed', state: 'closed', actor: outsider, triggeringActor: outsider, draft: true});
+  assert.equal(groupKey(workflow.concurrency.group, closed), `advisory-pr-7-${'a'.repeat(40)}`);
+  assert.equal(evaluate(preflight.if, { github: closed }), 'false', 'closed starts no review');
   const ready = githubContext({action: 'ready_for_review', actor: maintainer, draft: false});
-  assert.equal(groupKey(workflow.concurrency.group, ready), 'advisory-pr-7');
+  assert.equal(groupKey(workflow.concurrency.group, ready), `advisory-pr-7-${'a'.repeat(40)}`);
   assert.equal(evaluate(preflight.if, { github: ready }), 'false', 'ready starts no review');
   const readyOutsider = githubContext({action: 'ready_for_review', actor: outsider, triggeringActor: outsider, draft: false});
-  assert.equal(groupKey(workflow.concurrency.group, readyOutsider), 'advisory-pr-7',
-    'a non-allowlisted collaborator marking ready still cancels the draft review');
+  assert.equal(groupKey(workflow.concurrency.group, readyOutsider), `advisory-pr-7-${'a'.repeat(40)}`,
+    'a non-allowlisted collaborator marking ready still cancels the current head review');
   assert.equal(evaluate(preflight.if, { github: readyOutsider }), 'false',
     'ready starts no review for a non-allowlisted actor');
   const readyFork = githubContext({action: 'ready_for_review', actor: outsider, triggeringActor: outsider, draft: false, headRepo: 'another-owner/hobby-developer-review-skill'});
   assert.equal(groupKey(workflow.concurrency.group, readyFork), 'advisory-run-501-1',
     'ready for an unrelated fork PR stays out of the cancellation group');
+  const older = githubContext({action: 'synchronize', actor: maintainer, draft: true, headSha: 'b'.repeat(40)});
+  const newer = githubContext({action: 'synchronize', actor: maintainer, draft: true, headSha: 'a'.repeat(40)});
+  assert.notEqual(groupKey(workflow.concurrency.group, older), groupKey(workflow.concurrency.group, newer),
+    'a late older synchronize cannot cancel the newer head review');
+  assert.equal(groupKey(workflow.concurrency.group, newer),
+    groupKey(workflow.concurrency.group, githubContext({action: 'synchronize', actor: maintainer, draft: true})),
+    'duplicate delivery for the same head shares its group');
 });
 
 test('preflight outputs gate review and optional Linear context for all secret combinations', () => {

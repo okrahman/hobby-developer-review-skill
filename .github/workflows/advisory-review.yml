@@ -7,14 +7,16 @@ on:
 
 permissions: {}
 concurrency:
-  # Keep rejected starts and reruns out of the active PR's cancellation group.
-  # Ready events join on same-repository/main grounds alone so any collaborator
-  # marking the PR ready cancels an in-flight draft review; the actor allowlist
-  # still gates every job that can start a review.
+  # Start events join a per-head group, so a late-delivered older synchronize
+  # can never cancel the current head's review (it fails its live head check
+  # instead; superseded in-flight work cannot post). Ready and closed events
+  # join the group of the head they carry, so marking ready or closing still
+  # cancels that head's in-flight review from any actor; the actor allowlist
+  # still gates every job that can start a review. Rejected starts and reruns
+  # stay in run-specific groups.
   group: >-
     advisory-${{ github.run_attempt == '1' &&
-      (github.event.action == 'synchronize' || github.event.action == 'converted_to_draft' ||
-       github.event.action == 'closed' ||
+      (github.event.action == 'closed' ||
        (github.repository == 'okrahman/hobby-developer-review-skill' &&
         github.event.action == 'ready_for_review' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
@@ -30,13 +32,14 @@ concurrency:
         (github.event.pull_request.user.login == 'okrahman' || github.event.pull_request.user.login == 'openbotgit[bot]') &&
         (github.actor == 'okrahman' || github.actor == 'openbotgit[bot]') &&
         (github.triggering_actor == 'okrahman' || github.triggering_actor == 'openbotgit[bot]'))) &&
-      format('pr-{0}', github.event.pull_request.number) ||
+      format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
       format('run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: true
 
 jobs:
   preflight:
     if: >-
+      github.run_attempt == '1' &&
       github.repository == 'okrahman/hobby-developer-review-skill' &&
       (github.event.action == 'opened' || github.event.action == 'reopened' ||
        github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
@@ -107,7 +110,7 @@ jobs:
       checks: read
       issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@3d36dc39c96ff33888f19b16b37168a5c5f42076
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@b522648de8f382c0c890c5b2638d716ee99e6beb
     with:
       api_base_url: https://api.openai.com/v1
       model: gpt-6.2-sol
