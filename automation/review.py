@@ -216,23 +216,33 @@ def candidate_findings(result, locations, gaps, capacity):
         raise ReviewFailure("INVALID_REVIEW_SCHEMA")
     if result["gaps"]:
         gaps.append("An earlier pass reported a material evidence gap")
-    rows = []
+    candidates = []
     invalid = "An earlier pass had an unverifiable finding"
     for item in findings:
         if not cited(item, locations):
             if invalid not in gaps:
                 gaps.append(invalid)
             continue
+        candidates.append(item)
+
+    candidates.sort(
+        key=lambda item: (SEVERITY.index(item["severity"]), item["confidence"] != "Proven")
+    )
+    rows = []
+    omitted = "Candidate findings omitted for synthesis budget"
+    for item in candidates:
         row = {key: item[key] for key in ("path", "line", "severity", "confidence")}
         for key in ("failure", "impact", "fix"):
             value = item[key]
             if not isinstance(value, str) or not value.strip() or len(value) > 1500:
                 raise ReviewFailure("INVALID_REVIEW_SCHEMA")
             row[key] = redact(value)
+        # ASCII escaping makes the character count equal to the wire byte count.
         encoded = json.dumps(row, separators=(",", ":"))
         if len(encoded) + 1 > capacity:
-            gaps.append("Candidate findings omitted for synthesis budget")
-            break
+            if omitted not in gaps:
+                gaps.append(omitted)
+            continue
         capacity -= len(encoded) + 1
         rows.append(encoded)
     return "[" + ",".join(rows) + "]"
@@ -269,17 +279,12 @@ def provider(config, prompt, data, suffix, output_limit, metrics, timeout):
     if output_limit:
         field = "max_completion_tokens" if parts.hostname == "api.openai.com" else "max_tokens"
         body[field] = output_limit
-    previous = signal.signal(signal.SIGALRM, deadline_expired)
     try:
-        signal.setitimer(signal.ITIMER_REAL, timeout)
         response = request(
             base + "/chat/completions", config["REVIEW_API_KEY"], body, timeout=timeout
         )
     except (OSError, ValueError) as exc:
         raise ReviewFailure(provider_error(exc)) from None
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
     if isinstance(response, dict):
         metrics.append(models.usage_report(config, response.get("usage"), summary))
     return parse_chat(response, summary)
@@ -520,12 +525,6 @@ def analyze(get, pr, config):
         if turns not in ("1", "3"):
             raise ReviewFailure("CONFIGURATION_ERROR: review_turns must be 1 or 3")
         turns = int(turns)
-        # Split a bounded reserve evenly so neither pass can crowd out the other.
-        capacity = 12_000
-        if limits.maximum or limits.window:
-            capacity = min(capacity, limits.effective * 3 // 16)
-        # ASCII JSON candidates fit within this envelope even for non-ASCII prose.
-        suffix_bytes = len(SYNTHESIS.encode()) + len("[[],[]]") + 2 * capacity if turns == 3 else 0
         recovery.recover(files, pr, get)
         selection = (
             files,
@@ -608,14 +607,14 @@ def analyze(get, pr, config):
         commands = configured_commands(budget, supplement, snapshots)
         if commands:
             extra["configured_test_commands_unverified"] = commands
-        budget, data = limits.fit(
+        budget, data, capacity = limits.fit(
             budget,
             prompt,
             extra,
             checks,
             supplement,
             lambda remaining: select(*selection, patch_bytes=remaining, yaml_head=yaml_head),
-            suffix_bytes=suffix_bytes,
+            synthesis_bytes=len(SYNTHESIS.encode()) + len("[[],[]]") if turns == 3 else 0,
         )
         gaps = budget.gaps
         nearby = [value for key, value in extra.items() if " from L" in key]
@@ -647,16 +646,22 @@ def analyze(get, pr, config):
         metrics, candidates = [], []
         timeout = int(config.get("MODEL_TIMEOUT_SECONDS", 600))
         inference = time.monotonic()
+        deadline = inference + timeout
+        previous = signal.signal(signal.SIGALRM, deadline_expired)
         try:
+            # Bound the whole sequence, including blocking GitHub freshness reads.
+            signal.setitimer(signal.ITIMER_REAL, timeout)
             for turn in range(1, turns + 1):
                 suffix = ""
                 if turn < turns:
                     suffix = REVIEW if turn == 1 else INDEPENDENT
                 elif candidates:
                     suffix = SYNTHESIS + "[" + ",".join(candidates) + "]"
+                if time.monotonic() >= deadline:
+                    raise ReviewFailure("REQUEST_TIMEOUT")
                 if not review_current(get, pr, config):
                     return None
-                remaining = timeout - (time.monotonic() - inference) if turns == 3 else timeout
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ReviewFailure("REQUEST_TIMEOUT")
                 summary(f"- Inference pass {turn} of {turns} · Submitted diff: {sum(map(len, budget.patches)):,} characters")
@@ -664,7 +669,11 @@ def analyze(get, pr, config):
                 result = provider(config, prompt, data, suffix, limits.output_limit, metrics, remaining)
                 if turn < turns:
                     candidates.append(candidate_findings(result, budget.locations, gaps, capacity))
+        except TimeoutError:
+            raise ReviewFailure("REQUEST_TIMEOUT") from None
         finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
             elapsed = time.monotonic() - inference
             label = "Model request" if turns == 1 else "Model stage"
             summary(f"- {label}: {elapsed:.1f}s")

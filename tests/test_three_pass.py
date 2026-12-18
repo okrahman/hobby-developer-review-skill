@@ -15,8 +15,8 @@ from automation import review
 DEFAULTS = {k: v for k, v in CONFIG.items() if k not in ("REVIEW_MODE", "REVIEW_TURNS")}
 
 
-def report(label, **overrides):
-    item = {
+def finding(label, **overrides):
+    return {
         "severity": "Medium",
         "confidence": "Proven",
         "path": "fmt.py",
@@ -24,8 +24,12 @@ def report(label, **overrides):
         "failure": label,
         "impact": "wrong output",
         "fix": "correct the result",
+        **overrides,
     }
-    return completion({"findings": [dict(item, **overrides)], "gaps": []})
+
+
+def report(label, **overrides):
+    return completion({"findings": [finding(label, **overrides)], "gaps": []})
 
 
 class HostedTurns(unittest.TestCase):
@@ -199,11 +203,66 @@ class HostedTurns(unittest.TestCase):
                 clock.return_value += 10
                 return completion()
 
+            fetch = Mock(side_effect=get)
             with patch.object(review, "request", side_effect=slow) as send:
-                body = review.analyze(get, PR, dict(DEFAULTS, MODEL_TIMEOUT_SECONDS=20))
+                body = review.analyze(fetch, PR, dict(DEFAULTS, MODEL_TIMEOUT_SECONDS=20))
+        self.assertEqual(sum(c.args[0] == "/pulls/7" for c in fetch.call_args_list), 2)
         self.assertEqual([c.kwargs["timeout"] for c in send.call_args_list], [20, 10])
         self.assertIn("REQUEST_TIMEOUT", body)
         self.assertTrue(body.endswith(review.FALLBACK))
+
+    def test_deadline_covers_freshness_reads(self):
+        with (
+            patch.object(review.time, "monotonic", return_value=1) as clock,
+            patch.object(review.signal, "setitimer") as timer,
+            patch.object(review, "request", return_value=completion()) as send,
+        ):
+            def fetch(path):
+                if path == "/pulls/7":
+                    self.assertEqual(timer.call_args.args, (review.signal.ITIMER_REAL, 5))
+                    clock.return_value += 3
+                return get(path)
+
+            body = review.analyze(fetch, PR, dict(DEFAULTS, MODEL_TIMEOUT_SECONDS=5))
+        self.assertEqual(timer.call_args.args, (review.signal.ITIMER_REAL, 0))
+        self.assertEqual([c.kwargs["timeout"] for c in send.call_args_list], [2])
+        self.assertIn("REQUEST_TIMEOUT", body)
+
+    def test_small_input_limit_shares_remaining_space_between_passes(self):
+        config = dict(DEFAULTS, MAX_INPUT_TOKENS=6000)
+        responses = [report("first"), report("second"), report("verified")]
+        with patch.object(review, "request", side_effect=responses) as send:
+            body = review.analyze(get, PR, config)
+        self.assertEqual(send.call_count, 3)
+        for call in send.call_args_list:
+            messages = call.args[2]["messages"]
+            self.assertLessEqual(sum(len(m["content"].encode()) for m in messages), 16_200)
+        self.assertIn("first", messages[-1]["content"])
+        self.assertIn("second", messages[-1]["content"])
+        self.assertIn("FIX RECOMMENDED", body)
+        with patch.object(review, "request") as send:
+            body = review.analyze(get, PR, dict(config, MAX_INPUT_TOKENS=100))
+        send.assert_not_called()
+        self.assertIn("INPUT_BUDGET_TOO_SMALL", body)
+
+    def test_synthesis_prioritizes_serious_findings_and_skips_oversized_rows(self):
+        high = finding("important", severity="High")
+        for other in (
+            finding("x" * 1320, severity="Low"),
+            finding("x" * 1100, severity="Low"),
+            finding("x" * 1100, severity="High", confidence="Supported"),
+            finding("x" * 1320, severity="Critical"),
+        ):
+            for order in ([other, high], [high, other]):
+                response = completion({"findings": order, "gaps": []})
+                with patch.object(
+                    review, "request", side_effect=[response, response, completion()]
+                ) as send:
+                    body = review.analyze(get, PR, dict(DEFAULTS, MAX_INPUT_TOKENS=8000))
+                suffix = send.call_args.args[2]["messages"][-1]["content"]
+                self.assertEqual(json.loads(suffix.removeprefix(review.SYNTHESIS)), [[high], [high]])
+                self.assertEqual(body.count("Candidate findings omitted"), 1)
+                self.assertIn("INCOMPLETE", body)
 
     def test_dropped_candidates_never_turn_into_clear(self):
         for response in [

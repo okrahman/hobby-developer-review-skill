@@ -43,7 +43,7 @@ The [shared workflow](.github/workflows/review.yml) defaults to **Deep review in
 2. Look independently for bugs and failure paths using the same evidence. This request cannot see the first response.
 3. Verify the two sets of candidate findings against the evidence, remove duplicates and return a final assessment. The host checks citations and computes the verdict.
 
-**Upgrade impact.** Existing callers adopting this revision can pay for three requests and send more related context in Deep mode. To retain the former behavior, set both `review_turns: 1` and `review_mode: auto` when upgrading. Older revisions do not accept `review_turns`. Mode and request count are independent. Local interactive review is unchanged.
+**Upgrade impact.** Existing callers adopting this revision can pay for three requests and send more related context in Deep mode. To keep single-pass reviews with automatic depth while following `@advisory-stable`, pin `@v2.3.0` before the tag advances. Then switch to the new revision and set both `review_turns: 1` and `review_mode: auto` in the same change. Older revisions do not accept `review_turns`. Mode and request count are independent.
 
 | Mode | Mode-specific diff allowance | Suggested visible tokens per pass | Maximum inference requests |
 |---|---|---:|---:|
@@ -117,7 +117,9 @@ The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` 
 
 ### Understanding API costs
 
-Each request uses the same instructions and evidence prefix. Only the last message changes. The reviewer reserves up to 12,000 serialized bytes per candidate list, each at most 1/16 of a configured effective input budget in bytes. Dropped candidates and earlier material gaps prevent CLEAR. Input and output limits apply per request. Preview estimates all passes at the reserved input size. [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) and [OpenRouter](https://openrouter.ai/docs/guides/best-practices/prompt-caching) can reuse matching prefixes depending on model and routing. Cache hits are not guaranteed. Cache counts appear only when reported.
+Each request uses the same instructions and evidence prefix. Only the last message changes. The reviewer reserves up to 12,000 serialized bytes per candidate list, each at most 1/16 of a configured effective input budget in bytes. If that reserve prevents a usable patch from fitting, the reviewer fits the patch first and splits the remaining space equally between the two lists. It prioritizes findings by severity and then confidence, skipping oversized entries so smaller findings can still fit. Dropped candidates and earlier material gaps prevent CLEAR.
+
+Input and output limits apply per request. Preview estimates all passes at the reserved input size. [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) and [OpenRouter](https://openrouter.ai/docs/guides/best-practices/prompt-caching) can reuse matching prefixes depending on model and routing. Cache hits are not guaranteed. Cache counts appear only when reported.
 
 Live reviews estimate standard USD costs from returned token counts. Preview projects uncached input and an illustrative response without calling the model. The [OpenAI Sol rates](https://developers.openai.com/api/docs/models/gpt-6.2-sol) verified December 14, 2026 are $2 input, $0.10 cached input, $2.50 for 30-minute cache writes and $10 output per million tokens. Above 272,000 input tokens, double input and cache rates and multiply output by 1.5 for the full request. Reasoning tokens already included in output count once.
 
