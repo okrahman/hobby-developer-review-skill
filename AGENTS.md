@@ -2,7 +2,7 @@
 
 This repository ships a local skill and a reusable GitHub Actions reviewer.
 The advisory workflow that reviews this repository pins the immutable shared
-revision `a11f3d13836ca245960e5cd9b5833fd727fc6862`.
+revision `d2a90c81ae084e3e8957fb621192eae05abe87f8`.
 Its comment describes the PR using that pinned reviewer. It does not demonstrate
 that the proposed reviewer works.
 

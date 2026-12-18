@@ -118,7 +118,7 @@ jobs:
       checks: read
       issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@a11f3d13836ca245960e5cd9b5833fd727fc6862
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@d2a90c81ae084e3e8957fb621192eae05abe87f8
     with:
       api_base_url: https://api.openai.com/v1
       model: gpt-6.2-sol
