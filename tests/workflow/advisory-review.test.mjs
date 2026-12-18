@@ -321,6 +321,10 @@ test('repository caller pins the immutable shared revision and passes only defin
   for (const key of Object.keys(review.with)) {
     assert.ok(key in defined, `${key} is not defined by the pinned shared workflow at ${pin}`);
   }
+  const pinnedAnalyzeIf = String(pinned.jobs.analyze.if);
+  assert.ok(pinnedAnalyzeIf.includes('inputs.draft_advisory_enabled'), 'pinned workflow must implement the draft opt-in');
+  assert.ok((pinnedAnalyzeIf.match(/!inputs\.draft_advisory_enabled/g) || []).length >= 2,
+    'pinned workflow must keep legacy ready and manual branches behind draft mode off');
 });
 
 test('repository caller enables expanded evidence within its input budget', () => {
