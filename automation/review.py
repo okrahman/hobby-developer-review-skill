@@ -17,6 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from . import models, recovery
 from .budget import InputBudget
 from .context import (
+    OMIT_CHECKS,
     extra_context,
     instructions,
     profile,
@@ -290,6 +291,7 @@ def render(
     assessed=True,
     allow_private_prose=True,
     coverage="",
+    draft_advisory=False,
 ):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
@@ -381,7 +383,13 @@ def render(
         parts.append("**Informational limitations** — " + note)
     if assessed:
         summary(f"- Material gaps: {len(missing)} · Informational limitations: {len(limitations)}")
-    footer = [ci_report(checks), "Static review · no tests executed by this reviewer."]
+    if draft_advisory:
+        footer = [
+            "Static review · no tests executed by this reviewer · "
+            "Builds and tests run when the PR is marked ready for configured callers."
+        ]
+    else:
+        footer = [ci_report(checks), "Static review · no tests executed by this reviewer."]
     if coverage:
         # Fit optional exclusion rows after reserving space for findings and CI.
         available = COMMENT_BYTES - len("\n\n".join(parts + footer).encode()) - 2
@@ -457,6 +465,7 @@ def analyze(get, pr, config):
     started = time.monotonic()
     preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
     mode, gaps, checks, supplement = "auto", [], None, None
+    draft_advisory = draft_mode(config)[0]
     coverage = ""
     category = "UNKNOWN_ERROR"
     try:
@@ -491,7 +500,11 @@ def analyze(get, pr, config):
             budget.report(summary, 0, preview, limits.output_limit)
             coverage = coverage_report(budget, False)
             raise ReviewFailure("NO_USABLE_PATCH")
-        checks = checks_for(get, pr["head"]["sha"], config["GITHUB_REPOSITORY"])
+        checks = (
+            OMIT_CHECKS
+            if draft_advisory
+            else checks_for(get, pr["head"]["sha"], config["GITHUB_REPOSITORY"])
+        )
         window = DiscoveryWindow()
         optional_get = window.guard(get)
         sources = {}
@@ -606,6 +619,7 @@ def analyze(get, pr, config):
             supplement,
             coverage=coverage,
             allow_private_prose=str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true",
+            draft_advisory=draft_advisory,
         )
         if len(body.encode()) > COMMENT_BYTES:
             raise ReviewFailure("OVERSIZED_REVIEW")
@@ -643,6 +657,7 @@ def analyze(get, pr, config):
             supplement,
             assessed=False,
             coverage=coverage,
+            draft_advisory=draft_advisory,
         )
         return body + FALLBACK
     finally:

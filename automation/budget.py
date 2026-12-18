@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from .context import evidence
+from .context import OMIT_CHECKS, evidence
 from .diagnostics import ReviewFailure
 from .models import lookup
 
@@ -53,8 +53,10 @@ class InputBudget:
         instruction_size = len(prompt.encode())
         limit = self.effective * 3
 
+        omit_checks = isinstance(checks, type(OMIT_CHECKS))
+
         def payload(patches):
-            return evidence(budget.mode, patches, extra, checks)
+            return evidence(budget.mode, patches, extra, OMIT_CHECKS if omit_checks else checks)
 
         def size(data):
             return instruction_size + len(data.encode())
@@ -130,7 +132,7 @@ class InputBudget:
                 if key not in ("supplement", "configured_test_commands_unverified"):
                     try_item(key, value)
             checks = sampled
-            if not fits():
+            if not fits() and not omit_checks:
                 checks = None
                 budget.ci_omitted = True
             if supplement:

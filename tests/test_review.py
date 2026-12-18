@@ -280,6 +280,44 @@ class ReviewTests(unittest.TestCase):
         fork = copy.deepcopy(draft)
         fork["base"]["repo"]["full_name"] = "external/project"
         self.assertFalse(review.eligible(fork, REPO, allow_draft=True))
+
+    def test_draft_advisory_omits_ci_status(self):
+        calls = []
+
+        def counting_get(path):
+            calls.append(path)
+            return get(path)
+
+        draft_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        config = dict(
+            CONFIG,
+            DRAFT_ADVISORY_ENABLED="true",
+            DRAFT_ADVISORY_EXPECTED_BASE_REF="main",
+        )
+        with patch("automation.review.request", return_value=completion()) as send:
+            body = review.analyze(counting_get, draft_pr, config)
+        self.assertFalse(any("check-runs" in path for path in calls))
+        payload = json.loads(send.call_args.args[2]["messages"][1]["content"])
+        self.assertNotIn("checks", payload)
+        self.assertNotIn("**CI status**", body)
+        self.assertNotIn("sampled head checks", body)
+        self.assertIn("marked ready for configured callers", body)
+
+    def test_legacy_mode_keeps_ci_status(self):
+        calls = []
+
+        def counting_get(path):
+            calls.append(path)
+            return get(path)
+
+        with patch("automation.review.request", return_value=completion()) as send:
+            body = review.analyze(counting_get, PR, CONFIG)
+        self.assertTrue(any("check-runs" in path for path in calls))
+        payload = json.loads(send.call_args.args[2]["messages"][1]["content"])
+        self.assertIn("checks", payload)
+        self.assertIn("**CI status**", body)
+        self.assertIn("sampled head checks", body)
+        self.assertNotIn("marked ready for configured callers", body)
         with patch("automation.review.analyze") as run:
             review.run_review(get, dict(CONFIG, EVENT_HEAD="old"))
             run.assert_not_called()

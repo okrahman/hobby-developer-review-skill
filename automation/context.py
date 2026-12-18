@@ -428,8 +428,15 @@ Distinguish observed behavior from assumptions about missing or truncated workfl
     )
 
 
+class _OmitChecks:
+    pass
+
+
+OMIT_CHECKS = _OmitChecks()
+
+
 def evidence(mode, patches, context, checks):
-    return json.dumps(
-        dict(mode=mode, patches=patches, context=context, checks=checks),
-        ensure_ascii=False,
-    )
+    payload = dict(mode=mode, patches=patches, context=context)
+    if not isinstance(checks, _OmitChecks):
+        payload["checks"] = checks
+    return json.dumps(payload, ensure_ascii=False)
