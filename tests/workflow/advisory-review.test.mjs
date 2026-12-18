@@ -195,6 +195,13 @@ test('preflight outputs gate review and optional Linear context for all secret c
   }
 });
 
+test('missing provider key skips review even when GitHub is unavailable', () => {
+  const { result, stepOutputs, summary } = runPreflight({ OPENAI_API_KEY: '' }, { apiStatus: 1 });
+  assert.equal(result.status, 0);
+  assert.deepEqual(stepOutputs, {});
+  assert.match(summary, /OPENAI_API_KEY is missing/);
+});
+
 test('preflight distinguishes valid skips from API or response errors', () => {
   const secrets = { OPENAI_API_KEY: 'openai-fixture' };
   for (const options of [
@@ -377,6 +384,8 @@ test('repository caller pins the immutable shared revision and passes only defin
   const defined = pinned.on.workflow_call.inputs;
   assert.equal(review.with.review_mode ?? defined.review_mode.default, 'deep');
   assert.equal(review.with.review_turns ?? defined.review_turns.default, 3);
+  assert.equal(pinned.jobs.analyze.outputs.base_ref_hash, '${{ steps.review.outputs.base_ref_hash }}');
+  assert.equal(pinned.jobs.publish.steps.at(-1).env.BASE_REF_HASH, '${{ needs.analyze.outputs.base_ref_hash }}');
   for (const key of Object.keys(review.with)) {
     assert.ok(key in defined, `${key} is not defined by the pinned shared workflow at ${pin}`);
   }

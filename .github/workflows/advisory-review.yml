@@ -58,6 +58,11 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          if [[ "$HAS_OPENAI" != true ]]; then
+            echo "::warning::OPENAI_API_KEY missing. Skipping review."
+            echo "Review skipped because OPENAI_API_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           [[ $PR_NUMBER =~ ^[1-9][0-9]*$ && $HEAD_SHA =~ ^[a-f0-9]{40}$ ]]
           if ! pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" 2>/dev/null); then
             echo "::error::Could not read the live pull request from GitHub."
@@ -83,11 +88,6 @@ jobs:
           if [[ "$eligible" != true ]]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "Review skipped because the live pull request is no longer eligible or its head changed." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [[ "$HAS_OPENAI" != true ]]; then
-            echo "::warning::OPENAI_API_KEY missing. Skipping review."
-            echo "Review skipped because OPENAI_API_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [[ "$HAS_LINEAR" != true ]]; then
@@ -118,7 +118,7 @@ jobs:
       checks: read
       issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@2f4da244535a380058fd408426f90f5997654d95
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@a11f3d13836ca245960e5cd9b5833fd727fc6862
     with:
       api_base_url: https://api.openai.com/v1
       model: gpt-6.2-sol
