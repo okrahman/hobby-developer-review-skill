@@ -123,6 +123,28 @@ def draft_mode(config):
     )
 
 
+# Bounded coalescing window for draft-mode runs: a burst of rapid pushes costs
+# one short wait per superseded head instead of one paid inference call each.
+DRAFT_QUIET_SECONDS = 20
+
+
+def _pause(seconds):
+    time.sleep(seconds)
+
+
+def draft_current(get, pr, config):
+    try:
+        live = get(f"/pulls/{pr['number']}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    allow_draft, expected_base_ref = draft_mode(config)
+    return (
+        eligible(live, config["GITHUB_REPOSITORY"], allow_draft, expected_base_ref)
+        and live["head"]["sha"] == pr["head"]["sha"]
+        and live["base"]["sha"] == pr["base"]["sha"]
+    )
+
+
 CHECK_LABELS = {
     "success": "Passed",
     "failure": "Failed",
@@ -469,6 +491,11 @@ def analyze(get, pr, config):
     coverage = ""
     category = "UNKNOWN_ERROR"
     try:
+        if draft_advisory and not preview:
+            _pause(DRAFT_QUIET_SECONDS)
+            if not draft_current(get, pr, config):
+                summary("- Skipped: draft head superseded or no longer a draft")
+                return None
         files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
         summary(f"- Diff retrieval: {time.monotonic() - started:.1f}s")
         category = "CONFIGURATION_ERROR"
@@ -586,6 +613,12 @@ def analyze(get, pr, config):
                 f"- Material selection gaps: {len(gaps)} · Context notes: {len(supplement.notes) if supplement else 0}"
             )
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
+            return None
+        if draft_advisory and not draft_current(get, pr, config):
+            # The provider call below is single-shot (no retries), so this is
+            # the last point where superseded work can avoid paid inference.
+            # A request already submitted cannot be cancelled.
+            summary("- Skipped before inference: draft head changed during analysis")
             return None
         category = "INVALID_REVIEW_SCHEMA"
         metrics = []

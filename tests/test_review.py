@@ -284,17 +284,21 @@ class ReviewTests(unittest.TestCase):
     def test_draft_advisory_omits_ci_status(self):
         calls = []
 
+        draft_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+
         def counting_get(path):
             calls.append(path)
-            return get(path)
+            return draft_pr if path == "/pulls/7" else get(path)
 
-        draft_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
         config = dict(
             CONFIG,
             DRAFT_ADVISORY_ENABLED="true",
             DRAFT_ADVISORY_EXPECTED_BASE_REF="main",
         )
-        with patch("automation.review.request", return_value=completion()) as send:
+        with (
+            patch("automation.review._pause"),
+            patch("automation.review.request", return_value=completion()) as send,
+        ):
             body = review.analyze(counting_get, draft_pr, config)
         self.assertFalse(any("check-runs" in path for path in calls))
         payload = json.loads(send.call_args.args[2]["messages"][1]["content"])
@@ -318,6 +322,99 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("**CI status**", body)
         self.assertIn("sampled head checks", body)
         self.assertNotIn("marked ready for configured callers", body)
+
+    def _draft_case(self, holder, pause_effect=None):
+        def fetch(path):
+            if path == "/pulls/7":
+                return holder["pr"]
+            return get(path)
+
+        event_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        config = dict(
+            CONFIG,
+            DRAFT_ADVISORY_ENABLED="true",
+            DRAFT_ADVISORY_EXPECTED_BASE_REF="main",
+        )
+        with (
+            patch("automation.review._pause", side_effect=pause_effect) as pause,
+            patch("automation.review.request", return_value=completion()) as send,
+        ):
+            body = review.analyze(fetch, event_pr, config)
+        return body, pause, send
+
+    def test_draft_burst_superseded_during_quiet_period_skips_paid_work(self):
+        event_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        holder = {"pr": event_pr}
+        newer = dict(event_pr, head=dict(PR["head"], sha="d" * 40))
+
+        def flip(*_args):
+            holder["pr"] = newer
+
+        body, pause, send = self._draft_case(holder, flip)
+        self.assertIsNone(body)
+        pause.assert_called_once_with(review.DRAFT_QUIET_SECONDS)
+        send.assert_not_called()
+
+    def test_draft_out_of_order_old_event_skips_paid_work(self):
+        event_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        holder = {"pr": dict(event_pr, head=dict(PR["head"], sha="d" * 40))}
+        body, pause, send = self._draft_case(holder)
+        self.assertIsNone(body)
+        send.assert_not_called()
+
+    def test_draft_ready_during_quiet_period_skips_paid_work(self):
+        event_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        holder = {"pr": event_pr}
+
+        def mark_ready(*_args):
+            holder["pr"] = dict(event_pr, draft=False)
+
+        body, pause, send = self._draft_case(holder, mark_ready)
+        self.assertIsNone(body)
+        send.assert_not_called()
+
+    def test_draft_head_change_during_context_building_skips_paid_work(self):
+        event_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        newer = dict(event_pr, head=dict(PR["head"], sha="d" * 40))
+        calls = {"pulls": 0}
+
+        def fetch(path):
+            if path == "/pulls/7":
+                calls["pulls"] += 1
+                return event_pr if calls["pulls"] == 1 else newer
+            return get(path)
+
+        config = dict(
+            CONFIG,
+            DRAFT_ADVISORY_ENABLED="true",
+            DRAFT_ADVISORY_EXPECTED_BASE_REF="main",
+        )
+        with (
+            patch("automation.review._pause"),
+            patch("automation.review.request", return_value=completion()) as send,
+        ):
+            body = review.analyze(fetch, event_pr, config)
+        self.assertIsNone(body)
+        self.assertGreaterEqual(calls["pulls"], 2)
+        send.assert_not_called()
+
+    def test_draft_latest_head_reviews_once_after_quiet_period(self):
+        event_pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        holder = {"pr": event_pr}
+        body, pause, send = self._draft_case(holder)
+        pause.assert_called_once_with(review.DRAFT_QUIET_SECONDS)
+        self.assertEqual(send.call_count, 1)
+        self.assertIn("marked ready for configured callers", body)
+
+    def test_legacy_mode_never_waits_or_rechecks_draft(self):
+        with (
+            patch("automation.review._pause") as pause,
+            patch("automation.review.request", return_value=completion()) as send,
+        ):
+            body = review.analyze(get, PR, CONFIG)
+        pause.assert_not_called()
+        self.assertEqual(send.call_count, 1)
+        self.assertIn("sampled head checks", body)
         with patch("automation.review.analyze") as run:
             review.run_review(get, dict(CONFIG, EVENT_HEAD="old"))
             run.assert_not_called()
