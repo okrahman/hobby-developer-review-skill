@@ -349,6 +349,18 @@ class Publishing(unittest.TestCase):
             review.publish(api, self.cfg)
             self.assertEqual(api.call_count, 2)
 
+    def test_draft_publication_requires_confirmed_draft(self):
+        cfg = dict(self.cfg, DRAFT_ADVISORY_ENABLED="true")
+        for draft in ("false", "true", 1, False):
+            with self.subTest(draft=draft):
+                api = Mock(side_effect=[[], dict(PR, draft=draft)])
+                review.publish(api, cfg)
+                self.assertEqual(api.call_count, 2)
+
+        api = Mock(side_effect=[[], dict(PR, draft=True), {}])
+        review.publish(api, cfg)
+        self.assertEqual(api.call_args.kwargs["method"], "POST")
+
     def test_templates_and_workflow_contract(self):
         def load(path):
             return yaml.load(path.read_text(), Loader=yaml.BaseLoader)

@@ -104,7 +104,7 @@ def eligible(pr, repo, allow_draft=False, expected_base_ref=""):
     if pr["state"] != "open":
         return False
     if allow_draft:
-        if not pr["draft"]:
+        if pr["draft"] is not True:
             return False
         if expected_base_ref and pr["base"].get("ref") != expected_base_ref:
             return False
