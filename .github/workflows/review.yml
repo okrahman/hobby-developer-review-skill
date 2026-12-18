@@ -75,9 +75,9 @@ on:
       draft_advisory_enabled:
         description: >-
           Opt in to draft-only advisory review of trusted same-repository draft
-          PRs on opened, reopened, synchronize and converted_to_draft. Ready
-          PRs are rejected in this mode. Default false preserves ready-only
-          behavior for existing callers.
+          PRs on opened, reopened, synchronize and converted_to_draft, first
+          attempt only. Ready PRs are rejected in this mode. Default false
+          preserves ready-only behavior for existing callers.
         type: boolean
         default: false
       draft_advisory_base_ref:
@@ -104,7 +104,9 @@ concurrency:
 jobs:
   analyze:
     # Draft opt-in and the legacy ready/manual branches are mutually exclusive:
-    # with the opt-in on, only the supported draft PR events below can start.
+    # with the opt-in on, only the supported draft PR events below can start, and
+    # only on the first attempt, so a rerun in an isolated concurrency group
+    # cannot keep spending after the PR is marked ready or closed.
     if: >-
       (!inputs.draft_advisory_enabled &&
        github.event_name == 'pull_request' &&
@@ -112,6 +114,7 @@ jobs:
        !github.event.pull_request.draft &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'pull_request' && inputs.draft_advisory_enabled &&
+       github.run_attempt == '1' &&
        (github.event.action == 'opened' || github.event.action == 'reopened' ||
         github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
        github.event.pull_request.state == 'open' && github.event.pull_request.draft &&

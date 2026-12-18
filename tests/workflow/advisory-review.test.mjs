@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
@@ -293,7 +294,7 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
   assert.equal(shared.on.workflow_call.inputs.draft_advisory_base_ref.default, '');
   const analyze = shared.jobs.analyze;
   const draftGithub = () => ({
-    event_name: 'pull_request', repository,
+    event_name: 'pull_request', repository, run_attempt: '1',
     event: { action: 'opened', pull_request: { state: 'open', draft: true, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } },
   });
   for (const [name, inputs, github, expected] of [
@@ -302,9 +303,11 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
     ['wrong base ref rejects draft', { draft_advisory_enabled: true, draft_advisory_base_ref: 'master', pr_number: 0 }, draftGithub(), 'false'],
     ['fork head rejects draft', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), event: { action: 'opened', pull_request: { state: 'open', draft: true, head: { repo: { full_name: 'x/y' } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'false'],
     ['opt-in rejects ready PR', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), event: { action: 'ready_for_review', pull_request: { state: 'open', draft: false, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'false'],
-    ['opt-in rejects manual dispatch', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 7 }, { event_name: 'workflow_dispatch', ref: 'refs/heads/main', ref_name: 'main', event: { repository: { default_branch: 'main' }, pull_request: { state: 'open', draft: true, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } } }, 'false'],
+    ['opt-in rejects manual dispatch', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 7 }, { event_name: 'workflow_dispatch', run_attempt: '1', ref: 'refs/heads/main', ref_name: 'main', event: { repository: { default_branch: 'main' }, pull_request: { state: 'open', draft: true, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } } }, 'false'],
     ['opt-out admits ready PR as before', { draft_advisory_enabled: false, draft_advisory_base_ref: '', pr_number: 0 }, {...draftGithub(), event: { action: 'ready_for_review', pull_request: { state: 'open', draft: false, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'true'],
     ['opt-out rejects draft as before', { draft_advisory_enabled: false, draft_advisory_base_ref: '', pr_number: 0 }, draftGithub(), 'false'],
+    ['opt-in rejects rerun attempt 2', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), run_attempt: '2'}, 'false'],
+    ['opt-out admits ready rerun attempt 2 as before', { draft_advisory_enabled: false, draft_advisory_base_ref: '', pr_number: 0 }, {...draftGithub(), run_attempt: '2', event: { action: 'ready_for_review', pull_request: { state: 'open', draft: false, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'true'],
   ]) {
     assert.equal(evaluate(analyze.if, { github, inputs }), expected, name);
   }
@@ -315,7 +318,7 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
 test('repository caller pins the immutable shared revision and passes only defined inputs', () => {
   assert.match(review.uses, /@[0-9a-f]{40}$/);
   const pin = review.uses.split('@').at(-1);
-  const root = new URL('../../', import.meta.url).pathname;
+  const root = fileURLToPath(new URL('../../', import.meta.url));
   const pinned = parse(execFileSync('git', ['show', `${pin}:.github/workflows/review.yml`], { cwd: root, encoding: 'utf8' }));
   const defined = pinned.on.workflow_call.inputs;
   for (const key of Object.keys(review.with)) {
