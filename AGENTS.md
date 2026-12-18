@@ -29,8 +29,9 @@ caller or fixture through to the result a maintainer would see. Use the
   secrets, changed defaults or renamed outputs that break existing workflows
   without a migration path. Compare the reusable workflow with the public
   examples, including callers that disable ticket retrieval.
-- Flag changes that turn one hosted review into multiple inference requests
-  or let preview invoke the model or update a comment. Preview may fetch
+- Check the hosted default of three sequential requests and the one-pass
+  override. Only synthesis may see earlier findings. Flag retries or changes
+  that let preview invoke the model or update a comment. Preview may fetch
   optional context. Check that expanded context still respects its own limits.
   Check that positive `max_output_tokens` values reach the provider unchanged
   and that zero or omitted values use the provider default. Neither prompt

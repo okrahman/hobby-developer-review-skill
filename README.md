@@ -37,18 +37,24 @@ Reserve the final 15% for reporting, including any material gaps. Quick uses the
 
 ### Automated GitHub Actions reviews
 
-The [shared workflow](.github/workflows/review.yml) classifies changed paths and patches locally, then asks the model for one static review of the supplied evidence. It reads existing CI results without executing project tests, delegating to additional reviewers or automatically retrying inference.
+The [shared workflow](.github/workflows/review.yml) defaults to **Deep review in three sequential model requests** and publishes one advisory comment. It never executes proposed code or retries inference.
 
-| Mode | Mode-specific diff allowance | Suggested visible tokens | Maximum inference requests |
+1. Review the selected evidence, requirements and caller behavior.
+2. Look independently for bugs and failure paths using the same evidence. This request cannot see the first response.
+3. Verify the two sets of candidate findings against the evidence, remove duplicates and return a final assessment. The host checks citations and computes the verdict.
+
+**Upgrade impact.** Existing callers adopting this revision can pay for three requests and send more related context in Deep mode. To keep single-pass reviews with automatic depth while following `@advisory-stable`, pin `@v2.3.0` before the tag advances. Then switch to the new revision and set both `review_turns: 1` and `review_mode: auto` in the same change. Older revisions do not accept `review_turns`. Mode and request count are independent.
+
+| Mode | Mode-specific diff allowance | Suggested visible tokens per pass | Maximum inference requests |
 |---|---|---:|---:|
-| Quick | Unlimited | 1,000 | 1 |
-| Risk | Unlimited | 2,000 | 1 |
-| Release | Unlimited | 4,000 | 1 |
-| Deep | Unlimited | 6,000 | 1 |
+| Quick | Unlimited | 1,000 | 3 |
+| Risk | Unlimited | 2,000 | 3 |
+| Release | Unlimited | 4,000 | 3 |
+| Deep | Unlimited | 6,000 | 3 |
 
-The host chooses a minimum mode from changed paths, patch content and caller preferences. During that same request the model can examine a newly discovered risk in greater depth. The host accepts a higher Risk or Release mode only with a valid changed-line citation and explanation. Deep requires an explicit request. Diff size never sets depth.
+With `auto` the host chooses a minimum mode from changed paths and patch content. A higher Risk or Release recommendation needs a valid changed-line citation and explanation. Diff size never sets depth.
 
-**Timing.** The model has 600 seconds by default. Analysis and publication jobs have separate 25-minute and three-minute deadlines. Provider deadlines can be shorter. Each eligible rerun can incur another charge.
+**Timing and failures.** All passes share a 600-second deadline by default. Analysis and publication jobs retain separate 25-minute and three-minute limits. Before each paid request, the reviewer checks that the PR is still open, ready and on the same head and base. A change or an unavailable freshness check stops the review without publishing. A model error stops the sequence. Partial reviews are never published. The usual incomplete diagnostic cannot replace a completed review of the same commits. Each eligible rerun can incur another charge.
 
 ## Keeping AI review costs under control
 
@@ -56,6 +62,8 @@ Start with [budget preview](#preview-without-inference) to see which changes fit
 
 | Workflow input | Default | What it controls |
 |---|---:|---|
+| `review_turns` | `3` | Three passes or a single pass (`1`) |
+| `review_mode` | `deep` | Minimum review depth or `auto` |
 | `allow_private_prose` | `true` | Publish finding explanations even when they may reveal Linear context to PR readers |
 | `expanded_context` | `true` | Include selected related source, test, documentation and workflow excerpts |
 | `adaptive_budgets` | `true` | Suggested response length |
@@ -64,7 +72,7 @@ Start with [budget preview](#preview-without-inference) to see which changes fit
 | `context_window_tokens` | `0` | Optional model capacity supplied by the caller |
 | `reserved_output_tokens` | `8192` | Response space within a declared context window |
 | `max_output_tokens` | `0` | A positive value requests a provider-enforced output cap |
-| `model_timeout_seconds` | `600` | Model request deadline, 1–1,200 seconds |
+| `model_timeout_seconds` | `600` | Shared model deadline, 1–1,200 seconds |
 | `budget_preview` | `false` | When enabled, skip inference and comment publication |
 
 ### Three caller configurations
@@ -108,6 +116,10 @@ Earlier releases applied mode-specific output ceilings. In v2.2.0, a missing or 
 The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` to other compatible endpoints. Confirm support for the selected model. A tight cap can truncate a response before the model finishes its JSON. A rejected or truncated request never triggers an uncapped retry.
 
 ### Understanding API costs
+
+Each request uses the same instructions and evidence prefix. Only the last message changes. The reviewer reserves up to 12,000 serialized bytes per candidate list, each at most 1/16 of a configured effective input budget in bytes. If that reserve prevents a usable patch from fitting, the reviewer fits the patch first and splits the remaining space equally between the two lists. It prioritizes Proven Critical and Proven High findings, then orders the rest by severity and confidence. It skips individual candidates that exceed the remaining space or the 1,500-character limit for any explanation, impact or fix. Dropped candidates and earlier material gaps prevent CLEAR.
+
+Input and output limits apply per request. Preview estimates all passes at the reserved input size. [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) and [OpenRouter](https://openrouter.ai/docs/guides/best-practices/prompt-caching) can reuse matching prefixes depending on model and routing. Cache hits are not guaranteed. Cache counts appear only when reported.
 
 Live reviews estimate standard USD costs from returned token counts. Preview projects uncached input and an illustrative response without calling the model. The [OpenAI Sol rates](https://developers.openai.com/api/docs/models/gpt-6.2-sol) verified December 14, 2026 are $2 input, $0.10 cached input, $2.50 for 30-minute cache writes and $10 output per million tokens. Above 272,000 input tokens, double input and cache rates and multiply output by 1.5 for the full request. Reasoning tokens already included in output count once.
 
