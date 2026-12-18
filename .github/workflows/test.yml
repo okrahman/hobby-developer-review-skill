@@ -7,7 +7,9 @@ on:
 permissions:
   contents: read
 jobs:
-  test:
+  run-tests:
+    # GitHub counts a skipped check as passing. Reserve "test" for actual CI.
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'tests deferred (draft)' || 'test' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -27,7 +29,7 @@ jobs:
         run: |
           bash -n scripts/sync-local.sh
           /usr/bin/python3 -m unittest discover -s tests -v -b
-      - name: Lint advisory and example workflows
+      - name: Lint review and example workflows
         shell: bash
         run: |
           lint_dir=$(mktemp -d)
@@ -39,6 +41,11 @@ jobs:
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$lint_dir" actionlint
           "$lint_dir/actionlint" .github/workflows/advisory-review.yml examples/*.yml
+          # actionlint 1.7.12 predates these GitHub Actions features.
+          "$lint_dir/actionlint" \
+            -ignore 'property "workflow_(repository|sha)" is not defined' \
+            -ignore 'unexpected key "queue" for "concurrency" section' \
+            .github/workflows/test.yml .github/workflows/review.yml
       - name: Test advisory workflow gates
         working-directory: tests/workflow
         run: |

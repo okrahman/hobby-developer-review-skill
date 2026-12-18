@@ -2,36 +2,24 @@ name: Advisory PR review
 
 on:
   pull_request:
-    # Ready and closed events only cancel superseded draft reviews.
-    types: [opened, reopened, synchronize, converted_to_draft, ready_for_review, closed]
+    types: [opened, reopened, synchronize, converted_to_draft]
 
 permissions: {}
 concurrency:
-  # Start events join a per-head group, so a late-delivered older synchronize
-  # can never cancel the current head's review (it fails its live head check
-  # instead; superseded in-flight work cannot post). Ready and closed events
-  # join the group of the head they carry, so marking ready or closing still
-  # cancels that head's in-flight review from any actor; the actor allowlist
-  # still gates every job that can start a review. Rejected starts and reruns
-  # stay in run-specific groups.
+  # Coalesce eligible starts for the same head. Live checks handle superseded
+  # heads, readiness and closure without canceling a later draft review.
   group: >-
     advisory-${{ github.run_attempt == '1' &&
-      (github.event.action == 'closed' ||
-       (github.repository == 'okrahman/hobby-developer-review-skill' &&
-        github.event.action == 'ready_for_review' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.base.repo.full_name == github.repository &&
-        github.event.pull_request.base.ref == 'main') ||
-       (github.repository == 'okrahman/hobby-developer-review-skill' &&
-        (github.event.action == 'opened' || github.event.action == 'reopened' ||
-         github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
-        github.event.pull_request.draft &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.base.repo.full_name == github.repository &&
-        github.event.pull_request.base.ref == 'main' &&
-        (github.event.pull_request.user.login == 'okrahman' || github.event.pull_request.user.login == 'openbotgit[bot]') &&
-        (github.actor == 'okrahman' || github.actor == 'openbotgit[bot]') &&
-        (github.triggering_actor == 'okrahman' || github.triggering_actor == 'openbotgit[bot]'))) &&
+      github.repository == 'okrahman/hobby-developer-review-skill' &&
+      (github.event.action == 'opened' || github.event.action == 'reopened' ||
+       github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
+      github.event.pull_request.state == 'open' && github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      (github.event.pull_request.user.login == 'okrahman' || github.event.pull_request.user.login == 'openbotgit[bot]') &&
+      (github.actor == 'okrahman' || github.actor == 'openbotgit[bot]') &&
+      (github.triggering_actor == 'okrahman' || github.triggering_actor == 'openbotgit[bot]') &&
       format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
       format('run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: true
@@ -71,12 +59,32 @@ jobs:
         run: |
           set -euo pipefail
           [[ $PR_NUMBER =~ ^[1-9][0-9]*$ && $HEAD_SHA =~ ^[a-f0-9]{40}$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -e \
+          if ! pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" 2>/dev/null); then
+            echo "::error::Could not read the live pull request from GitHub."
+            exit 1
+          fi
+          if ! eligible=$(jq --slurp --raw-output \
             --argjson number "$PR_NUMBER" --arg repo "$GITHUB_REPOSITORY" --arg head "$HEAD_SHA" '
+            if length != 1 then error("expected one pull request") else .[0] end |
+            if (.number | type) == "number"
+               and (.state == "open" or .state == "closed") and (.draft | type) == "boolean"
+               and (.base.ref | type) == "string" and (.base.repo.full_name | type) == "string"
+               and (.head.sha | test("^[a-f0-9]{40}$")) and (.head | has("repo"))
+               and (.head.repo == null or (.head.repo.full_name | type) == "string")
+            then
               .number == $number and .state == "open" and .draft == true
               and .base.ref == "main" and .base.repo.full_name == $repo
               and .head.repo.full_name == $repo and .head.sha == $head
-            ' > /dev/null
+            else error("invalid pull request fields") end
+            ' <<< "$pr_json" 2>/dev/null); then
+            echo "::error::GitHub returned an invalid pull request response."
+            exit 1
+          fi
+          if [[ "$eligible" != true ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Review skipped because the live pull request is no longer eligible or its head changed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [[ "$HAS_OPENAI" != true ]]; then
             echo "::warning::OPENAI_API_KEY missing. Skipping review."
             echo "Review skipped because OPENAI_API_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
@@ -110,7 +118,7 @@ jobs:
       checks: read
       issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@90bacfdc45c0c3235f725b5bc0f106ff8f7eab89
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@c731aa2ae7c49dde7cd36f5226f20b4ffc74cb33
     with:
       api_base_url: https://api.openai.com/v1
       model: gpt-6.2-sol

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -35,6 +35,7 @@ function githubContext({
   baseRef = 'main',
   state = 'open',
   headSha = 'a'.repeat(40),
+  runId = '501',
   runAttempt = '1',
   draft = false,
   author = maintainer,
@@ -44,7 +45,7 @@ function githubContext({
   return {
     repository: repo,
     run_attempt: runAttempt,
-    run_id: '501',
+    run_id: runId,
     actor,
     triggering_actor: triggeringActor,
     event: {
@@ -61,7 +62,10 @@ function githubContext({
   };
 }
 
-function runPreflight(secrets) {
+function runPreflight(secrets, {
+  response = JSON.stringify(githubContext({ draft: true }).event.pull_request),
+  apiStatus = 0,
+} = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'advisory-preflight-'));
   try {
     const output = join(directory, 'output');
@@ -76,16 +80,25 @@ function runPreflight(secrets) {
     const bin = join(directory, 'bin');
     const ghStub = join(bin, 'gh');
     mkdirSync(bin, { recursive: true });
-    writeFileSync(ghStub, "#!/bin/sh\ncat <<'JSON'\n" + JSON.stringify({number:7,state:'open',draft:true,base:{ref:'main',repo:{full_name:repository}},head:{sha:'a'.repeat(40),repo:{full_name:repository}}}) + "\nJSON\n", { mode: 0o755 });
-    execFileSync('bash', ['--noprofile', '--norc', '-e', '-c', step.run], {
+    writeFileSync(ghStub, [
+      '#!/bin/sh',
+      "printf '%s\\n' \"$FIXTURE_RESPONSE\"",
+      "printf '%s\\n' 'fixture API detail' >&2",
+      'exit "$FIXTURE_STATUS"',
+    ].join('\n'), { mode: 0o755 });
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-e', '-c', step.run], {
+      encoding: 'utf8',
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         GITHUB_REPOSITORY: repository,
         ...flags,
         GITHUB_OUTPUT: output,
         GITHUB_STEP_SUMMARY: summary,
+        FIXTURE_RESPONSE: response,
+        FIXTURE_STATUS: String(apiStatus),
       },
     });
+    assert.equal(result.error, undefined);
 
     const stepOutputs = Object.fromEntries(
       readFileSync(output, 'utf8').split('\n').filter(Boolean).map(line => line.split('=')),
@@ -95,7 +108,7 @@ function runPreflight(secrets) {
         key, evaluate(source, { steps: { keys: { outputs: stepOutputs } }, github: githubContext({ draft: true }) }),
       ]),
     );
-    return { stepOutputs, outputs, summary: readFileSync(summary, 'utf8') };
+    return { stepOutputs, outputs, summary: readFileSync(summary, 'utf8'), result };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -126,61 +139,51 @@ test('preflight rejects non-drafts, forks and untrusted actors independently', (
     'untrusted original actor': { draft: true, actor: outsider, triggeringActor: maintainer },
     'untrusted rerun actor': { draft: true, triggeringActor: outsider },
     'rerun attempt 2': { draft: true, runAttempt: '2' },
+    'closed draft synchronize': { draft: true, state: 'closed', action: 'synchronize' },
   };
   for (const [name, options] of Object.entries(scenarios)) {
     const github = githubContext({ action: 'opened', ...options });
     assert.equal(evaluate(preflight.if, { github }), 'false', name);
-    if (!['ready', 'closed'].includes(name)) {
-      assert.equal(groupKey(workflow.concurrency.group, github),
-        `advisory-run-501-${github.run_attempt}`, name);
-    }
+    assert.equal(groupKey(workflow.concurrency.group, github),
+      `advisory-run-501-${github.run_attempt}`, name);
   }
 });
 
-test('pushes, draft conversions, readiness and closure cancel without starting another review', () => {
-  const cancellationEvents = ['synchronize', 'converted_to_draft', 'closed'];
+test('late ready and close events cannot cancel a new draft review on the same head', () => {
   assert.deepEqual(
     [...workflow.on.pull_request.types].sort(),
-    ['opened', 'reopened', 'ready_for_review', ...cancellationEvents].sort(),
+    ['opened', 'reopened', 'synchronize', 'converted_to_draft'].sort(),
   );
   assert.equal(workflow.concurrency['cancel-in-progress'], true);
-  for (const action of ['synchronize', 'converted_to_draft']) {
-    const github = githubContext({action, actor: outsider, triggeringActor: outsider, draft: true});
-    assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-run-501-1',
-      `${action} by a non-allowlisted actor cannot cancel an in-flight review`);
-    assert.equal(evaluate(preflight.if, { github }), 'false', action);
+  for (const [stop, start] of [
+    [{ action: 'ready_for_review' }, 'converted_to_draft'],
+    [{ action: 'closed', state: 'closed', draft: true }, 'reopened'],
+  ]) {
+    const late = githubContext(stop);
+    const current = githubContext({ action: start, draft: true, runId: '502' });
+    assert.equal(evaluate(preflight.if, { github: late }), 'false');
+    assert.equal(evaluate(preflight.if, { github: current }), 'true');
+    assert.equal(groupKey(workflow.concurrency.group, late), 'advisory-run-501-1');
+    assert.equal(groupKey(workflow.concurrency.group, current), `advisory-pr-7-${'a'.repeat(40)}`);
+    const lateDirect = runContext('direct', late);
+    const currentDirect = runContext('direct', current);
+    assert.equal(groupKey(pinned.concurrency.group, lateDirect, draftInputs),
+      `hobby-review-${repository}-run-501-1`);
+    assert.notEqual(groupKey(pinned.concurrency.group, lateDirect, draftInputs),
+      groupKey(pinned.concurrency.group, currentDirect, draftInputs));
+    assert.equal(evaluate(pinned.jobs.analyze.if, { github: lateDirect, inputs: draftInputs }), 'false');
   }
-  const closed = githubContext({action: 'closed', state: 'closed', actor: outsider, triggeringActor: outsider, draft: true});
-  assert.equal(groupKey(workflow.concurrency.group, closed), `advisory-pr-7-${'a'.repeat(40)}`);
-  assert.equal(evaluate(preflight.if, { github: closed }), 'false', 'closed starts no review');
-  const ready = githubContext({action: 'ready_for_review', actor: maintainer, draft: false});
-  assert.equal(groupKey(workflow.concurrency.group, ready), `advisory-pr-7-${'a'.repeat(40)}`);
-  assert.equal(evaluate(preflight.if, { github: ready }), 'false', 'ready starts no review');
-  const readyOutsider = githubContext({action: 'ready_for_review', actor: outsider, triggeringActor: outsider, draft: false});
-  assert.equal(groupKey(workflow.concurrency.group, readyOutsider), `advisory-pr-7-${'a'.repeat(40)}`,
-    'a non-allowlisted collaborator marking ready still cancels the current head review');
-  assert.equal(evaluate(preflight.if, { github: readyOutsider }), 'false',
-    'ready starts no review for a non-allowlisted actor');
-  const readyFork = githubContext({action: 'ready_for_review', actor: outsider, triggeringActor: outsider, draft: false, headRepo: 'another-owner/hobby-developer-review-skill'});
-  assert.equal(groupKey(workflow.concurrency.group, readyFork), 'advisory-run-501-1',
-    'ready for an unrelated fork PR stays out of the cancellation group');
-  const older = githubContext({action: 'synchronize', actor: maintainer, draft: true, headSha: 'b'.repeat(40)});
-  const newer = githubContext({action: 'synchronize', actor: maintainer, draft: true, headSha: 'a'.repeat(40)});
-  assert.notEqual(groupKey(workflow.concurrency.group, older), groupKey(workflow.concurrency.group, newer),
-    'a late older synchronize cannot cancel the newer head review');
-  assert.equal(groupKey(workflow.concurrency.group, newer),
-    groupKey(workflow.concurrency.group, githubContext({action: 'synchronize', actor: maintainer, draft: true})),
-    'duplicate delivery for the same head shares its group');
 });
 
 test('preflight outputs gate review and optional Linear context for all secret combinations', () => {
   assert.equal(review.needs, 'preflight');
   for (const openai of [false, true]) {
     for (const linear of [false, true]) {
-      const { stepOutputs, outputs, summary } = runPreflight({
+      const { stepOutputs, outputs, summary, result } = runPreflight({
         OPENAI_API_KEY: openai ? 'openai-fixture' : '',
         LINEAR_API_KEY: linear ? 'linear-fixture' : '',
       });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
       assert.deepEqual(stepOutputs, openai ? { enabled: 'true', linear: String(linear) } : {});
       assert.equal(summary.includes('OPENAI_API_KEY is missing'), !openai);
       assert.equal(summary.includes('LINEAR_API_KEY is missing'), openai && !linear);
@@ -189,6 +192,39 @@ test('preflight outputs gate review and optional Linear context for all secret c
       assert.equal(evaluate(review.if, { needs, github: githubContext({ draft: true }) }), String(openai));
       assert.equal(evaluate(review.with.linear_enabled, { needs }), String(openai && linear));
     }
+  }
+});
+
+test('preflight distinguishes valid skips from API or response errors', () => {
+  const secrets = { OPENAI_API_KEY: 'openai-fixture' };
+  for (const options of [
+    { headSha: 'b'.repeat(40) },
+    { draft: false },
+    { state: 'closed' },
+    { baseRef: 'other' },
+    { headRepo: 'fork/project' },
+  ]) {
+    const pr = githubContext({ draft: true, ...options }).event.pull_request;
+    const { stepOutputs, outputs, summary, result } = runPreflight(secrets, { response: JSON.stringify(pr) });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(stepOutputs, { enabled: 'false' });
+    assert.match(summary, /Review skipped/);
+    assert.equal(evaluate(review.if, {
+      github: githubContext({ draft: true }), needs: { preflight: { outputs } },
+    }), 'false');
+  }
+  for (const [response, apiStatus, message] of [
+    ['fixture API detail', 1, /Could not read the live pull request/],
+    ['malformed fixture API detail', 0, /invalid pull request response/],
+    ['{"draft":false}', 0, /invalid pull request response/],
+    ['', 0, /invalid pull request response/],
+  ]) {
+    const { stepOutputs, summary, result } = runPreflight(secrets, { response, apiStatus });
+    assert.equal(result.status, 1);
+    assert.deepEqual(stepOutputs, {});
+    assert.equal(summary, '');
+    assert.match(result.stdout, message);
+    assert.doesNotMatch(result.stdout + result.stderr, /fixture API detail/);
   }
 });
 
@@ -233,13 +269,19 @@ test('manual review accepts only the full ref of the default branch', () => {
   }
 });
 
-function groupKey(group, github) {
+function groupKey(group, github, inputs = {}) {
   return group.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, expression) =>
-    evaluate(expression, { github, inputs: {} }));
+    evaluate(expression, { github, inputs }));
 }
 
 const loadWorkflow = path => parse(readFileSync(new URL('../../' + path, import.meta.url), 'utf8'));
 const shared = loadWorkflow('.github/workflows/review.yml');
+const pin = review.uses.split('@').at(-1);
+assert.match(pin, /^[0-9a-f]{40}$/);
+const pinned = parse(execFileSync('git', ['show', `${pin}:.github/workflows/review.yml`], {
+  cwd: fileURLToPath(new URL('../../', import.meta.url)), encoding: 'utf8',
+}));
+const draftInputs = { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', budget_preview: false };
 const callers = ['pr-review', 'pr-review-linear', 'pr-review-github', 'pr-review-restricted']
   .map(name => [name, loadWorkflow(`examples/${name}.yml`)]);
 function runContext(name, overrides = {}) {
@@ -331,18 +373,76 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
 });
 
 test('repository caller pins the immutable shared revision and passes only defined inputs', () => {
-  assert.match(review.uses, /@[0-9a-f]{40}$/);
-  const pin = review.uses.split('@').at(-1);
-  const root = fileURLToPath(new URL('../../', import.meta.url));
-  const pinned = parse(execFileSync('git', ['show', `${pin}:.github/workflows/review.yml`], { cwd: root, encoding: 'utf8' }));
+  assert.equal(review.uses, `${repository}/.github/workflows/review.yml@${pin}`);
   const defined = pinned.on.workflow_call.inputs;
   for (const key of Object.keys(review.with)) {
     assert.ok(key in defined, `${key} is not defined by the pinned shared workflow at ${pin}`);
   }
-  const pinnedAnalyzeIf = String(pinned.jobs.analyze.if);
-  assert.ok(pinnedAnalyzeIf.includes('inputs.draft_advisory_enabled'), 'pinned workflow must implement the draft opt-in');
-  assert.ok((pinnedAnalyzeIf.match(/!inputs\.draft_advisory_enabled/g) || []).length >= 2,
-    'pinned workflow must keep legacy ready and manual branches behind draft mode off');
+  for (const job of [pinned.jobs.analyze, pinned.jobs.publish]) {
+    const checkoutIndex = job.steps.findIndex(step => step.uses?.startsWith('actions/checkout@'));
+    const checkout = job.steps[checkoutIndex];
+    assert.equal(checkout.with.repository, '${{ job.workflow_repository }}');
+    assert.equal(checkout.with.ref, '${{ job.workflow_sha }}');
+    assert.equal(checkout.with['persist-credentials'], false);
+    const verification = job.steps[checkoutIndex + 1];
+    assert.equal(verification.env.REVISION, '${{ job.workflow_sha }}');
+    assert.equal(verification.run, 'test "$(git rev-parse HEAD)" = "$REVISION"');
+  }
+});
+
+test('out-of-order draft starts are head-scoped in the caller and pinned reviewer', () => {
+  const older = githubContext({ action: 'synchronize', draft: true, headSha: 'b'.repeat(40) });
+  const newer = githubContext({ action: 'synchronize', draft: true, runId: '502' });
+  for (const [group, context] of [
+    [workflow.concurrency.group, github => github],
+    [pinned.concurrency.group, github => runContext('advisory-review', github)],
+  ]) {
+    const key = github => groupKey(group, context(github), draftInputs);
+    assert.notEqual(key(older), key(newer));
+    assert.equal(key(newer), key({ ...newer, run_id: '503' }));
+  }
+  for (const options of [{ headRepo: 'fork/project' }, { baseRef: 'other' }, { runAttempt: '2' }]) {
+    const github = runContext('direct', githubContext({ draft: true, ...options }));
+    assert.equal(evaluate(pinned.jobs.analyze.if, { github, inputs: draftInputs }), 'false');
+    assert.equal(groupKey(pinned.concurrency.group, github, draftInputs),
+      `hobby-review-${repository}-run-501-${github.run_attempt}`);
+  }
+});
+
+test('the pinned publisher rejects draft retries with retained analysis', () => {
+  const needs = { analyze: { outputs: { comment: 'retained output' } } };
+  const github = runContext('direct', githubContext({ draft: true }));
+  const publish = (ctx, inputs, outputs = needs) =>
+    evaluate(pinned.jobs.publish.if, { github: ctx, inputs, needs: outputs });
+  assert.equal(publish(github, draftInputs), 'true');
+  assert.equal(publish({ ...github, run_attempt: '2' }, draftInputs), 'false');
+  assert.equal(publish(github, { ...draftInputs, budget_preview: true }), 'false');
+  assert.equal(publish(github, draftInputs, { analyze: { outputs: { comment: '' } } }), 'false');
+  for (const ctx of [
+    runContext('direct', githubContext({ action: 'ready_for_review', runAttempt: '2' })),
+    runContext('direct', { event_name: 'workflow_dispatch', run_attempt: '2', ref: 'refs/heads/main',
+      event: { repository: { default_branch: 'main' }, pull_request: {} } }),
+  ]) {
+    const inputs = { budget_preview: false, pr_number: 7 };
+    assert.equal(evaluate(pinned.jobs.analyze.if, { github: ctx, inputs }), 'true');
+    assert.equal(publish(ctx, inputs), 'true');
+  }
+});
+
+test('only running CI jobs are named test', () => {
+  const ci = loadWorkflow('.github/workflows/test.yml');
+  const job = ci.jobs['run-tests'];
+  assert.equal(ci.jobs.test, undefined);
+  assert.ok(ci.on.pull_request.types.includes('ready_for_review'));
+  assert.deepEqual(ci.on.push.branches, ['main']);
+  for (const [github, runs, name] of [
+    [runContext('test', githubContext({ draft: true })), 'false', 'tests deferred (draft)'],
+    [runContext('test', githubContext({ action: 'ready_for_review' })), 'true', 'test'],
+    [runContext('test', { event_name: 'push', event: {} }), 'true', 'test'],
+  ]) {
+    assert.equal(evaluate(job.if, { github }), runs);
+    assert.equal(evaluate(job.name, { github }), name);
+  }
 });
 
 test('repository caller enables expanded evidence within its input budget', () => {
