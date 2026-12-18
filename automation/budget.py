@@ -47,10 +47,10 @@ class InputBudget:
             limit = min(limit or self.window, self.window - self.reserve)
         return limit * 9 // 10
 
-    def fit(self, budget, prompt, extra, checks, supplement, reselect):
-        # Count both message contents, including JSON escaping inside user evidence.
+    def fit(self, budget, prompt, extra, checks, supplement, reselect, *, suffix_bytes=0):
+        # Count message contents and reserve the largest turn suffix, including JSON escaping inside user evidence.
         # The 10% margin covers framing and estimation error on a best-effort basis.
-        instruction_size = len(prompt.encode())
+        instruction_size = len(prompt.encode()) + suffix_bytes
         limit = self.effective * 3
 
         def payload(patches):
@@ -146,6 +146,8 @@ class InputBudget:
                 raise ReviewFailure("INPUT_BUDGET_TOO_SMALL: no usable excerpt fits")
         budget.estimated = (size(data) + 2) // 3
         budget.tokens = f"Estimated input tokens: {budget.estimated:,}"
+        if suffix_bytes:
+            budget.tokens += " per request including synthesis reserve"
         if bounded:
             budget.tokens += f" · Configured: {self.maximum:,} · Effective: {self.effective:,}"
         if self.window:

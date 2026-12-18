@@ -27,12 +27,12 @@ def lookup(config):
     return REGISTRY.get((config.get("API_BASE_URL", "").rstrip("/"), config.get("MODEL")))
 
 
-def preview(model, inputs, outputs, summary):
+def preview(model, inputs, outputs, summary, turns=1):
     if not model:
         summary("- Projected cost unavailable")
         return
     summary(
-        f"- Projected input: ${model.estimate(inputs, 0):.4f} · Illustrative output: ${model.estimate(inputs, outputs) - model.estimate(inputs, 0):.4f} · Projected review: ${model.estimate(inputs, outputs):.4f} (uncached standard rates, verified {model.verified})"
+        f"- Projected input per request: ${model.estimate(inputs, 0):.4f} · Illustrative output: ${model.estimate(inputs, outputs) - model.estimate(inputs, 0):.4f} · Projected review ({turns} requests): ${turns * model.estimate(inputs, outputs):.4f} (uncached standard rates, verified {model.verified})"
     )
 
 
@@ -70,4 +70,7 @@ def usage_report(config, usage, summary):
         if model
         else unavailable
     )
-    return f"Input tokens: {inputs:,} · Cached: {cached:,} · Cache writes: {writes:,} · Output tokens: {outputs:,} · {cost}"
+    cache = f" · Cached: {cached:,}" if "cached_tokens" in details else ""
+    if "cache_write_tokens" in details:
+        cache += f" · Cache writes: {writes:,}"
+    return f"Input tokens: {inputs:,}{cache} · Output tokens: {outputs:,} · {cost}"
