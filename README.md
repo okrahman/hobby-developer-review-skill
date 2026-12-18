@@ -200,6 +200,8 @@ To opt in, pin a revision that supports `draft_advisory_enabled: true` and allow
 
 With draft mode enabled, only first attempts for eligible drafts can analyze or publish. Draft reviews omit CI status. The reviewer checks live draft state and both commit SHAs before inference and checks them again before publication. Keep ready PR reviews and manual dispatch on callers with draft mode off. If a required CI check is deferred for drafts, reserve its name for runs that execute the tests.
 
+This repository defers CI for events received while a PR is a draft. A test run already scheduled by a ready event may finish if the PR moves back to draft.
+
 ### Stable advisory releases
 
 The `@advisory-stable` tag moves to the latest published GitHub Release, excluding drafts and prereleases. Callers that use it adopt those releases automatically. To operate the [tag updater](.github/workflows/advisory-stable-release.yml), install a dedicated GitHub App on this repository with **Contents** and **Workflows** write permissions. Set the `ADVISORY_STABLE_APP_ID` Actions variable and the `ADVISORY_STABLE_APP_PRIVATE_KEY` Actions secret here. The consuming repositories only need their usual review credentials.

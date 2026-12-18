@@ -8,7 +8,8 @@ permissions:
   contents: read
 jobs:
   run-tests:
-    # GitHub counts a skipped check as passing. Reserve "test" for actual CI.
+    # Reserve "test" for actual CI. GitHub can display this expression literally
+    # on skipped jobs, which still keeps them out of the required "test" context.
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'tests deferred (draft)' || 'test' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
