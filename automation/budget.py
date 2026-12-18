@@ -47,11 +47,15 @@ class InputBudget:
             limit = min(limit or self.window, self.window - self.reserve)
         return limit * 9 // 10
 
-    def fit(self, budget, prompt, extra, checks, supplement, reselect):
-        # Count both message contents, including JSON escaping inside user evidence.
+    def fit(self, budget, prompt, extra, checks, supplement, reselect, *, synthesis_bytes=0):
         # The 10% margin covers framing and estimation error on a best-effort basis.
-        instruction_size = len(prompt.encode())
+        instruction_size = len(prompt.encode()) + synthesis_bytes
         limit = self.effective * 3
+        bounded = bool(self.maximum or self.window)
+        capacity = 0
+        if synthesis_bytes:
+            # Each independent pass gets the same allowance for serialized findings.
+            capacity = min(12_000, limit // 16) if bounded else 12_000
 
         def payload(patches):
             return evidence(budget.mode, patches, extra, checks)
@@ -60,12 +64,10 @@ class InputBudget:
             return instruction_size + len(data.encode())
 
         reduced = False
-        bounded = bool(self.maximum or self.window)
         data = payload(budget.patches)
-        if bounded and size(data) > limit:
+        if bounded and size(data) + 2 * capacity > limit:
             reduced = True
-            # Select the diff once against the bare envelope. Then pack whole
-            # optional items into the actual space left by those hunks.
+            # Fit the diff before packing optional items into the remaining space.
             candidates = extra.copy()
             extra.clear()
             sampled = checks
@@ -75,12 +77,18 @@ class InputBudget:
                 raise ReviewFailure(
                     "INPUT_BUDGET_TOO_SMALL: increase max_input_tokens or context window"
                 )
-            if size(payload(budget.patches)) > limit:
+            available = limit - bare - 2 * capacity
+            if available > 0 and size(payload(budget.patches)) - bare > available:
+                budget = reselect(available)
+            if capacity and (available <= 0 or not budget.patches):
+                # Reclaim the reserve before giving up on the diff. Split the
+                # bytes left after fitting a usable patch between both passes.
                 budget = reselect(limit - bare)
+                capacity = (limit - size(payload(budget.patches))) // 2
             patch_cost = size(payload(budget.patches)) - bare
 
             def fits():
-                return size(payload([])) + patch_cost <= limit
+                return size(payload([])) + patch_cost + 2 * capacity <= limit
 
             def try_item(key, value):
                 extra[key] = value
@@ -142,10 +150,12 @@ class InputBudget:
                             del ticket["description"]
                             supplement.notes.add("Ticket descriptions reduced for input budget")
             data = payload(budget.patches)
-            if not budget.patches or size(data) > limit:
+            if not budget.patches or size(data) + 2 * capacity > limit:
                 raise ReviewFailure("INPUT_BUDGET_TOO_SMALL: no usable excerpt fits")
-        budget.estimated = (size(data) + 2) // 3
+        budget.estimated = (size(data) + 2 * capacity + 2) // 3
         budget.tokens = f"Estimated input tokens: {budget.estimated:,}"
+        if synthesis_bytes:
+            budget.tokens += " per request including synthesis reserve"
         if bounded:
             budget.tokens += f" · Configured: {self.maximum:,} · Effective: {self.effective:,}"
         if self.window:
@@ -156,4 +166,4 @@ class InputBudget:
             budget.tokens += " · Optional context reduced for input budget"
         if budget.ci_omitted:
             budget.tokens += " · CI reported separately"
-        return budget, data
+        return budget, data, capacity

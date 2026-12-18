@@ -28,6 +28,8 @@ CONFIG = dict(
     PR_NUMBER="7",
     API_BASE_URL="https://example.com/api/v1",
     MODEL="demo",
+    # Exercise the legacy single-request contract separately from the new defaults.
+    REVIEW_TURNS="1",
     REVIEW_MODE="auto",
     REVIEW_API_KEY="fake",
     MAX_DIFF_CHARS="150000",

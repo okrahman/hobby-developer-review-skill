@@ -15,7 +15,11 @@ on:
         default: https://openrouter.ai/api/v1
       review_mode:
         type: string
-        default: auto
+        default: deep
+      review_turns:
+        description: Three passes with independent review and synthesis, or 1 for a single pass
+        type: number
+        default: 3
       github_issues_enabled:
         description: Include linked same-repository GitHub issues
         type: boolean
@@ -65,7 +69,7 @@ on:
         type: number
         default: 0
       model_timeout_seconds:
-        description: Inference deadline in seconds (1–1200)
+        description: Shared inference deadline in seconds (1–1200)
         type: number
         default: 600
       max_output_tokens:
@@ -135,6 +139,7 @@ jobs:
           EXPANDED_CONTEXT: ${{ inputs.expanded_context }}
           MODEL: ${{ inputs.model }}
           API_BASE_URL: ${{ inputs.api_base_url }}
+          REVIEW_TURNS: ${{ inputs.review_turns }}
           REVIEW_MODE: ${{ inputs.review_mode }}
           ADAPTIVE_BUDGETS: ${{ inputs.adaptive_budgets }}
           BUDGET_PREVIEW: ${{ inputs.budget_preview }}

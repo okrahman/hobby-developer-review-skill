@@ -132,4 +132,4 @@ class InstallationTests(unittest.TestCase):
                 readme,
             )
             tokens = TARGETS[mode]
-            self.assertIn(f"| {mode.title()} | Unlimited | {tokens:,} | 1 |", readme)
+            self.assertIn(f"| {mode.title()} | Unlimited | {tokens:,} | 3 |", readme)
