@@ -99,12 +99,26 @@ def pages(get, path, limit):
             return
 
 
-def eligible(pr, repo):
+def eligible(pr, repo, allow_draft=False, expected_base_ref=""):
+    if pr["state"] != "open":
+        return False
+    if allow_draft:
+        if not pr["draft"]:
+            return False
+        if expected_base_ref and pr["base"].get("ref") != expected_base_ref:
+            return False
+    elif pr["draft"]:
+        return False
     return (
-        pr["state"] == "open"
-        and not pr["draft"]
-        and (pr["head"].get("repo") or {}).get("full_name") == repo
+        (pr["head"].get("repo") or {}).get("full_name") == repo
         and pr["base"]["repo"]["full_name"] == repo
+    )
+
+
+def draft_mode(config):
+    return (
+        config.get("DRAFT_ADVISORY_ENABLED") == "true",
+        config.get("DRAFT_ADVISORY_EXPECTED_BASE_REF", ""),
     )
 
 
@@ -644,8 +658,8 @@ def summary(line):
 def run_review(get, config):
     number = int(config["PR_NUMBER"])
     pr = get(f"/pulls/{number}")
-    if not eligible(pr, config["GITHUB_REPOSITORY"]):
-        summary("Skipped a draft, closed or external pull request.")
+    if not eligible(pr, config["GITHUB_REPOSITORY"], *draft_mode(config)):
+        summary("Skipped an ineligible pull request.")
         return
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     if config.get("EVENT_HEAD") and head != config["EVENT_HEAD"]:
@@ -677,7 +691,7 @@ def publish(api, config):
     pr = api(f"/pulls/{number}")
     head, base = config["HEAD_SHA"], config["BASE_SHA"]
     if (
-        not eligible(pr, config["GITHUB_REPOSITORY"])
+        not eligible(pr, config["GITHUB_REPOSITORY"], *draft_mode(config))
         or pr["head"]["sha"] != head
         or pr["base"]["sha"] != base
     ):

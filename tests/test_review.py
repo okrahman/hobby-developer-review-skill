@@ -267,6 +267,19 @@ class ReviewTests(unittest.TestCase):
         fork["head"]["repo"]["full_name"] = "external/project"
         for pr in [fork, dict(PR, draft=True), dict(PR, state="closed")]:
             self.assertFalse(review.eligible(pr, REPO))
+
+    def test_draft_advisory_gates(self):
+        draft = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        self.assertTrue(review.eligible(draft, REPO, allow_draft=True, expected_base_ref="main"))
+        self.assertTrue(review.eligible(draft, REPO, allow_draft=True))
+        self.assertFalse(review.eligible(PR, REPO, allow_draft=True, expected_base_ref="main"))
+        self.assertFalse(
+            review.eligible(draft, REPO, allow_draft=True, expected_base_ref="master")
+        )
+        self.assertFalse(review.eligible(dict(draft, state="closed"), REPO, allow_draft=True))
+        fork = copy.deepcopy(draft)
+        fork["base"]["repo"]["full_name"] = "external/project"
+        self.assertFalse(review.eligible(fork, REPO, allow_draft=True))
         with patch("automation.review.analyze") as run:
             review.run_review(get, dict(CONFIG, EVENT_HEAD="old"))
             run.assert_not_called()

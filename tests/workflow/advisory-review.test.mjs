@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -30,6 +30,9 @@ function githubContext({
   action = 'opened',
   repo = repository,
   headRepo = repo,
+  baseRepo = repo,
+  baseRef = 'main',
+  state = 'open',
   draft = false,
   author = maintainer,
   actor = maintainer,
@@ -46,7 +49,9 @@ function githubContext({
       pull_request: {
         number: 7,
         draft,
-        head: { repo: { full_name: headRepo } },
+        state,
+        base: { ref: baseRef, repo: { full_name: baseRepo } },
+        head: { sha: 'a'.repeat(40), repo: { full_name: headRepo } },
         user: { login: author },
       },
     },
@@ -62,12 +67,17 @@ function runPreflight(secrets) {
     writeFileSync(summary, '');
     const step = preflight.steps.find(({ id }) => id === 'keys');
     const flags = Object.fromEntries(
-      Object.entries(step.env).map(([key, source]) => [key, evaluate(source, { secrets })]),
+      Object.entries(step.env).map(([key, source]) => [key, evaluate(source, { secrets, github: { token: 'fixture-token', ...githubContext({ draft: true }) } })]),
     );
 
+    const bin = join(directory, 'bin');
+    const ghStub = join(bin, 'gh');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(ghStub, "#!/bin/sh\ncat <<'JSON'\n" + JSON.stringify({number:7,state:'open',draft:true,base:{ref:'main',repo:{full_name:repository}},head:{sha:'a'.repeat(40),repo:{full_name:repository}}}) + "\nJSON\n", { mode: 0o755 });
     execFileSync('bash', ['--noprofile', '--norc', '-e', '-c', step.run], {
       env: {
-        PATH: process.env.PATH,
+        PATH: `${bin}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: repository,
         ...flags,
         GITHUB_OUTPUT: output,
         GITHUB_STEP_SUMMARY: summary,
@@ -79,7 +89,7 @@ function runPreflight(secrets) {
     );
     const outputs = Object.fromEntries(
       Object.entries(preflight.outputs).map(([key, source]) => [
-        key, evaluate(source, { steps: { keys: { outputs: stepOutputs } } }),
+        key, evaluate(source, { steps: { keys: { outputs: stepOutputs } }, github: githubContext({ draft: true }) }),
       ]),
     );
     return { stepOutputs, outputs, summary: readFileSync(summary, 'utf8') };
@@ -88,10 +98,10 @@ function runPreflight(secrets) {
   }
 }
 
-test('eligible events admit both trusted accounts', () => {
-  for (const action of ['opened', 'ready_for_review']) {
+test('eligible draft events admit both trusted accounts', () => {
+  for (const action of ['opened', 'reopened', 'synchronize', 'converted_to_draft']) {
     for (const actor of [maintainer, bot]) {
-      const github = githubContext({ action, author: actor, actor });
+      const github = githubContext({ action, author: actor, actor, draft: true });
       assert.equal(evaluate(preflight.if, { github }), 'true', [action, actor].join(' '));
       assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-pr-7');
       assert.equal(groupKey(workflow.concurrency.group, {...github, run_attempt: '2'}),
@@ -100,35 +110,45 @@ test('eligible events admit both trusted accounts', () => {
   }
 });
 
-test('preflight rejects drafts, forks and untrusted actors independently', () => {
+test('preflight rejects non-drafts, forks and untrusted actors independently', () => {
   const scenarios = {
-    draft: { draft: true },
-    fork: { headRepo: 'another-owner/hobby-developer-review-skill' },
-    'other repository': { repo: 'another-owner/hobby-developer-review-skill' },
-    'untrusted author': { author: outsider },
-    'untrusted original actor': { actor: outsider, triggeringActor: maintainer },
-    'untrusted rerun actor': { triggeringActor: outsider },
-    reopened: { action: 'reopened' },
+    'non-draft opened': { draft: false },
+    ready: { action: 'ready_for_review', draft: true },
+    closed: { action: 'closed', state: 'closed', draft: true },
+    fork: { draft: true, headRepo: 'another-owner/hobby-developer-review-skill' },
+    'fork base': { draft: true, baseRepo: 'another-owner/hobby-developer-review-skill' },
+    'wrong base ref': { draft: true, baseRef: 'develop' },
+    'other repository': { draft: true, repo: 'another-owner/hobby-developer-review-skill', headRepo: 'another-owner/hobby-developer-review-skill', baseRepo: 'another-owner/hobby-developer-review-skill' },
+    'untrusted author': { draft: true, author: outsider },
+    'untrusted original actor': { draft: true, actor: outsider, triggeringActor: maintainer },
+    'untrusted rerun actor': { draft: true, triggeringActor: outsider },
   };
   for (const [name, options] of Object.entries(scenarios)) {
-    const github = githubContext({ action: 'ready_for_review', ...options });
+    const github = githubContext({ action: 'opened', ...options });
     assert.equal(evaluate(preflight.if, { github }), 'false', name);
-    assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-run-501-1', name);
+    if (!['ready', 'closed'].includes(name)) {
+      assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-run-501-1', name);
+    }
   }
 });
 
-test('pushes, draft conversions and closure cancel without starting another review', () => {
+test('pushes, draft conversions, readiness and closure cancel without starting another review', () => {
   const cancellationEvents = ['synchronize', 'converted_to_draft', 'closed'];
   assert.deepEqual(
     [...workflow.on.pull_request.types].sort(),
-    ['opened', 'ready_for_review', ...cancellationEvents].sort(),
+    ['opened', 'reopened', 'ready_for_review', ...cancellationEvents].sort(),
   );
   assert.equal(workflow.concurrency['cancel-in-progress'], true);
   for (const action of cancellationEvents) {
-    const github = githubContext({action, actor: outsider});
+    const github = githubContext({action, actor: outsider, draft: true});
     assert.equal(groupKey(workflow.concurrency.group, github), 'advisory-pr-7');
     assert.equal(evaluate(preflight.if, { github }), 'false', action);
   }
+  const ready = githubContext({action: 'ready_for_review', actor: maintainer, draft: false});
+  assert.equal(groupKey(workflow.concurrency.group, ready), 'advisory-pr-7');
+  assert.equal(evaluate(preflight.if, { github: ready }), 'false', 'ready starts no review');
+  const readyOutsider = githubContext({action: 'ready_for_review', actor: outsider, draft: false});
+  assert.equal(groupKey(workflow.concurrency.group, readyOutsider), 'advisory-run-501-1');
 });
 
 test('preflight outputs gate review and optional Linear context for all secret combinations', () => {
@@ -144,16 +164,16 @@ test('preflight outputs gate review and optional Linear context for all secret c
       assert.equal(summary.includes('LINEAR_API_KEY is missing'), openai && !linear);
 
       const needs = { preflight: { outputs } };
-      assert.equal(evaluate(review.if, { needs, github: githubContext() }), String(openai));
+      assert.equal(evaluate(review.if, { needs, github: githubContext({ draft: true }) }), String(openai));
       assert.equal(evaluate(review.with.linear_enabled, { needs }), String(openai && linear));
     }
   }
 });
 
 test('review rechecks the rerun actor even with a successful preflight result', () => {
-  const needs = { preflight: { outputs: { enabled: 'true', linear: 'true' } } };
+  const needs = { preflight: { outputs: { enabled: 'true', linear: 'true', attempt: '1' } } };
   for (const triggeringActor of [maintainer, bot, outsider]) {
-    const github = githubContext({ triggeringActor });
+    const github = githubContext({ triggeringActor, draft: true });
     assert.equal(evaluate(review.if, { needs, github }), String(triggeringActor !== outsider));
   }
 });
@@ -179,11 +199,11 @@ test('manual review accepts only the full ref of the default branch', () => {
         ref_name: refName,
         actor: maintainer,
         triggering_actor: maintainer,
-        event: { repository: { default_branch: 'main' } },
+        event: { repository: { default_branch: 'main' }, pull_request: { state: 'open', draft: false, head: { repo: { full_name: '' } }, base: { ref: 'main', repo: { full_name: '' } } } },
       };
       const context = {
         github,
-        inputs: { pr_number: 7 },
+        inputs: { pr_number: 7, draft_advisory_enabled: false, draft_advisory_base_ref: '' },
         vars: { REVIEW_ALLOWED_ACTORS: JSON.stringify([maintainer]) },
       };
       assert.equal(evaluate(jobs[job].if, context), expected, [path, ref].join(' '));
@@ -260,6 +280,26 @@ test('manual and retried runs are isolated by run and attempt', () => {
       assert.equal(keys.size, 5);
     }
   }
+});
+
+test('shared reviewer draft opt-in is off by default and gated', () => {
+  assert.equal(shared.on.workflow_call.inputs.draft_advisory_enabled.default, false);
+  assert.equal(shared.on.workflow_call.inputs.draft_advisory_base_ref.default, '');
+  const analyze = shared.jobs.analyze;
+  const draftGithub = () => ({
+    event_name: 'pull_request', repository,
+    event: { action: 'opened', pull_request: { state: 'open', draft: true, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } },
+  });
+  for (const [name, inputs, github, expected] of [
+    ['draft opt-in admits trusted draft', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, draftGithub(), 'true'],
+    ['draft opt-in off rejects draft', { draft_advisory_enabled: false, draft_advisory_base_ref: 'main', pr_number: 0 }, draftGithub(), 'false'],
+    ['wrong base ref rejects draft', { draft_advisory_enabled: true, draft_advisory_base_ref: 'master', pr_number: 0 }, draftGithub(), 'false'],
+    ['fork head rejects draft', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), event: { action: 'opened', pull_request: { state: 'open', draft: true, head: { repo: { full_name: 'x/y' } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'false'],
+  ]) {
+    assert.equal(evaluate(analyze.if, { github, inputs }), expected, name);
+  }
+  assert.equal(review.with.draft_advisory_enabled, true);
+  assert.equal(review.with.draft_advisory_base_ref, 'main');
 });
 
 test('repository caller enables expanded evidence within its input budget', () => {
