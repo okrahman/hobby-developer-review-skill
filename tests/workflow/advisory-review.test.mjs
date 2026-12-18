@@ -147,8 +147,14 @@ test('pushes, draft conversions, readiness and closure cancel without starting a
   const ready = githubContext({action: 'ready_for_review', actor: maintainer, draft: false});
   assert.equal(groupKey(workflow.concurrency.group, ready), 'advisory-pr-7');
   assert.equal(evaluate(preflight.if, { github: ready }), 'false', 'ready starts no review');
-  const readyOutsider = githubContext({action: 'ready_for_review', actor: outsider, draft: false});
-  assert.equal(groupKey(workflow.concurrency.group, readyOutsider), 'advisory-run-501-1');
+  const readyOutsider = githubContext({action: 'ready_for_review', actor: outsider, triggeringActor: outsider, draft: false});
+  assert.equal(groupKey(workflow.concurrency.group, readyOutsider), 'advisory-pr-7',
+    'a non-allowlisted collaborator marking ready still cancels the draft review');
+  assert.equal(evaluate(preflight.if, { github: readyOutsider }), 'false',
+    'ready starts no review for a non-allowlisted actor');
+  const readyFork = githubContext({action: 'ready_for_review', actor: outsider, triggeringActor: outsider, draft: false, headRepo: 'another-owner/hobby-developer-review-skill'});
+  assert.equal(groupKey(workflow.concurrency.group, readyFork), 'advisory-run-501-1',
+    'ready for an unrelated fork PR stays out of the cancellation group');
 });
 
 test('preflight outputs gate review and optional Linear context for all secret combinations', () => {
@@ -295,6 +301,10 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
     ['draft opt-in off rejects draft', { draft_advisory_enabled: false, draft_advisory_base_ref: 'main', pr_number: 0 }, draftGithub(), 'false'],
     ['wrong base ref rejects draft', { draft_advisory_enabled: true, draft_advisory_base_ref: 'master', pr_number: 0 }, draftGithub(), 'false'],
     ['fork head rejects draft', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), event: { action: 'opened', pull_request: { state: 'open', draft: true, head: { repo: { full_name: 'x/y' } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'false'],
+    ['opt-in rejects ready PR', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), event: { action: 'ready_for_review', pull_request: { state: 'open', draft: false, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'false'],
+    ['opt-in rejects manual dispatch', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 7 }, { event_name: 'workflow_dispatch', ref: 'refs/heads/main', ref_name: 'main', event: { repository: { default_branch: 'main' }, pull_request: { state: 'open', draft: true, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } } }, 'false'],
+    ['opt-out admits ready PR as before', { draft_advisory_enabled: false, draft_advisory_base_ref: '', pr_number: 0 }, {...draftGithub(), event: { action: 'ready_for_review', pull_request: { state: 'open', draft: false, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'true'],
+    ['opt-out rejects draft as before', { draft_advisory_enabled: false, draft_advisory_base_ref: '', pr_number: 0 }, draftGithub(), 'false'],
   ]) {
     assert.equal(evaluate(analyze.if, { github, inputs }), expected, name);
   }
@@ -303,11 +313,13 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
 });
 
 test('repository caller pins the immutable shared revision and passes only defined inputs', () => {
-  assert.match(review.uses, /@f8e730d7bfabdce4576ace9b47a61cbc2bf20ca2$/);
   assert.match(review.uses, /@[0-9a-f]{40}$/);
-  const defined = shared.on.workflow_call.inputs;
+  const pin = review.uses.split('@').at(-1);
+  const root = new URL('../../', import.meta.url).pathname;
+  const pinned = parse(execFileSync('git', ['show', `${pin}:.github/workflows/review.yml`], { cwd: root, encoding: 'utf8' }));
+  const defined = pinned.on.workflow_call.inputs;
   for (const key of Object.keys(review.with)) {
-    assert.ok(key in defined, `${key} is not defined by the pinned shared workflow`);
+    assert.ok(key in defined, `${key} is not defined by the pinned shared workflow at ${pin}`);
   }
 });
 
