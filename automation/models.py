@@ -36,7 +36,46 @@ def preview(model, inputs, outputs, summary, turns=1):
     )
 
 
-def usage_report(config, usage, summary):
+def estimated_cost(amount, cached, writes):
+    if amount is None:
+        return "Estimated cost unavailable"
+    label = f"Estimated cost: ${amount:.4f}"
+    if cached is None or writes is None:
+        label += " (assumes zero for unreported cache counts)"
+    return label
+
+
+@dataclass
+class UsageTotals:
+    reported: int = 0
+    inputs: int = 0
+    outputs: int = 0
+    cached: int | None = 0
+    writes: int | None = 0
+    cost: Decimal | None = Decimal(0)
+
+    def add(self, inputs, outputs, cached, writes, cost):
+        self.reported += 1
+        self.inputs += inputs
+        self.outputs += outputs
+        # A missing count on any pass makes that total unknown.
+        self.cached = None if self.cached is None or cached is None else self.cached + cached
+        self.writes = None if self.writes is None or writes is None else self.writes + writes
+        self.cost = None if self.cost is None or cost is None else self.cost + cost
+
+    def report(self, passes):
+        if self.reported != passes:
+            return "**Total** · Token usage and estimated cost unavailable for one or more passes"
+        cached = "unavailable" if self.cached is None else f"{self.cached:,}"
+        writes = "unavailable" if self.writes is None else f"{self.writes:,}"
+        cost = estimated_cost(self.cost, self.cached, self.writes)
+        return (
+            f"**Total** · Input tokens: {self.inputs:,} · Cache reads: {cached} · "
+            f"Cache writes: {writes} · Output tokens: {self.outputs:,} · {cost}"
+        )
+
+
+def usage_report(config, usage, summary, *, totals=None):
     unavailable = "Estimated cost unavailable"
     if not isinstance(usage, dict):
         return unavailable
@@ -65,11 +104,13 @@ def usage_report(config, usage, summary):
         return unavailable
     if usage.get("total_tokens", inputs + outputs) != inputs + outputs:
         return unavailable
-    cost = (
-        f"Estimated cost: ${model.estimate(inputs, outputs, cached, writes):.4f}"
-        if model
-        else unavailable
-    )
+    # Price each pass before summing. Long-context rates apply per request.
+    estimate = model.estimate(inputs, outputs, cached, writes) if model else None
+    reported_cached = details.get("cached_tokens")
+    reported_writes = details.get("cache_write_tokens")
+    if totals is not None:
+        totals.add(inputs, outputs, reported_cached, reported_writes, estimate)
+    cost = estimated_cost(estimate, reported_cached, reported_writes)
     cache = f" · Cached: {cached:,}" if "cached_tokens" in details else ""
     if "cache_write_tokens" in details:
         cache += f" · Cache writes: {writes:,}"

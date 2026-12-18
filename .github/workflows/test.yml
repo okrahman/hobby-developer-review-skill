@@ -3,10 +3,15 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
 permissions:
   contents: read
 jobs:
-  test:
+  run-tests:
+    # Reserve "test" for actual CI. GitHub can display this expression literally
+    # on skipped jobs, which still keeps them out of the required "test" context.
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'tests deferred (draft)' || 'test' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -20,11 +25,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Check offline behavior
         run: |
           bash -n scripts/sync-local.sh
           /usr/bin/python3 -m unittest discover -s tests -v -b
-      - name: Lint advisory and example workflows
+      - name: Lint review and example workflows
         shell: bash
         run: |
           lint_dir=$(mktemp -d)
@@ -36,6 +42,11 @@ jobs:
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$lint_dir" actionlint
           "$lint_dir/actionlint" .github/workflows/advisory-review.yml examples/*.yml
+          # actionlint 1.7.12 predates these GitHub Actions features.
+          "$lint_dir/actionlint" \
+            -ignore 'property "workflow_(repository|sha)" is not defined' \
+            -ignore 'unexpected key "queue" for "concurrency" section' \
+            .github/workflows/test.yml .github/workflows/review.yml
       - name: Test advisory workflow gates
         working-directory: tests/workflow
         run: |

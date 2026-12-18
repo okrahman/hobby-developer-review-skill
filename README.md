@@ -119,7 +119,9 @@ The reviewer sends `max_completion_tokens` to `api.openai.com` and `max_tokens` 
 
 Each request uses the same instructions and evidence prefix. Only the last message changes. The reviewer reserves up to 12,000 serialized bytes per candidate list, each at most 1/16 of a configured effective input budget in bytes. If that reserve prevents a usable patch from fitting, the reviewer fits the patch first and splits the remaining space equally between the two lists. It prioritizes Proven Critical and Proven High findings, then orders the rest by severity and confidence. It skips individual candidates that exceed the remaining space or the 1,500-character limit for any explanation, impact or fix. Dropped candidates and earlier material gaps prevent CLEAR.
 
-Input and output limits apply per request. Preview estimates all passes at the reserved input size. [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) and [OpenRouter](https://openrouter.ai/docs/guides/best-practices/prompt-caching) can reuse matching prefixes depending on model and routing. Cache hits are not guaranteed. Cache counts appear only when reported.
+Input and output limits apply per request. Preview estimates all passes at the reserved input size. Three-pass reviews using `gpt-6.2-sol` directly through OpenAI place an explicit cache breakpoint at the end of the shared PR evidence, before the task for each pass. Cache reuse depends on the model and routing. [OpenAI caching](https://developers.openai.com/api/docs/guides/prompt-caching) · [OpenRouter caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching)
+
+The **Total** line sums input tokens, cache reads, cache writes, output tokens and estimated cost across all three passes. Cache reads and writes are included in input tokens. Each pass is priced separately before rounding the total. Missing usage or cache counts appear as unavailable. When only cache counts are missing, affected estimates state that they assume zero for the missing counts.
 
 Live reviews estimate standard USD costs from returned token counts. Preview projects uncached input and an illustrative response without calling the model. The [OpenAI Sol rates](https://developers.openai.com/api/docs/models/gpt-6.2-sol) verified December 14, 2026 are $2 input, $0.10 cached input, $2.50 for 30-minute cache writes and $10 output per million tokens. Above 272,000 input tokens, double input and cache rates and multiply output by 1.5 for the full request. Reasoning tokens already included in output count once.
 
@@ -205,6 +207,14 @@ A failure to obtain or render a review cannot displace a completed assessment of
 The [restricted example](examples/pr-review-restricted.yml) requires the repository variable `REVIEW_ALLOWED_ACTORS` to be a JSON array of GitHub logins such as `["maintainer","release-bot[bot]"]`. It checks the original actor, the rerun actor and, for automatic reviews, the PR author. An authorized manual dispatch can review another author's eligible PR from the default branch. An empty list disables this caller. The other examples omit this restriction.
 
 Treat the actor check as a scheduling rule. Contributors with write access may change PR workflows. [GitHub's secure use guidance](https://docs.github.com/en/actions/reference/security/secure-use) explains repository-secret access. Restrict write access, pin the trusted reusable workflow to a reviewed full SHA, pass only named secrets and use dedicated limited credentials. If writers are untrusted, keep privileged jobs in a trusted default-branch workflow and use protected environments with required reviewers for jobs that consume environment secrets. The supplied reusable workflow accepts repository secrets directly and does not itself enforce environment approval. Analyze PR data without executing proposed code. Keep comment writes in the separate publishing job.
+
+### Draft advisory reviews
+
+To opt in, pin a revision that supports `draft_advisory_enabled: true` and allow the `opened`, `reopened`, `synchronize`, and `converted_to_draft` pull request events. The [repository caller](.github/workflows/advisory-review.yml) shows how to restrict trusted authors and actors before calling the reviewer. Set `draft_advisory_base_ref` to restrict the base branch. An empty value accepts any base branch in the same repository.
+
+With draft mode enabled, only first attempts for eligible drafts can analyze or publish. Draft reviews omit CI status. The reviewer checks live draft state, the base branch and both commit SHAs before each model request and again before publication. Retargeting a draft to a different branch at the same commit also prevents publication. Keep ready PR reviews and manual dispatch on callers with draft mode off. If a required CI check is deferred for drafts, reserve its name for runs that execute the tests.
+
+This repository defers CI for events received while a PR is a draft. A test run already scheduled by a ready event may finish if the PR moves back to draft.
 
 ### Stable advisory releases
 

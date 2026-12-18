@@ -76,6 +76,20 @@ on:
         description: Optional output token cap per request. Zero uses the provider default.
         type: number
         default: 0
+      draft_advisory_enabled:
+        description: >-
+          Opt in to draft-only advisory review of trusted same-repository draft
+          PRs on opened, reopened, synchronize and converted_to_draft, first
+          attempt only. Ready PRs are rejected in this mode. Default false
+          preserves ready-only behavior for existing callers.
+        type: boolean
+        default: false
+      draft_advisory_base_ref:
+        description: >-
+          Expected base branch for draft advisory runs. Empty accepts any
+          same-repository base; live head and base checks still apply.
+        type: string
+        default: ""
     secrets:
       LINEAR_API_KEY:
         required: false
@@ -87,18 +101,44 @@ concurrency:
   group: >-
     hobby-review-${{ github.repository }}-${{
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
-      format('{0}-{1}', github.workflow_ref, github.event.pull_request.number) ||
+      ((!inputs.draft_advisory_enabled &&
+        format('{0}-{1}', github.workflow_ref, github.event.pull_request.number)) ||
+       (inputs.draft_advisory_enabled &&
+        (github.event.action == 'opened' || github.event.action == 'reopened' ||
+         github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
+        github.event.pull_request.state == 'open' && github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.base.repo.full_name == github.repository &&
+        (inputs.draft_advisory_base_ref == '' ||
+         github.event.pull_request.base.ref == inputs.draft_advisory_base_ref) &&
+        format('draft-{0}-{1}-{2}', github.workflow_ref, github.event.pull_request.number,
+               github.event.pull_request.head.sha))) ||
       format('run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   analyze:
+    # Draft opt-in and the legacy ready/manual branches are mutually exclusive:
+    # with the opt-in on, only the supported draft PR events below can start, and
+    # only on the first attempt, so a rerun in an isolated concurrency group
+    # cannot keep spending after the PR is marked ready or closed.
     if: >-
-      (github.event_name == 'pull_request' &&
+      (!inputs.draft_advisory_enabled &&
+       github.event_name == 'pull_request' &&
        (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
        !github.event.pull_request.draft &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'workflow_dispatch' && inputs.pr_number > 0 &&
+      (github.event_name == 'pull_request' && inputs.draft_advisory_enabled &&
+       github.run_attempt == '1' &&
+       (github.event.action == 'opened' || github.event.action == 'reopened' ||
+        github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
+       github.event.pull_request.state == 'open' && github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.base.repo.full_name == github.repository &&
+       (inputs.draft_advisory_base_ref == '' ||
+        github.event.pull_request.base.ref == inputs.draft_advisory_base_ref)) ||
+      (!inputs.draft_advisory_enabled &&
+       github.event_name == 'workflow_dispatch' && inputs.pr_number > 0 &&
        github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -111,6 +151,7 @@ jobs:
       comment: ${{ steps.review.outputs.comment }}
       head: ${{ steps.review.outputs.head }}
       base: ${{ steps.review.outputs.base }}
+      base_ref_hash: ${{ steps.review.outputs.base_ref_hash }}
     steps:
       - name: Verify workflow source identity
         env:
@@ -125,11 +166,17 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
+      - name: Verify reviewer checkout
+        env:
+          REVISION: ${{ job.workflow_sha }}
+        run: test "$(git rev-parse HEAD)" = "$REVISION"
       - name: Analyze static evidence
         id: review
         env:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          DRAFT_ADVISORY_ENABLED: ${{ inputs.draft_advisory_enabled }}
+          DRAFT_ADVISORY_EXPECTED_BASE_REF: ${{ inputs.draft_advisory_base_ref }}
           REVIEW_GITHUB_ISSUES_ENABLED: ${{ inputs.github_issues_enabled }}
           LINEAR_ENABLED: ${{ inputs.linear_enabled }}
           ALLOW_PRIVATE_PROSE: ${{ inputs.allow_private_prose }}
@@ -158,7 +205,10 @@ jobs:
       group: hobby-publish-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
       queue: max
     needs: analyze
-    if: inputs.budget_preview == false && needs.analyze.outputs.comment != ''
+    # A publish-only rerun can reuse analysis outputs from attempt one.
+    if: >-
+      inputs.budget_preview == false && needs.analyze.outputs.comment != '' &&
+      (!inputs.draft_advisory_enabled || github.run_attempt == '1')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -178,11 +228,18 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
+      - name: Verify publisher checkout
+        env:
+          REVISION: ${{ job.workflow_sha }}
+        run: test "$(git rev-parse HEAD)" = "$REVISION"
       - name: Refresh review comment
         env:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           HEAD_SHA: ${{ needs.analyze.outputs.head }}
           BASE_SHA: ${{ needs.analyze.outputs.base }}
+          BASE_REF_HASH: ${{ needs.analyze.outputs.base_ref_hash }}
+          DRAFT_ADVISORY_ENABLED: ${{ inputs.draft_advisory_enabled }}
+          DRAFT_ADVISORY_EXPECTED_BASE_REF: ${{ inputs.draft_advisory_base_ref }}
           COMMENT: ${{ needs.analyze.outputs.comment }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -m automation.review publish

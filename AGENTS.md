@@ -1,8 +1,9 @@
 # Maintaining Hobby Developer Review
 
 This repository ships a local skill and a reusable GitHub Actions reviewer.
-The advisory workflow that reviews this repository follows `@advisory-stable`.
-Its comment describes the PR using a released reviewer. It does not demonstrate
+The advisory workflow that reviews this repository pins the immutable shared
+revision `d2a90c81ae084e3e8957fb621192eae05abe87f8`.
+Its comment describes the PR using that pinned reviewer. It does not demonstrate
 that the proposed reviewer works.
 
 ## Code Review Rules

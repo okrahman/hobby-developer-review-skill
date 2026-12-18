@@ -55,15 +55,16 @@ credentials, prompts and finding text out of diagnostics.
 ## Workflow authority
 
 - The [reusable workflow](.github/workflows/review.yml) loads reviewer code
-  from its own workflow repository and resolved SHA. Automatic reviews
+  from its own workflow repository and verifies the checked-out SHA. Automatic reviews
   require an eligible same-repository PR. Manual dispatch must match the
   full default-branch ref.
 - The [repository caller](.github/workflows/advisory-review.yml) restricts
   the PR author, original actor and triggering actor. Recheck the triggering
   actor when a failed-job rerun can reuse earlier preflight results.
-  Rejected starts and reruns use separate concurrency groups. Synchronization,
-  draft conversion and closure still cancel outdated work. Restricted callers
-  should check eligibility before entering the reusable workflow’s cancellation group.
+  Rejected draft starts and reruns use separate concurrency groups. Eligible
+  draft starts can cancel work for the same head. Live checks discard work
+  after the PR changes or leaves draft. Restricted callers should check
+  eligibility before entering the reusable workflow’s cancellation group.
 - Pass named secrets only. Analysis reads GitHub evidence and uses the
   provider and optional Linear credentials. Only the publisher needs PR
   write access. Keep provider and Linear credentials out of that job.

@@ -100,10 +100,149 @@ class HostedTurns(unittest.TestCase):
         self.assertIn("FIX RECOMMENDED", body)
         self.assertEqual(body.count("Cached:"), 1)
         self.assertIn("Cached: 32", body)
-        self.assertNotIn("Cache writes:", body)
+        self.assertIn(
+            "**Total** · Input tokens: 300 · Cache reads: unavailable · Cache writes: unavailable"
+            " · Output tokens: 120 · Estimated cost unavailable",
+            body,
+        )
         for label in ("first-only", "second-only"):
             self.assertIn(label, c[2]["content"])
             self.assertNotIn(label, str(logs.call_args_list) + body)
+
+    def test_sol_caches_the_shared_evidence_and_sums_unrounded_pass_costs(self):
+        config = dict(DEFAULTS, API_BASE_URL="https://api.openai.com/v1/", MODEL="gpt-6.2-sol")
+        response = completion()
+        response["usage"] = {
+            "prompt_tokens": 100_000,
+            "completion_tokens": 40,
+            "prompt_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 10},
+        }
+        with patch.object(review, "request", return_value=response) as send:
+            body = review.analyze(get, PR, config)
+        self.assertEqual(send.call_count, 3)
+        first = send.call_args_list[0].args[2]["messages"]
+        for request in send.call_args_list:
+            payload = request.args[2]
+            self.assertEqual(payload["prompt_cache_options"], {"mode": "explicit"})
+            messages = payload["messages"]
+            self.assertEqual(messages[:2], first[:2])
+            block, = messages[1]["content"]
+            self.assertEqual(block["type"], "text")
+            self.assertEqual(block["prompt_cache_breakpoint"], {"mode": "explicit"})
+            self.assertIn("patches", json.loads(block["text"]))
+            self.assertIsInstance(messages[2]["content"], str)
+        # Each pass costs $0.200348. Summing rounded values or repricing 300k
+        # tokens as a single long-context request would give the wrong total.
+        self.assertIn(
+            "**Total** · Input tokens: 300,000 · Cache reads: 90 · Cache writes: 30"
+            " · Output tokens: 120 · Estimated cost: $0.6010",
+            body,
+        )
+        self.assertNotIn("assumes zero", body)
+
+    def test_missing_cache_count_labels_only_affected_estimates(self):
+        config = dict(DEFAULTS, API_BASE_URL="https://api.openai.com/v1", MODEL="gpt-6.2-sol")
+        responses = [completion() for _ in range(3)]
+        for response in responses:
+            response["usage"]["prompt_tokens_details"] = {"cached_tokens": 0, "cache_write_tokens": 0}
+        del responses[1]["usage"]["prompt_tokens_details"]["cache_write_tokens"]
+        with patch.object(review, "request", side_effect=responses):
+            body = review.analyze(get, PR, config)
+        self.assertEqual(body.count("assumes zero for unreported cache counts"), 2)
+        self.assertIn(
+            "**Total** · Input tokens: 300 · Cache reads: 0 · Cache writes: unavailable"
+            " · Output tokens: 120 · Estimated cost: $0.0018 (assumes zero for unreported cache counts)",
+            body,
+        )
+
+    def test_cache_breakpoint_is_scoped_to_direct_sol_multi_pass(self):
+        direct = dict(DEFAULTS, API_BASE_URL="https://api.openai.com/v1", MODEL="gpt-6.2-sol")
+        for config in (
+            dict(direct, REVIEW_TURNS="1"),
+            dict(direct, MODEL="other"),
+            dict(direct, API_BASE_URL="https://openrouter.ai/api/v1"),
+        ):
+            with patch.object(review, "request", return_value=completion()) as send:
+                review.analyze(get, PR, config)
+            self.assertEqual(send.call_count, int(config.get("REVIEW_TURNS", 3)))
+            for request in send.call_args_list:
+                payload = request.args[2]
+                self.assertNotIn("prompt_cache_options", payload)
+                self.assertIsInstance(payload["messages"][1]["content"], str)
+
+    def test_missing_usage_cannot_produce_a_partial_total(self):
+        for usage in (None, {"prompt_tokens": 100, "completion_tokens": -1}):
+            responses = [completion(), dict(completion(), usage=usage), completion()]
+            with patch.object(review, "request", side_effect=responses):
+                body = review.analyze(get, PR, DEFAULTS)
+            self.assertIn("**Total** · Token usage and estimated cost unavailable", body)
+            self.assertNotIn("Input tokens: 200", body)
+
+    def test_draft_reviews_check_eligibility_before_every_pass(self):
+        draft = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        config = dict(DEFAULTS, DRAFT_ADVISORY_ENABLED="true")
+        for after in (1, 2):
+            for stale in (
+                dict(draft, draft=False),
+                dict(draft, state="closed"),
+                dict(draft, head=dict(draft["head"], sha="d" * 40)),
+                dict(draft, base=dict(draft["base"], sha="e" * 40)),
+                dict(draft, base=dict(draft["base"], ref="other")),
+                TimeoutError(),
+            ):
+                with self.subTest(after=after, stale=stale):
+                    # Initial read, quiet period, then one check per paid pass.
+                    live = Mock(side_effect=[draft] * (2 + after) + [stale])
+
+                    def fetch(path):
+                        return live() if path == "/pulls/7" else get(path)
+
+                    with (
+                        tempfile.TemporaryDirectory() as folder,
+                        patch.object(review, "_pause"),
+                        patch.object(review, "request", return_value=completion()) as send,
+                    ):
+                        output = Path(folder) / "outputs"
+                        review.run_review(fetch, dict(config, GITHUB_OUTPUT=output))
+                        self.assertEqual(send.call_count, after)
+                        self.assertFalse(output.exists())
+
+    def test_current_draft_completes_deep_review_and_publishes_once(self):
+        draft = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
+        config = dict(DEFAULTS, DRAFT_ADVISORY_ENABLED="true")
+        fetch = Mock(side_effect=lambda path: draft if path == "/pulls/7" else get(path))
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(review, "_pause") as pause,
+            patch.object(review, "request", return_value=completion()) as send,
+        ):
+            output = Path(folder) / "outputs"
+            review.run_review(fetch, dict(config, GITHUB_OUTPUT=output))
+            pause.assert_called_once_with(review.DRAFT_QUIET_SECONDS)
+            self.assertEqual(send.call_count, 3)
+            for request in send.call_args_list:
+                evidence = json.loads(request.args[2]["messages"][1]["content"])
+                self.assertEqual(evidence["mode"], "deep")
+                self.assertNotIn("checks", evidence)
+            values = dict(row.split("=", 1) for row in output.read_text().splitlines())
+        publish_config = dict(
+            config,
+            HEAD_SHA=values["head"],
+            BASE_SHA=values["base"],
+            BASE_REF_HASH=values["base_ref_hash"],
+            COMMENT=values["comment"],
+        )
+        moved = dict(draft, base=dict(draft["base"], ref="release"))
+        for live, ref_hash in [(moved, values["base_ref_hash"]), (draft, "")]:
+            api = Mock(side_effect=[[], live])
+            review.publish(api, dict(publish_config, BASE_REF_HASH=ref_hash))
+            self.assertEqual(api.call_count, 2)
+        api = Mock(side_effect=[[], draft, {}])
+        review.publish(api, publish_config)
+        self.assertEqual([c.kwargs.get("method") for c in api.call_args_list], [None, None, "POST"])
+        body = api.call_args.kwargs["body"]["body"]
+        self.assertIn("Pass 3/3", body)
+        self.assertNotIn("**CI status**", body)
 
     def test_ready_pr_change_before_each_call_and_publish(self):
         for stale in [
