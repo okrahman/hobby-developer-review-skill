@@ -375,6 +375,8 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
 test('repository caller pins the immutable shared revision and passes only defined inputs', () => {
   assert.equal(review.uses, `${repository}/.github/workflows/review.yml@${pin}`);
   const defined = pinned.on.workflow_call.inputs;
+  assert.equal(review.with.review_mode ?? defined.review_mode.default, 'deep');
+  assert.equal(review.with.review_turns ?? defined.review_turns.default, 3);
   for (const key of Object.keys(review.with)) {
     assert.ok(key in defined, `${key} is not defined by the pinned shared workflow at ${pin}`);
   }
