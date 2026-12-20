@@ -20,7 +20,8 @@ const bot = 'openbotgit[bot]';
 const outsider = 'external-user';
 
 function evaluate(source, context) {
-  const expression = source.replace(/^\$\{\{([\s\S]*)\}\}$/, '$1').trim();
+  // The standalone expression library lacks Actions job status functions.
+  const expression = source.replaceAll('cancelled()', 'false').replace(/^\$\{\{([\s\S]*)\}\}$/, '$1').trim();
   const { tokens } = new Lexer(expression).lex();
   const parsed = new Parser(tokens, Object.keys(context), []).parse();
   const values = JSON.parse(JSON.stringify(context), data.reviver);
@@ -268,7 +269,8 @@ test('manual review accepts only the full ref of the default branch', () => {
       };
       const context = {
         github,
-        inputs: { pr_number: 7, draft_advisory_enabled: false, draft_advisory_base_ref: '' },
+        needs: { validate_runner: { result: 'skipped' } },
+        inputs: { c3d_label: '', pr_number: 7, draft_advisory_enabled: false, draft_advisory_base_ref: '' },
         vars: { REVIEW_ALLOWED_ACTORS: JSON.stringify([maintainer]) },
       };
       assert.equal(evaluate(jobs[job].if, context), expected, [path, ref].join(' '));
@@ -373,7 +375,7 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
     ['opt-in rejects rerun attempt 2', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), run_attempt: '2'}, 'false'],
     ['opt-out admits ready rerun attempt 2 as before', { draft_advisory_enabled: false, draft_advisory_base_ref: '', pr_number: 0 }, {...draftGithub(), run_attempt: '2', event: { action: 'ready_for_review', pull_request: { state: 'open', draft: false, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'true'],
   ]) {
-    assert.equal(evaluate(analyze.if, { github, inputs }), expected, name);
+    assert.equal(evaluate(analyze.if, { github, inputs: { c3d_label: '', ...inputs }, needs: {validate_runner: {result: 'skipped'}} }), expected, name);
   }
   assert.equal(review.with.draft_advisory_enabled, true);
   assert.equal(review.with.draft_advisory_base_ref, 'main');
@@ -460,4 +462,38 @@ test('repository caller enables expanded evidence within its input budget', () =
   assert.equal(review.with.expanded_context, true);
   assert.equal(review.with.max_input_tokens, 80000);
   assert.equal(review.with.workflow_repository_allowlist, undefined);
+});
+
+test('C3D validates the single analysis label before scheduling and never moves publication', () => {
+  const { validate_runner: gate, analyze, publish } = shared.jobs;
+  const inputs = shared.on.workflow_call.inputs;
+  assert.equal(inputs.c3d_enabled.default, false);
+  assert.equal(inputs.c3d_label.default, '');
+  assert.equal(gate['runs-on'], 'ubuntu-latest');
+  assert.deepEqual(gate.permissions, {});
+  assert.equal(gate.steps.length, 1);
+  assert.equal(gate.steps[0].env.LABEL, '${{ inputs.c3d_label }}');
+  assert.equal(analyze.needs, 'validate_runner');
+  assert.equal(publish['runs-on'], 'ubuntu-latest');
+  const valid = 'c3d-' + 'a1'.repeat(16);
+  for (const label of [valid, '', 'ubuntu-latest', 'self-hosted', 'swarm-launcher',
+    valid.slice(1), valid.toUpperCase(), valid + '\nextra=1', valid + 'f', 'c3d-' + 'g'.repeat(32)]) {
+    const check = spawnSync('bash', ['-e', '-c', gate.steps[0].run], {
+      env: { LABEL: label, DRAFT: 'true', MODE: 'true' },
+    });
+    assert.equal(check.status === 0, label === valid, label);
+  }
+  const github = { ...githubContext({draft:true}), event_name: 'pull_request' };
+  for (const [mode, label, result, allowed] of [
+    [false, '', 'skipped', true], [false, valid, 'success', false],
+    [true, valid, 'success', true], [true, valid, 'skipped', false],
+    [true, valid, 'failure', false], [true, valid, 'cancelled', false],
+    [true, '', 'failure', false],
+  ]) {
+    const inputs = { c3d_enabled: mode, c3d_label: label, draft_advisory_enabled: true, draft_advisory_base_ref: '' };
+    const needs = { validate_runner: { result } };
+    assert.equal(evaluate(gate.if, {inputs}), String(mode || label !== ''));
+    assert.equal(evaluate(analyze.if, {github, inputs, needs}), String(allowed));
+    if (allowed) assert.equal(evaluate(analyze['runs-on'], {inputs}), mode ? valid : 'ubuntu-latest');
+  }
 });

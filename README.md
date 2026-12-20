@@ -72,3 +72,18 @@ If you enable Linear, finding explanations can reveal private requirements to an
 Start with the commit and coverage in the comment. The workflow in this checkout compares two fixed commits. At GitHub’s 300-file comparison limit it reports `INCOMPLETE` and skips inference. If an important patch was omitted, use a local review to inspect it. The hosted reviewer samples checks without waiting for CI to finish.
 
 For a missing comment, an unexpected verdict, or a provider warning, see [verdicts and troubleshooting](docs/results.md). For draft reviews, restricted callers, or release management, see the [GitHub Actions guide](docs/automation.md).
+
+### Optional single-use draft analysis runner
+
+Existing callers use GitHub-hosted runners. For a trusted draft-only caller,
+set `draft_advisory_enabled` and `c3d_enabled` to true and pass a fresh
+`c3d_label` matching `c3d-` plus 32 lowercase hexadecimal characters.
+A hosted job with no token permissions checks the label before analysis
+can queue. Invalid combinations fail without switching to another runner.
+Publication always stays hosted.
+
+The caller owns provisioning, job identity checks, timeout and cleanup.
+Never use a label supplied by a PR. A label alone does not establish trust.
+Use an isolated worker for exactly one job. The worker can read any keys
+provided to analysis. Pin the reusable workflow to a reviewed commit, restrict
+the caller and its provider URL, and never run PR code on that machine.
