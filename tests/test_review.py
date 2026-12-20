@@ -429,12 +429,12 @@ class ReviewTests(unittest.TestCase):
             ]:
                 with self.subTest(checkpoint=checkpoint, expected=expected):
                     responses = Mock(side_effect=[*fresh_reads, result])
+                    tip = result.get("base", PR["base"])["sha"] if isinstance(result, dict) else BASE
+                    refs = Mock(side_effect=[branch()] * len(fresh_reads) + [branch(tip)])
 
                     def fetch(path):
                         if path == "/git/ref/heads/main":
-                            if responses.call_count > len(fresh_reads):
-                                return branch(result["base"]["sha"])
-                            return branch()
+                            return refs()
                         return responses() if path == "/pulls/7" else get(path)
 
                     with (
@@ -516,7 +516,7 @@ class ReviewTests(unittest.TestCase):
             ([fake], "/issues/7/comments", "POST"),
             ([fake, bot], "/issues/comments/42", "PATCH"),
         ]:
-            api = Mock(side_effect=[comments, PR, branch(), {}])
+            api = Mock(side_effect=[comments, PR, branch(), PR, {}])
             review.publish(api, config)
             api.assert_called_with(endpoint, body={"body": body}, method=method)
         for override in [dict(HEAD_SHA="stale"), dict(BASE_SHA="stale")]:

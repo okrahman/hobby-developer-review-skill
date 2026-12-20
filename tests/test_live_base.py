@@ -72,6 +72,37 @@ class LiveBase(unittest.TestCase):
         review.publish(self.api, config)
         self.assertEqual(self.api.call_args, call(REF_PATH))
 
+    def test_push_during_branch_lookup_stops_ready_and_draft_inference(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                self.pr = dict(self.pr, draft=draft, head=PR["head"])
+                snapshot = dict(self.pr, base=dict(self.pr["base"], sha=TIP))
+
+                def push(path):
+                    if path == REF_PATH:
+                        self.pr = dict(self.pr, head=dict(PR["head"], sha="d" * 40))
+                    return self.fetch(path)
+
+                config = dict(self.config, DRAFT_ADVISORY_ENABLED=str(draft).lower())
+                self.assertFalse(review.review_current(push, snapshot, config))
+
+    def test_retarget_during_publication_lookup_prevents_write(self):
+        def retarget(path, **kwargs):
+            if path == REF_PATH:
+                self.pr = dict(self.pr, base=dict(self.pr["base"], ref="other"))
+            return self.fetch(path, **kwargs)
+
+        api = Mock(side_effect=retarget)
+        config = dict(
+            self.config,
+            HEAD_SHA=HEAD,
+            BASE_SHA=TIP,
+            BASE_REF_HASH=review.base_ref_hash(self.pr),
+            COMMENT=base64.b64encode((review.MARKER + "\nreview").encode()).decode(),
+        )
+        review.publish(api, config)
+        self.assertFalse(any(c.kwargs for c in api.call_args_list))
+
     def test_stale_pr_does_not_hide_target_move_between_passes(self):
         def move(*args, **kwargs):
             self.tip = HEAD
@@ -87,6 +118,23 @@ class LiveBase(unittest.TestCase):
         config = dict(self.config, DRAFT_ADVISORY_ENABLED="true", BUDGET_PREVIEW="true")
         with patch.object(review, "request") as send:
             review.run_review(self.api, config)
+        self.api.assert_any_call(COMPARE)
+        send.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_unrecoverable_comparison_patch_cannot_clear(self):
+        self.files.append(dict(file("missing.py"), patch=None))
+        with patch.object(review, "request", return_value=completion()):
+            review.run_review(self.api, self.config)
+        body = base64.b64decode(self.outputs()["comment"]).decode()
+        self.assertIn("INCOMPLETE", body)
+        self.assertIn("Patch unavailable", body)
+        self.assertEqual(self.api.call_args_list.count(call(COMPARE)), 2)
+
+    def test_capped_preview_has_no_publication_outputs(self):
+        self.files *= 300
+        with patch.object(review, "request") as send:
+            review.run_review(self.api, dict(self.config, BUDGET_PREVIEW="true"))
         self.api.assert_any_call(COMPARE)
         send.assert_not_called()
         self.assertFalse(self.output.exists())

@@ -167,6 +167,7 @@ def review_files(get, pr):
 
 def draft_current(get, pr, config, checkpoint):
     try:
+        current_base = live_base(get, pr)
         live = get(f"/pulls/{pr['number']}")
         head, base = live["head"], live["base"]
         head_repo = head["repo"]
@@ -185,7 +186,7 @@ def draft_current(get, pr, config, checkpoint):
             eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
             and head["sha"] == pr["head"]["sha"]
             and base["ref"] == pr["base"]["ref"]
-            and live_base(get, live) == pr["base"]["sha"]
+            and current_base == pr["base"]["sha"]
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn(f"Draft freshness check unavailable {checkpoint}. Skipping review.", summary)
@@ -601,6 +602,7 @@ def review_current(get, pr, config):
     if draft_mode(config)[0]:
         return draft_current(get, pr, config, "before inference")
     try:
+        current_base = live_base(get, pr)
         live = get(f"/pulls/{pr['number']}")
         current = (
             live["number"] == pr["number"]
@@ -608,7 +610,7 @@ def review_current(get, pr, config):
             and eligible(live, config["GITHUB_REPOSITORY"])
             and live["head"]["sha"] == pr["head"]["sha"]
             and live["base"]["ref"] == pr["base"]["ref"]
-            and live_base(get, live) == pr["base"]["sha"]
+            and current_base == pr["base"]["sha"]
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn("Cannot confirm the current pull request. Skipping inference.", summary)
@@ -920,12 +922,17 @@ def publish(api, config):
     pr = api(f"/pulls/{number}")
     head, base = config["HEAD_SHA"], config["BASE_SHA"]
     analyzed_ref = config.get("BASE_REF_HASH")
-    if (
-        not eligible(pr, config["GITHUB_REPOSITORY"], *draft_mode(config))
-        or pr["head"]["sha"] != head
-        or not analyzed_ref
-        or base_ref_hash(pr) != analyzed_ref
-    ):
+
+    def matches_review(current):
+        return (
+            current["number"] == number
+            and eligible(current, config["GITHUB_REPOSITORY"], *draft_mode(config))
+            and current["head"]["sha"] == head
+            and analyzed_ref
+            and base_ref_hash(current) == analyzed_ref
+        )
+
+    if not matches_review(pr):
         summary("Skipped publication because the pull request changed.")
         return
 
@@ -986,6 +993,11 @@ def publish(api, config):
             for scope, run_number in sorted(published_runs.items())
         )
         body += f"\n\n{footer}"
+    # A push or retarget during the ref lookup can leave the old tip unchanged.
+    # Make the PR read the last network operation before writing the comment.
+    if not matches_review(api(f"/pulls/{number}")):
+        summary("Skipped publication because the pull request changed.")
+        return
     if existing is None:
         api(path, body={"body": body}, method="POST")
     else:
