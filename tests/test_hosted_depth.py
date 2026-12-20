@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from test_review import CONFIG, EMPTY, HEAD, PR, completion, file, get
+from test_review import CONFIG, EMPTY, HEAD, PR, comparison, completion, file, get
 from test_reliability import CALLER, source
 
 from automation import context, dependencies, discovery, review, tickets, workflows
@@ -44,8 +44,8 @@ class HostedDepth(unittest.TestCase):
         )
 
         def fetch(path):
-            if "/files?" in path:
-                return [dict(file("pkg/main.py"), patch="@@ -2 +2 @@\n-old()\n+run()")]
+            if path.startswith("/compare/"):
+                return comparison([dict(file("pkg/main.py"), patch="@@ -2 +2 @@\n-old()\n+run()")])
             if "/git/trees/" in path:
                 self.assertIn(HEAD, path)
                 return dict(
@@ -188,8 +188,8 @@ class HostedDepth(unittest.TestCase):
         remote = f"jobs:\n  build:\n    uses: other/tools/{CALLER}@{HEAD}"
 
         def fetch(path):
-            if "/files?" in path:
-                return [file(CALLER)]
+            if path.startswith("/compare/"):
+                return comparison([file(CALLER)])
             if CALLER in path:
                 return source(remote)
             return get(path)
@@ -295,8 +295,8 @@ jobs:
         reads = []
 
         def fetch(path):
-            if "/files?" in path:
-                return [modified]
+            if path.startswith("/compare/"):
+                return comparison([modified])
             if CALLER in path:
                 reads.append(path)
                 return source(text)

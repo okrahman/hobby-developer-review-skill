@@ -21,7 +21,7 @@ PR = {
     "draft": False,
     "changed_files": 1,
     "head": {"sha": HEAD, "repo": {"full_name": REPO}},
-    "base": {"sha": BASE, "repo": {"full_name": REPO}},
+    "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
 }
 CONFIG = dict(
     GITHUB_REPOSITORY=REPO,
@@ -43,11 +43,21 @@ def file(path="fmt.py", code="return 2"):
     )
 
 
+def branch(sha=BASE, ref="main"):
+    return {"ref": "refs/heads/" + ref, "object": {"type": "commit", "sha": sha}}
+
+
+def comparison(files):
+    return {"base_commit": {"sha": BASE}, "files": files}
+
+
 def get(path):
+    if path == "/git/ref/heads/main":
+        return branch()
     if path == "/pulls/7":
         return PR
-    if path.startswith("/pulls/7/files?"):
-        return [file()]
+    if path == f"/compare/{BASE}...{HEAD}?per_page=1":
+        return comparison([file()])
     if path.startswith("/compare/"):
         raise OSError("comparison unavailable")
     if path.startswith("/git/trees/"):
@@ -147,7 +157,7 @@ class ContextTests(unittest.TestCase):
     @patch("automation.review.request", return_value=completion())
     def test_missing_changes_cannot_be_clear(self, send):
         def fetch(path):
-            return [dict(file(), changes=3)] if "/files?" in path else get(path)
+            return comparison([dict(file(), changes=3)]) if path.startswith("/compare/") else get(path)
 
         body = review.analyze(fetch, PR, CONFIG)
         self.assertIn("**INCOMPLETE**", body)
@@ -383,7 +393,7 @@ class ReviewTests(unittest.TestCase):
         def fetch(path):
             if path == "/pulls/7":
                 calls["pulls"] += 1
-                return event_pr if calls["pulls"] == 1 else newer
+                return event_pr if calls["pulls"] <= 2 else newer
             return get(path)
 
         config = dict(
@@ -422,9 +432,13 @@ class ReviewTests(unittest.TestCase):
                 ({"state": "open", "draft": False}, f"check unavailable {checkpoint}"),
             ]:
                 with self.subTest(checkpoint=checkpoint, expected=expected):
-                    responses = Mock(side_effect=[*fresh_reads, result])
+                    responses = Mock(side_effect=[draft] * (2 * len(fresh_reads) - 1) + [result])
+                    tip = result.get("base", PR["base"])["sha"] if isinstance(result, dict) else BASE
+                    refs = Mock(side_effect=[branch()] * (2 * len(fresh_reads) - 1) + [branch(tip)])
 
                     def fetch(path):
+                        if path == "/git/ref/heads/main":
+                            return refs()
                         return responses() if path == "/pulls/7" else get(path)
 
                     with (
@@ -439,7 +453,7 @@ class ReviewTests(unittest.TestCase):
                             fetch, dict(CONFIG, DRAFT_ADVISORY_ENABLED="true", GITHUB_OUTPUT=out)
                         )
                         self.assertFalse(out.exists())
-                    self.assertEqual(responses.call_count, len(fresh_reads) + 1)
+                    self.assertEqual(responses.call_count, 2 * len(fresh_reads))
                     send.assert_not_called()
                     self.assertIn(expected, str(report.call_args_list))
                     self.assertNotIn("fixture API detail", str(report.call_args_list))
@@ -492,6 +506,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(values["head"], HEAD)
         config = dict(
             CONFIG,
+            BASE_REF_HASH=values["base_ref_hash"],
             **{
                 key: values[k]
                 for key, k in [("COMMENT", "comment"), ("BASE_SHA", "base"), ("HEAD_SHA", "head")]
@@ -505,10 +520,10 @@ class ReviewTests(unittest.TestCase):
             ([fake], "/issues/7/comments", "POST"),
             ([fake, bot], "/issues/comments/42", "PATCH"),
         ]:
-            api = Mock(side_effect=[comments, PR, {}])
+            api = Mock(side_effect=[comments, PR, branch(), PR, branch(), PR, {}])
             review.publish(api, config)
             api.assert_called_with(endpoint, body={"body": body}, method=method)
         for override in [dict(HEAD_SHA="stale"), dict(BASE_SHA="stale")]:
-            api = Mock(side_effect=[[], PR])
+            api = Mock(side_effect=[[], PR, branch()])
             review.publish(api, dict(config, **override))
-            self.assertEqual(api.call_count, 2)
+            self.assertEqual(api.call_count, 2 if "HEAD_SHA" in override else 3)

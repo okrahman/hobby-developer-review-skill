@@ -11,7 +11,7 @@ import sys
 import time
 from collections import Counter
 from http.client import HTTPException
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from . import models, recovery
@@ -83,7 +83,7 @@ def github(path, **kwargs):
             timeout=6,
             max_bytes=6_000_000 if path.startswith("/git/trees/") else 1_500_000,
         )
-    if path.startswith(("/compare/", "/git/blobs/")):
+    if path.startswith(("/compare/", "/git/blobs/", "/git/ref/heads/")):
         kwargs.update(timeout=6, max_bytes=16000000 if path.startswith("/compare/") else 1600000)
     return request(
         "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
@@ -132,28 +132,64 @@ def _pause(seconds):
     time.sleep(seconds)
 
 
-def draft_current(get, pr, config, checkpoint):
-    try:
+def live_base(get, pr):
+    """PR metadata and its file list can lag behind the target branch."""
+    ref = pr["base"]["ref"]
+    if not isinstance(ref, str) or not ref:
+        raise ValueError("missing target branch")
+    result = get("/git/ref/heads/" + quote(ref, safe="/"))
+    obj = result["object"]
+    if (
+        result["ref"] != "refs/heads/" + ref
+        or obj["type"] != "commit"
+        or not re.fullmatch("[0-9a-f]{40}", obj["sha"])
+    ):
+        raise ValueError("invalid target branch")
+    return obj["sha"]
+
+
+def review_files(get, pr):
+    # Page one contains the entire comparison file list up to GitHub's cap.
+    # Limit commit metadata independently. Never fall back to the stale patch.
+    base, head = pr["base"]["sha"], pr["head"]["sha"]
+    summary(f"- Comparing {base[:12]}...{head[:12]}.")
+    comparison = get(f"/compare/{base}...{head}?per_page=1")
+    files = comparison["files"]
+    if comparison["base_commit"]["sha"] != base or not isinstance(files, list):
+        raise ReviewFailure("INVALID_COMPARISON")
+    if len(files) >= 300:
+        raise ReviewFailure("COMPARISON_FILE_LIMIT")
+    return files, len(files) if pr.get("stale_base") else pr["changed_files"]
+
+
+def snapshot_current(get, pr, config):
+    # Each read can race the other. Repeat the pair and finish on PR state.
+    for _ in range(2):
+        tip = live_base(get, pr)
         live = get(f"/pulls/{pr['number']}")
-        head, base = live["head"], live["base"]
-        head_repo = head["repo"]
         if not (
             live["number"] == pr["number"]
             and live["state"] in ("open", "closed")
             and isinstance(live["draft"], bool)
-            and (head_repo is None or isinstance(head_repo["full_name"], str))
             and all(
                 isinstance(value, str)
-                for value in (head["sha"], base["sha"], base["ref"], base["repo"]["full_name"])
+                for value in (live["head"]["sha"], live["base"]["sha"], live["base"]["ref"])
             )
         ):
             raise ValueError("invalid pull request response")
-        current = (
-            eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
-            and head["sha"] == pr["head"]["sha"]
-            and base["sha"] == pr["base"]["sha"]
-            and base["ref"] == pr["base"]["ref"]
-        )
+        if not (
+            tip == pr["base"]["sha"]
+            and eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
+            and live["head"]["sha"] == pr["head"]["sha"]
+            and live["base"]["ref"] == pr["base"]["ref"]
+        ):
+            return False
+    return True
+
+
+def draft_current(get, pr, config, checkpoint):
+    try:
+        current = snapshot_current(get, pr, config)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn(f"Draft freshness check unavailable {checkpoint}. Skipping review.", summary)
         return False
@@ -568,15 +604,7 @@ def review_current(get, pr, config):
     if draft_mode(config)[0]:
         return draft_current(get, pr, config, "before inference")
     try:
-        live = get(f"/pulls/{pr['number']}")
-        current = (
-            live["number"] == pr["number"]
-            and live["draft"] is False
-            and eligible(live, config["GITHUB_REPOSITORY"])
-            and live["head"]["sha"] == pr["head"]["sha"]
-            and live["base"]["sha"] == pr["base"]["sha"]
-            and live["base"].get("ref") == pr["base"].get("ref")
-        )
+        current = snapshot_current(get, pr, config)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn("Cannot confirm the current pull request. Skipping inference.", summary)
         return False
@@ -597,7 +625,8 @@ def analyze(get, pr, config):
             _pause(DRAFT_QUIET_SECONDS)
             if not draft_current(get, pr, config, "after the quiet period"):
                 return None
-        files = list(pages(get, f"/pulls/{pr['number']}/files", 30))
+        category = "DIFF_UNAVAILABLE"
+        files, count = review_files(get, pr)
         summary(f"- Diff retrieval: {time.monotonic() - started:.1f}s")
         category = "CONFIGURATION_ERROR"
         limits = InputBudget.load(config)
@@ -608,7 +637,7 @@ def analyze(get, pr, config):
         recovery.recover(files, pr, get)
         selection = (
             files,
-            pr["changed_files"],
+            count,
             int(config.get("MAX_DIFF_CHARS", 0)),
             config.get("REVIEW_MODE", "deep"),
             str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
@@ -849,17 +878,22 @@ def run_review(get, config):
     if not eligible(pr, config["GITHUB_REPOSITORY"], *draft_mode(config)):
         summary("Skipped an ineligible pull request.")
         return
-    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    head = pr["head"]["sha"]
     if config.get("EVENT_HEAD") and head != config["EVENT_HEAD"]:
         summary("Skipped a superseded pull request event.")
         return
+    try:
+        base = live_base(get, pr)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        warn("Cannot confirm the target branch. Skipping review.", summary)
+        return
+    pr = dict(pr, base=dict(pr["base"], sha=base), stale_base=pr["base"]["sha"] != base)
     body = analyze(get, pr, config)
     if body is None:
         return
     with open(config["GITHUB_OUTPUT"], "a") as output:
         print(f"head={head}\nbase={base}", file=output)
-        if draft_mode(config)[0]:
-            print(f"base_ref_hash={base_ref_hash(pr)}", file=output)
+        print(f"base_ref_hash={base_ref_hash(pr)}", file=output)
         print("comment=" + base64.b64encode(body.encode()).decode(), file=output)
 
 
@@ -880,15 +914,31 @@ def publish(api, config):
     )
     pr = api(f"/pulls/{number}")
     head, base = config["HEAD_SHA"], config["BASE_SHA"]
-    draft, expected_ref = draft_mode(config)
     analyzed_ref = config.get("BASE_REF_HASH")
-    if (
-        not eligible(pr, config["GITHUB_REPOSITORY"], draft, expected_ref)
-        or pr["head"]["sha"] != head
-        or pr["base"]["sha"] != base
-        or (draft and (not analyzed_ref or base_ref_hash(pr) != analyzed_ref))
-    ):
+
+    def matches_review(current):
+        return (
+            current["number"] == number
+            and eligible(current, config["GITHUB_REPOSITORY"], *draft_mode(config))
+            and current["head"]["sha"] == head
+            and analyzed_ref
+            and base_ref_hash(current) == analyzed_ref
+        )
+
+    if not matches_review(pr):
         summary("Skipped publication because the pull request changed.")
+        return
+
+    def target_matches():
+        try:
+            if live_base(api, pr) == base:
+                return True
+            summary("Skipped publication because the target branch moved.")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            warn("Cannot confirm the target branch. Skipping publication.", summary)
+        return False
+
+    if not target_matches():
         return
 
     # Completed assessments (including coverage-limited INCOMPLETE) always take
@@ -939,6 +989,16 @@ def publish(api, config):
             for scope, run_number in sorted(published_runs.items())
         )
         body += f"\n\n{footer}"
+    # A push or retarget during the ref lookup can leave the old tip unchanged.
+    # The target can also advance during the PR refresh. Check both directions.
+    if not matches_review(api(f"/pulls/{number}")):
+        summary("Skipped publication because the pull request changed.")
+        return
+    if not target_matches():
+        return
+    if not matches_review(api(f"/pulls/{number}")):
+        summary("Skipped publication because the pull request changed.")
+        return
     if existing is None:
         api(path, body={"body": body}, method="POST")
     else:

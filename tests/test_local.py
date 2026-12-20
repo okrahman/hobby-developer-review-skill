@@ -119,9 +119,12 @@ class InstallationTests(unittest.TestCase):
         from automation.context import TARGETS
         from automation.supplement import EXCERPTS, LIMITS
 
-        readme = (ROOT / "README.md").read_text()
+        guides = ROOT / "docs"
+        local = (guides / "local.md").read_text()
+        context = (guides / "context.md").read_text()
+        costs = (guides / "costs.md").read_text()
         for mode, (minutes, checks, reviewers) in clock.LIMITS.items():
-            self.assertIn(f"| {mode.title()} | {minutes} | {checks} | {reviewers} |", readme)
+            self.assertIn(f"| {mode.title()} | {minutes} | {checks} | {reviewers} |", local)
             self.assertIn(
                 f"| {minutes} | {checks} | {reviewers} |", (SKILL / "SKILL.md").read_text()
             )
@@ -129,7 +132,7 @@ class InstallationTests(unittest.TestCase):
             sources, tests = EXCERPTS[mode]
             self.assertIn(
                 f"| {mode.title()} | {tickets} | {text:,} | {source:,} | {files} | {sources} | {tests} |",
-                readme,
+                context,
             )
             tokens = TARGETS[mode]
-            self.assertIn(f"| {mode.title()} | Unlimited | {tokens:,} | 3 |", readme)
+            self.assertIn(f"| {mode.title()} | Unlimited | {tokens:,} | 3 |", costs)

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 import yaml
-from test_review import CONFIG, EMPTY, PR, completion, file, get
+from test_review import CONFIG, EMPTY, PR, comparison, completion, file, get
 
 from automation import context, review
 from automation.supplement import Supplement
@@ -41,8 +41,8 @@ class Budgets(unittest.TestCase):
         pr = dict(PR, changed_files=12)
 
         def fetch(path):
-            if "/files?" in path:
-                return files
+            if path.startswith("/compare/"):
+                return comparison(files)
             return pr if path == "/pulls/7" else get(path)
 
         with (
