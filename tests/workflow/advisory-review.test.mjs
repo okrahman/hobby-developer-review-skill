@@ -470,12 +470,16 @@ test('one disposable job, no hosted validation, analysis or publication on the C
   assert.equal(shared.on.workflow_call.inputs.c3d_label.default, '');
   assert.equal(c3d.outputs, undefined);
   assert.deepEqual(c3d.permissions, {contents: 'read', checks: 'read', 'pull-requests': 'write'});
-  assert.deepEqual(c3d.concurrency, publish.concurrency);
   assert.equal(c3d['runs-on'], '${{ inputs.c3d_label }}');
   const valid = 'c3d-' + 'a1'.repeat(16);
   const inputs = {c3d_enabled:true, c3d_label:valid, draft_advisory_enabled:true,
     draft_advisory_base_ref:'main', budget_preview:false, github_issues_enabled:false};
-  const github = {...githubContext({draft:true}), event_name:'pull_request'};
+  const github = {...githubContext({draft:true}), event_name:'pull_request', workflow_ref: `${repository}/.github/workflows/draft.yml@refs/pull/7/merge`};
+  const preview = {...inputs, budget_preview:true};
+  assert.equal(c3d.concurrency.queue, publish.concurrency.queue);
+  assert.equal(groupKey(c3d.concurrency.group, github, inputs), groupKey(publish.concurrency.group, github, inputs));
+  assert.notEqual(groupKey(c3d.concurrency.group, github, preview), groupKey(publish.concurrency.group, github, inputs));
+  assert.notEqual(groupKey(shared.concurrency.group, github, preview), groupKey(shared.concurrency.group, github, inputs));
   const needs = {analyze: {outputs: {comment:'old'}}};
   for (const [changes, allowed] of [
     [{},true], [{c3d_label:''},false], [{c3d_label:'ubuntu-latest'},false],
@@ -498,6 +502,8 @@ test('one disposable job, no hosted validation, analysis or publication on the C
   assert.deepEqual(c3d.steps.slice(1,4),analyze.steps.slice(0,3));
   assert.deepEqual(c3d.steps.slice(4).map(s=>s.id), ['preflight','review','comment']);
   assert.deepEqual(c3d.steps.filter(s=>s.env?.REVIEW_API_KEY || s.env?.LINEAR_API_KEY).map(s=>s.id),['review']);
+  const { env } = c3d.steps.find(s => s.id === 'review');
+  assert.equal(evaluate(env.LINEAR_ENABLED, { inputs: {...inputs, linear_enabled:true}, secrets:{} }), 'true');
   assert.equal(c3d.steps.at(-1).env.COMMENT, undefined);
   assert.equal(c3d.steps.at(-1).run.includes('publish-local'), true);
 });

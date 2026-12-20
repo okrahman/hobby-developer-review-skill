@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from test_review import BASE, CONFIG, HEAD, PR, branch
+from test_review import BASE, CONFIG, HEAD, PR, branch, completion, get
 
 from automation import review
 
@@ -67,3 +67,31 @@ class Disposable(unittest.TestCase):
                 paid.assert_not_called()
                 review.publish_local(self.api, self.cfg)
         self.assertFalse(any(item.kwargs for item in self.api.call_args_list))
+
+    def test_missing_linear_key_is_reported_in_comment(self):
+        self.pr["body"] = "See DEMO-1 for requirements."
+        cfg = dict(
+            self.cfg,
+            LINEAR_ENABLED="true",
+            LINEAR_TEAM_KEYS="DEMO",
+            LINEAR_API_KEY="",
+            EXPANDED_CONTEXT="false",
+        )
+
+        def fetch(path, **kwargs):
+            if path.startswith("/compare/") or path.startswith("/contents/"):
+                return get(path)
+            return self.get(path, **kwargs)
+
+        api = Mock(side_effect=fetch)
+        with (
+            patch.object(review, "_pause"),
+            patch.object(review, "request", return_value=completion()) as provider,
+        ):
+            review.run_review(api, cfg)
+        provider.assert_called_once()
+        review.publish_local(api, cfg)
+        self.assertEqual(api.call_args.kwargs["method"], "POST")
+        comment = api.call_args.kwargs["body"]["body"]
+        self.assertIn("Linear configuration unavailable", comment)
+        self.assertNotIn("DEMO-1", comment)

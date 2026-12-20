@@ -47,6 +47,44 @@ With draft mode enabled, only first attempts for eligible drafts can analyze or 
 
 This repository defers CI for events received while a PR is a draft. A test run already scheduled by a ready event may finish if the PR moves back to draft.
 
+### Disposable C3D runners
+
+GitHub.com requires the reusable workflow and its caller to have the same owner for access to the caller's self-hosted runner. For a different owner, place the reviewed reviewer checkout in the calling repository or maintain a pinned public mirror under the caller's owner. Use a full commit SHA. The reviewer checks out the workflow's own repository and revision for its Python code and skill files. [GitHub's reusable runner rules](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#self-hosted-runners)
+
+Use a trusted provisioner that checks actors and draft eligibility before invoking the reusable workflow. Generate and validate the `c3d-` label with 32 random lowercase hexadecimal characters in trusted code. Bind an isolated, ephemeral runner to that job. The worker needs Bash, Git, a compatible Actions runner and Python 3.10 or newer with PyYAML available to `/usr/bin/python3`. Bake these into the trusted VM image. For Ubuntu, PyYAML is available as `python3-yaml`.
+
+Grant all four permissions on the calling job. GitHub validates permissions requested by skipped jobs too, so the hosted job still requires `issues: read` on the caller when issue lookup is disabled. C3D itself receives contents and checks read access and pull-request write access. [GitHub's permission rules](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#supported-keywords-for-jobs-that-call-a-reusable-workflow)
+
+```yaml
+permissions:
+  contents: read
+  checks: read
+  issues: read
+  pull-requests: write
+uses: OWNER/REVIEWER/.github/workflows/review.yml@REVIEWED_SHA
+with:
+  model: ${{ vars.REVIEW_MODEL }}
+  draft_advisory_enabled: true
+  draft_advisory_base_ref: main
+  c3d_enabled: true
+  c3d_label: ${{ needs.provision.outputs.c3d_label }}
+  github_issues_enabled: false
+secrets:
+  REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+```
+
+Add `needs: provision` to the calling job when its trusted provisioner is a preceding job. Fix the provider endpoint in trusted configuration. If you enable Linear, supply its named secret and team keys. A missing key leaves a coverage note in the published review.
+
+Run the launcher outside the disposable worker. Give each C3D review a dedicated workflow run, because GitHub cancels the whole run when a worker misses its startup deadline. When the launcher provisions the worker, record an absolute deadline, for example 120 seconds after launch. As soon as the launcher has the first attempt's trusted `workflow_job` queued event, verify the repository, run, job and label against its own record and start the [deadline helper](../scripts/c3d_startup_deadline.py) alongside provisioning. Use the recorded deadline on retries and run the helper on a host with `gh` and a repository-scoped `Actions: write` credential.
+
+```bash
+python3 scripts/c3d_startup_deadline.py --repo "$repository" \
+  --run-id "$run_id" --job-id "$job_id" --label "$runner_label" \
+  --deadline "$startup_deadline"
+```
+
+Keep the cancellation credential in the launcher. If GitHub accepts cancellation, monitor the run to completion and tear down the worker. Also tear down on success and failure. Investigate an unconfirmed cancellation before retrying. Live C3D reviews share the per-PR write queue with hosted publishers. C3D previews have their own queue and skip inference and writes. The worker's execution timeout starts after scheduling, so the launcher's deadline is needed to release the shared queue when a worker fails to start. [GitHub's runner queue limits](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#routing-precedence-for-self-hosted-runners) · [Cancel a workflow run](https://docs.github.com/en/rest/actions/workflow-runs#cancel-a-workflow-run)
+
 ## Stable advisory releases
 
 The `@advisory-stable` tag moves to the latest published GitHub Release, excluding drafts and prereleases. Callers that use it adopt those releases automatically. To operate the [tag updater](../.github/workflows/advisory-stable-release.yml), install a dedicated GitHub App on this repository with **Contents** and **Workflows** write permissions. Set the `ADVISORY_STABLE_APP_ID` Actions variable and the `ADVISORY_STABLE_APP_PRIVATE_KEY` Actions secret here. The consuming repositories only need their usual review credentials.

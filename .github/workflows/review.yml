@@ -108,6 +108,7 @@ permissions: {}
 concurrency:
   group: >-
     hobby-review-${{ github.repository }}-${{
+      !(inputs.c3d_enabled && inputs.budget_preview) &&
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
       ((!inputs.draft_advisory_enabled &&
         format('{0}-{1}', github.workflow_ref, github.event.pull_request.number)) ||
@@ -190,7 +191,7 @@ jobs:
           DRAFT_ADVISORY_ENABLED: ${{ inputs.draft_advisory_enabled }}
           DRAFT_ADVISORY_EXPECTED_BASE_REF: ${{ inputs.draft_advisory_base_ref }}
           REVIEW_GITHUB_ISSUES_ENABLED: ${{ inputs.github_issues_enabled }}
-          LINEAR_ENABLED: ${{ inputs.linear_enabled && (!inputs.c3d_enabled || secrets.LINEAR_API_KEY != '') }}
+          LINEAR_ENABLED: ${{ inputs.linear_enabled }}
           ALLOW_PRIVATE_PROSE: ${{ inputs.allow_private_prose }}
           LINEAR_TEAM_KEYS: ${{ inputs.linear_team_keys }}
           LINEAR_API_KEY: ${{ inputs.linear_enabled && secrets.LINEAR_API_KEY || '' }}
@@ -213,7 +214,7 @@ jobs:
         run: /usr/bin/python3 -m automation.review analyze
 
   publish:
-    concurrency: &publication
+    concurrency:
       group: hobby-publish-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
       queue: max
     needs: analyze
@@ -258,7 +259,7 @@ jobs:
         run: python3 -m automation.review publish
 
   # The caller generates and validates the label before invoking this job.
-  # Keep publication serialized with the hosted publisher for the same PR.
+  # Live runs share the hosted publication queue. Previews cannot publish.
   c3d:
     if: >-
       inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') &&
@@ -271,7 +272,11 @@ jobs:
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == inputs.draft_advisory_base_ref
     runs-on: ${{ inputs.c3d_label }}
-    concurrency: *publication
+    concurrency:
+      group: >-
+        ${{ inputs.budget_preview && format('hobby-c3d-preview-{0}-{1}', github.run_id, github.run_attempt) ||
+            format('hobby-publish-{0}-{1}', github.repository, github.event.pull_request.number) }}
+      queue: max
     timeout-minutes: 25
     permissions:
       contents: read
@@ -309,6 +314,10 @@ jobs:
           fi
           if [[ $WANT_LINEAR == true && $HAS_LINEAR != true ]]; then
             echo "::warning::Missing Linear key. Reviewing without Linear."
+          fi
+          if ! /usr/bin/python3 -c 'import sys; import yaml; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+            echo "::error::The C3D worker needs Python 3.10 or newer and PyYAML at /usr/bin/python3."
+            exit 1
           fi
           /usr/bin/python3 -m automation.review preflight
       - name: Analyze static evidence

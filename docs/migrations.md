@@ -4,6 +4,10 @@
 
 Check the revision in the calling workflow before upgrading. The [current settings](costs.md) describe this checkout. Each section below describes a specific version transition.
 
+## Upgrading an opt-in C3D caller
+
+Keep the four existing caller permissions, including `issues: read`. Check that the pinned reviewer shares the caller's owner and that `/usr/bin/python3` on the trusted worker image can import PyYAML. Configure a startup deadline in the launcher before using the revised pin. See the [C3D setup guide](automation.md#disposable-c3d-runners) for the caller configuration and deadline helper.
+
 ## Moving from v2.3.0 to three passes
 
 **Upgrade impact.** Existing callers adopting this revision can pay for three requests and send more related context in Deep mode. To keep single-pass reviews with automatic depth while following `@advisory-stable`, pin `@v2.3.0` before the tag advances. Then switch to the new revision and set both `review_turns: 1` and `review_mode: auto` in the same change. Older revisions do not accept `review_turns`. Mode and request count are independent.
