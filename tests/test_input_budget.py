@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
-from test_review import CONFIG, HEAD, PR, REPO, completion, file, get
+from test_review import CONFIG, HEAD, PR, REPO, comparison, completion, file, get
 
 from automation import context, review, workflows
 from automation.budget import InputBudget
@@ -18,7 +18,7 @@ from automation.supplement import Supplement
 class ReviewCase(unittest.TestCase):
     def run_case(self, files, **kwargs):
         def fetch(path):
-            return files if "/files?" in path else get(path)
+            return comparison(files) if path.startswith("/compare/") else get(path)
 
         with (
             patch("automation.review.summary") as summary,

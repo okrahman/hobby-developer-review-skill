@@ -1,0 +1,52 @@
+# Workflow migration guide
+
+[Back to the quickstarts](../README.md)
+
+Check the revision in the calling workflow before upgrading. The [current settings](costs.md) describe this checkout. Each section below describes a specific version transition.
+
+## Moving from v2.3.0 to three passes
+
+**Upgrade impact.** Existing callers adopting this revision can pay for three requests and send more related context in Deep mode. To keep single-pass reviews with automatic depth while following `@advisory-stable`, pin `@v2.3.0` before the tag advances. Then switch to the new revision and set both `review_turns: 1` and `review_mode: auto` in the same change. Older revisions do not accept `review_turns`. Mode and request count are independent.
+
+## Linear privacy
+
+**Upgrade from v2.2.2 with Linear enabled.** v2.3.0 publishes the model’s explanation, impact and suggested fix at each verified finding location by default. Anyone who can read the PR may learn private requirements, including on public repositories. Filtering ticket IDs and links cannot prevent disclosure through prose. Only use this default when the PR audience may see the selected ticket content.
+
+To retain category-only comments, set the following on the calling job when switching to a revision that supports the input. Older pinned workflows do not accept it. If you follow `@advisory-stable` and need to avoid disclosure during the transition, pin v2.2.2 until you can upgrade the reference and input together.
+
+```yaml
+with:
+  linear_enabled: true
+  allow_private_prose: false
+```
+
+Both settings keep Linear criteria numbered and suppress free-form gaps, limitations and escalation reasons on reviews with Linear context. Linear retrieval still requires explicit enablement.
+
+## Upgrading to v2.2.2
+
+**Callers following `@advisory-stable` may send more source and ticket context to the provider and incur higher costs automatically.** Review provider sharing permissions before upgrading. Omit limits for full-PR selection or set `max_diff_chars: 150000` to keep the old overall ceiling. Smaller mode ceilings no longer apply. Existing explicit caps still apply. Use `max_input_tokens` for a separate input limit. Preview first to inspect projected usage. No new secrets are required.
+
+## Upgrading to v2.2.1
+
+**Expanded context is on by default.** When a caller upgrades from v2.2.0 and omits `expanded_context`, the model provider can receive redacted excerpts from unchanged files in the reviewed repository. This can increase input costs. Callers following `@advisory-stable` adopt the change at release. Callers pinned to v2.2.0 keep their current behavior.
+
+## Migration from v2.1.0
+
+Earlier releases applied mode-specific output ceilings. In v2.2.0, a missing or zero `max_output_tokens` uses the provider default. A positive integer passes through unchanged, even if the previous mode ceiling was lower. The default diff ceiling rises from 100,000 to 150,000 characters. Review both settings before upgrading.
+
+## Upgrade from v2.0.0
+
+In the **calling** repository, change the reference to `okrahman/hobby-developer-review-skill/.github/workflows/review.yml@v2.3.0`. Add `issues: read` alongside `contents: read`, `checks: read`, and `pull-requests: write`. The shared analysis job requests this permission even with lookup off. Callers pinned to v2.0.0 are unchanged. Add the desired settings to the existing job.
+
+```yaml
+with:
+  pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+  model: ${{ vars.REVIEW_MODEL }}
+  github_issues_enabled: true
+  linear_enabled: true
+  linear_team_keys: "HER,APP"
+  expanded_context: true
+secrets:
+  REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+  LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+```

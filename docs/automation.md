@@ -1,0 +1,57 @@
+# GitHub Actions setup
+
+[Back to the quickstarts](../README.md)
+
+Start with the [workflow quickstart](../README.md#automate-pr-reviews). The settings below describe this checkout. Check the inputs supported by your pinned revision before changing the caller.
+
+The [shared workflow](../.github/workflows/review.yml) is invoked through [GitHub reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows). Each project chooses its version. The examples target `@v2.3.0`. To try unreleased features, use the full SHA of the reviewed implementation. For an immutable pin, replace the tag with the full commit SHA returned by `git rev-parse 'v2.3.0^{commit}'` after fetching tags. Review changes before updating the pin. The workflow loads the skill from its own revision.
+
+## Preview without inference
+
+Copy an updated caller and use **Actions → Review PR → Run workflow** on the default branch. Enter a PR number and check **Preview review budget only**. Custom callers can pass `budget_preview: true` to the shared workflow. The preview runs the same eligibility checks and evidence selection as a live review. It skips model invocation and publication, leaving any existing comment alone. Runner time and optional evidence services may incur charges. No inference key is needed for preview.
+
+Preview and live review use the same selection and estimation logic. Open the run summary to compare the initial and selected modes, configured and effective diff budgets, full, partial and omitted files, eligible coverage, criteria and response suggestion. Live reviews also show the submitted diff size, duration, status and available token usage, including reasoning tokens when reported.
+
+## Provider settings
+
+The default [OpenRouter endpoint](https://openrouter.ai/docs/api/reference/overview) accepts OpenAI-compatible Chat Completions requests. For another compatible service, change the caller's `with` block. Use a trusted HTTPS base URL and omit the final `/chat/completions`.
+
+```yaml
+with:
+  pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+  model: ${{ vars.REVIEW_MODEL }}
+  api_base_url: https://openrouter.ai/api/v1
+  review_mode: auto
+  budget_preview: false
+```
+
+Use `auto`, `quick`, `risk`, `release`, or `deep`. Classification uses simple path and patch signals. Override the mode upward for a subtle risk. Set the model with the caller's `REVIEW_MODEL` variable. The workflow leaves reasoning effort at the provider default. Review depth is independent of that setting. The model must return a single JSON object as text.
+
+For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **before** configuring the key, and use an OpenAI Chat Completions model ID as `REVIEW_MODEL`. Otherwise the default destination is OpenRouter. The workflow validates findings, calculates the verdict, and posts or updates the bot's comment. Provider errors and malformed responses produce an INCOMPLETE diagnostic when there is no completed review for those commits.
+
+## Reruns and restricted callers
+
+In v2.2.0, automatic first attempts for the same PR and caller workflow ref can cancel superseded work. When migrating existing callers, include `github.workflow_ref` alongside the PR number in the automatic group. This separates workflows with identical display names. For a restricted caller, remove outer concurrency so the actor check runs before cancellation in the reusable workflow. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](../examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and verifies the live PR head and base before posting. For the same caller and commit pair, a completed review from a higher-numbered run takes precedence.
+
+A failure to obtain or render a review cannot displace a completed assessment of the same head and base, even across callers. The failed run still reports its diagnostic in Actions. If no completed assessment exists for those commits, the bot can post a failure message. A completed review can replace that message even when it started earlier. An assessment that returns `INCOMPLETE` because of coverage gaps counts as completed. For older comments without commit metadata, a failure leaves the review intact unless the heading identifies a different head. A completed assessment can still replace it.
+
+The [restricted example](../examples/pr-review-restricted.yml) requires the repository variable `REVIEW_ALLOWED_ACTORS` to be a JSON array of GitHub logins such as `["maintainer","release-bot[bot]"]`. It checks the original actor, the rerun actor and, for automatic reviews, the PR author. An authorized manual dispatch can review another author's eligible PR from the default branch. An empty list disables this caller. The other examples omit this restriction.
+
+Treat the actor check as a scheduling rule. Contributors with write access may change PR workflows. [GitHub's secure use guidance](https://docs.github.com/en/actions/reference/security/secure-use) explains repository-secret access. Restrict write access, pin the trusted reusable workflow to a reviewed full SHA, pass only named secrets and use dedicated limited credentials. If writers are untrusted, keep privileged jobs in a trusted default-branch workflow and use protected environments with required reviewers for jobs that consume environment secrets. The supplied reusable workflow accepts repository secrets directly and does not itself enforce environment approval. Analyze PR data without executing proposed code. Keep comment writes in the separate publishing job.
+
+## Draft advisory reviews
+
+To opt in, pin a revision that supports `draft_advisory_enabled: true` and allow the `opened`, `reopened`, `synchronize`, and `converted_to_draft` pull request events. The [repository caller](../.github/workflows/advisory-review.yml) shows how to restrict trusted authors and actors before calling the reviewer. Set `draft_advisory_base_ref` to restrict the base branch. An empty value accepts any base branch in the same repository.
+
+With draft mode enabled, only first attempts for eligible drafts can analyze or publish. Draft reviews omit CI status. The reviewer checks live draft state, the base branch and both commit SHAs before each model request and again before publication. Retargeting a draft to a different branch at the same commit also prevents publication. Keep ready PR reviews and manual dispatch on callers with draft mode off. If a required CI check is deferred for drafts, reserve its name for runs that execute the tests.
+
+This repository defers CI for events received while a PR is a draft. A test run already scheduled by a ready event may finish if the PR moves back to draft.
+
+## Stable advisory releases
+
+The `@advisory-stable` tag moves to the latest published GitHub Release, excluding drafts and prereleases. Callers that use it adopt those releases automatically. To operate the [tag updater](../.github/workflows/advisory-stable-release.yml), install a dedicated GitHub App on this repository with **Contents** and **Workflows** write permissions. Set the `ADVISORY_STABLE_APP_ID` Actions variable and the `ADVISORY_STABLE_APP_PRIVATE_KEY` Actions secret here. The consuming repositories only need their usual review credentials.
+
+The updater requires an immutable release before it creates or advances `advisory-stable`. The published v2.1.0 release can stay on its current commit. To protect release tags in GitHub:
+
+1. Enable **Release immutability** in the repository settings before publishing the next release. GitHub applies this setting to future releases. [GitHub setup instructions](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
+2. Create an active tag ruleset matching exactly `refs/tags/v2.1.0`. Select **Restrict updates** and **Restrict deletions** with an empty bypass list. The separate `advisory-stable` tag needs to move when a new immutable release is published.

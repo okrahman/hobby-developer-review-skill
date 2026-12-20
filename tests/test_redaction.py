@@ -8,7 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from test_review import CONFIG, HEAD, PR, completion, file, get
+from test_review import CONFIG, HEAD, PR, comparison, completion, file, get
 
 from automation import context, redaction, review, workflows
 
@@ -178,8 +178,8 @@ class Redaction(unittest.TestCase):
         reads = []
 
         def fetch(path):
-            if "/files?" in path:
-                return files
+            if path.startswith("/compare/"):
+                return comparison(files)
             if path.startswith("/contents/c"):
                 reads.append(path)
                 return dict(
@@ -214,8 +214,8 @@ class Redaction(unittest.TestCase):
         files = [added(caller, text), added("config.yaml", target)]
 
         def fetch(path):
-            if "/files?" in path:
-                return files
+            if path.startswith("/compare/"):
+                return comparison(files)
             if "/git/trees/" in path:
                 return {"tree": [], "truncated": False}
             for name, source in [(caller, text), (local, target)]:

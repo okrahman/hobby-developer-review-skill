@@ -149,56 +149,47 @@ def live_base(get, pr):
 
 
 def review_files(get, pr):
-    if not pr.get("stale_base"):
-        return list(pages(get, f"/pulls/{pr['number']}/files", 30)), pr["changed_files"]
-
     # Page one contains the entire comparison file list up to GitHub's cap.
     # Limit commit metadata independently. Never fall back to the stale patch.
     base, head = pr["base"]["sha"], pr["head"]["sha"]
-    summary(f"- PR base was stale. Comparing {base[:12]}...{head[:12]}.")
+    summary(f"- Comparing {base[:12]}...{head[:12]}.")
     comparison = get(f"/compare/{base}...{head}?per_page=1")
     files = comparison["files"]
     if comparison["base_commit"]["sha"] != base or not isinstance(files, list):
         raise ReviewFailure("INVALID_COMPARISON")
     if len(files) >= 300:
         raise ReviewFailure("COMPARISON_FILE_LIMIT")
-    return files, len(files)
+    return files, len(files) if pr.get("stale_base") else pr["changed_files"]
 
 
-def base_current(get, pr, live, initial_tip):
-    # Only the pinned comparison is independent of the PR's reported base.
-    # Bracket the PR read with ref lookups to catch a move during either read.
-    expected = pr["base"]["sha"]
-    return (
-        initial_tip == expected
-        and live["base"]["ref"] == pr["base"]["ref"]
-        and (pr.get("stale_base") or live["base"]["sha"] == expected)
-        and live_base(get, pr) == expected
-    )
-
-
-def draft_current(get, pr, config, checkpoint):
-    try:
-        current_base = live_base(get, pr)
+def snapshot_current(get, pr, config):
+    # Each read can race the other. Repeat the pair and finish on PR state.
+    for _ in range(2):
+        tip = live_base(get, pr)
         live = get(f"/pulls/{pr['number']}")
-        head, base = live["head"], live["base"]
-        head_repo = head["repo"]
         if not (
             live["number"] == pr["number"]
             and live["state"] in ("open", "closed")
             and isinstance(live["draft"], bool)
-            and (head_repo is None or isinstance(head_repo["full_name"], str))
             and all(
                 isinstance(value, str)
-                for value in (head["sha"], base["sha"], base["ref"], base["repo"]["full_name"])
+                for value in (live["head"]["sha"], live["base"]["sha"], live["base"]["ref"])
             )
         ):
             raise ValueError("invalid pull request response")
-        current = (
-            eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
-            and head["sha"] == pr["head"]["sha"]
-            and base_current(get, pr, live, current_base)
-        )
+        if not (
+            tip == pr["base"]["sha"]
+            and eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
+            and live["head"]["sha"] == pr["head"]["sha"]
+            and live["base"]["ref"] == pr["base"]["ref"]
+        ):
+            return False
+    return True
+
+
+def draft_current(get, pr, config, checkpoint):
+    try:
+        current = snapshot_current(get, pr, config)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn(f"Draft freshness check unavailable {checkpoint}. Skipping review.", summary)
         return False
@@ -613,15 +604,7 @@ def review_current(get, pr, config):
     if draft_mode(config)[0]:
         return draft_current(get, pr, config, "before inference")
     try:
-        current_base = live_base(get, pr)
-        live = get(f"/pulls/{pr['number']}")
-        current = (
-            live["number"] == pr["number"]
-            and live["draft"] is False
-            and eligible(live, config["GITHUB_REPOSITORY"])
-            and live["head"]["sha"] == pr["head"]["sha"]
-            and base_current(get, pr, live, current_base)
-        )
+        current = snapshot_current(get, pr, config)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn("Cannot confirm the current pull request. Skipping inference.", summary)
         return False
@@ -1012,6 +995,9 @@ def publish(api, config):
         summary("Skipped publication because the pull request changed.")
         return
     if not target_matches():
+        return
+    if not matches_review(api(f"/pulls/{number}")):
+        summary("Skipped publication because the pull request changed.")
         return
     if existing is None:
         api(path, body={"body": body}, method="POST")

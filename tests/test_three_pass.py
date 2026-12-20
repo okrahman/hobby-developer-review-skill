@@ -82,7 +82,7 @@ class HostedTurns(unittest.TestCase):
         self.assertNotIn("first-only", json.dumps(b))
         self.assertIn("Independently", b[2]["content"])
         self.assertIn("deduplicate", c[2]["content"])
-        api = Mock(side_effect=[[], PR, branch(), PR, branch(), {}])
+        api = Mock(side_effect=[[], PR, branch(), PR, branch(), PR, {}])
         review.publish(
             api,
             dict(
@@ -94,7 +94,7 @@ class HostedTurns(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            [x.kwargs.get("method") for x in api.call_args_list], [None] * 5 + ["POST"]
+            [x.kwargs.get("method") for x in api.call_args_list], [None] * 6 + ["POST"]
         )
         body = api.call_args.kwargs["body"]["body"]
         self.assertIn("verified", body)
@@ -192,8 +192,8 @@ class HostedTurns(unittest.TestCase):
                 TimeoutError(),
             ):
                 with self.subTest(after=after, stale=stale):
-                    # Initial read, quiet period, then one check per paid pass.
-                    live = Mock(side_effect=[draft] * (2 + after) + [stale])
+                    # Initial read, quiet period, then two reads per paid pass.
+                    live = Mock(side_effect=[draft] * (3 + 2 * after) + [stale])
                     tip = stale["base"]["sha"] if isinstance(stale, dict) else BASE
                     refs = Mock(side_effect=[branch()] * (3 + 2 * after) + [branch(tip)])
 
@@ -242,9 +242,9 @@ class HostedTurns(unittest.TestCase):
             api = Mock(side_effect=[[], live])
             review.publish(api, dict(publish_config, BASE_REF_HASH=ref_hash))
             self.assertEqual(api.call_count, 2)
-        api = Mock(side_effect=[[], draft, branch(), draft, branch(), {}])
+        api = Mock(side_effect=[[], draft, branch(), draft, branch(), draft, {}])
         review.publish(api, publish_config)
-        self.assertEqual([c.kwargs.get("method") for c in api.call_args_list], [None] * 5 + ["POST"])
+        self.assertEqual([c.kwargs.get("method") for c in api.call_args_list], [None] * 6 + ["POST"])
         body = api.call_args.kwargs["body"]["body"]
         self.assertIn("Pass 3/3", body)
         self.assertNotIn("**CI status**", body)
@@ -258,7 +258,7 @@ class HostedTurns(unittest.TestCase):
             dict(PR, head=dict(PR["head"], repo={"full_name": "fork/project"})),
         ]:
             for after in range(4):
-                live = Mock(side_effect=[PR] * (1 + after) + [stale])
+                live = Mock(side_effect=[PR] * (1 + 2 * after) + [stale])
                 refs = Mock(side_effect=[branch()] * (1 + 2 * after) + [branch(stale["base"]["sha"])])
 
                 def fetch(path, live=live, **kwargs):
@@ -295,7 +295,7 @@ class HostedTurns(unittest.TestCase):
                         self.assertFalse(
                             any(call.kwargs for call in api.call_args_list)
                         )
-                    self.assertEqual(live.call_count, 2 + after)
+                    self.assertEqual(live.call_count, 2 + 2 * after)
 
     def test_unconfirmed_or_retargeted_pull_stops_inference(self):
         for change in (
@@ -304,7 +304,7 @@ class HostedTurns(unittest.TestCase):
             dict(PR, draft=None),
             dict(PR, base=dict(PR["base"], ref="other")),
         ):
-            live = Mock(side_effect=[PR, change])
+            live = Mock(side_effect=[PR, PR, change])
 
             def fetch(path, live=live):
                 return live() if path == "/pulls/7" else get(path)
@@ -355,7 +355,7 @@ class HostedTurns(unittest.TestCase):
             fetch = Mock(side_effect=get)
             with patch.object(review, "request", side_effect=slow) as send:
                 body = review.analyze(fetch, PR, dict(DEFAULTS, MODEL_TIMEOUT_SECONDS=20))
-        self.assertEqual(sum(c.args[0] == "/pulls/7" for c in fetch.call_args_list), 2)
+        self.assertEqual(sum(c.args[0] == "/pulls/7" for c in fetch.call_args_list), 4)
         self.assertEqual([c.kwargs["timeout"] for c in send.call_args_list], [20, 10])
         self.assertIn("REQUEST_TIMEOUT", body)
         self.assertTrue(body.endswith(review.FALLBACK))
@@ -369,7 +369,7 @@ class HostedTurns(unittest.TestCase):
             def fetch(path):
                 if path == "/pulls/7":
                     self.assertEqual(timer.call_args.args, (review.signal.ITIMER_REAL, 5))
-                    clock.return_value += 3
+                    clock.return_value += 1.5
                 return get(path)
 
             body = review.analyze(fetch, PR, dict(DEFAULTS, MODEL_TIMEOUT_SECONDS=5))
