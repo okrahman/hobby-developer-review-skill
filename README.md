@@ -54,6 +54,8 @@ The [shared workflow](.github/workflows/review.yml) defaults to **Deep review in
 
 With `auto` the host chooses a minimum mode from changed paths and patch content. A higher Risk or Release recommendation needs a valid changed-line citation and explanation. Diff size never sets depth.
 
+**Target branch.** The hosted reviewer resolves the PR’s target branch directly and checks it again before each paid request and publication. If GitHub reports an older PR base, the reviewer compares the live target commit with the PR head and reads base guidance from that target commit. The normal paginated PR file list remains available when the base matches. [GitHub limits comparisons to 300 files](https://docs.github.com/en/rest/commits/commits#compare-two-commits). At that limit the reviewer reports `INCOMPLETE` without inference because the file list may be truncated. This applies automatically to callers following `@advisory-stable` once the release reaches that tag.
+
 **Timing and failures.** All passes share a 600-second deadline by default. Analysis and publication jobs retain separate 25-minute and three-minute limits. Before each paid request, the reviewer checks that the PR is still open, ready and on the same head and base. A change or an unavailable freshness check stops the review without publishing. A model error stops the sequence. Partial reviews are never published. The usual incomplete diagnostic cannot replace a completed review of the same commits. Each eligible rerun can incur another charge.
 
 ## Keeping AI review costs under control

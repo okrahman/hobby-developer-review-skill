@@ -21,7 +21,7 @@ PR = {
     "draft": False,
     "changed_files": 1,
     "head": {"sha": HEAD, "repo": {"full_name": REPO}},
-    "base": {"sha": BASE, "repo": {"full_name": REPO}},
+    "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
 }
 CONFIG = dict(
     GITHUB_REPOSITORY=REPO,
@@ -43,7 +43,13 @@ def file(path="fmt.py", code="return 2"):
     )
 
 
+def branch(sha=BASE, ref="main"):
+    return {"ref": "refs/heads/" + ref, "object": {"type": "commit", "sha": sha}}
+
+
 def get(path):
+    if path == "/git/ref/heads/main":
+        return branch()
     if path == "/pulls/7":
         return PR
     if path.startswith("/pulls/7/files?"):
@@ -425,6 +431,10 @@ class ReviewTests(unittest.TestCase):
                     responses = Mock(side_effect=[*fresh_reads, result])
 
                     def fetch(path):
+                        if path == "/git/ref/heads/main":
+                            if responses.call_count > len(fresh_reads):
+                                return branch(result["base"]["sha"])
+                            return branch()
                         return responses() if path == "/pulls/7" else get(path)
 
                     with (
@@ -492,6 +502,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(values["head"], HEAD)
         config = dict(
             CONFIG,
+            BASE_REF_HASH=values["base_ref_hash"],
             **{
                 key: values[k]
                 for key, k in [("COMMENT", "comment"), ("BASE_SHA", "base"), ("HEAD_SHA", "head")]
@@ -505,10 +516,10 @@ class ReviewTests(unittest.TestCase):
             ([fake], "/issues/7/comments", "POST"),
             ([fake, bot], "/issues/comments/42", "PATCH"),
         ]:
-            api = Mock(side_effect=[comments, PR, {}])
+            api = Mock(side_effect=[comments, PR, branch(), {}])
             review.publish(api, config)
             api.assert_called_with(endpoint, body={"body": body}, method=method)
         for override in [dict(HEAD_SHA="stale"), dict(BASE_SHA="stale")]:
-            api = Mock(side_effect=[[], PR])
+            api = Mock(side_effect=[[], PR, branch()])
             review.publish(api, dict(config, **override))
-            self.assertEqual(api.call_count, 2)
+            self.assertEqual(api.call_count, 2 if "HEAD_SHA" in override else 3)

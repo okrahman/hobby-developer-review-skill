@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import yaml
-from test_review import BASE, CONFIG, HEAD, PR, completion, get
+from test_review import BASE, CONFIG, HEAD, PR, branch, completion, get
 
 from automation import review
 
@@ -65,7 +65,7 @@ class HostedTurns(unittest.TestCase):
             )
             review.run_review(get, config)
             rows = output.read_text().splitlines()
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         values = dict(row.split("=", 1) for row in rows)
         self.assertEqual(send.call_count, 3)
         requests = [call.args[2] for call in send.call_args_list]
@@ -82,18 +82,19 @@ class HostedTurns(unittest.TestCase):
         self.assertNotIn("first-only", json.dumps(b))
         self.assertIn("Independently", b[2]["content"])
         self.assertIn("deduplicate", c[2]["content"])
-        api = Mock(side_effect=[[], PR, {}])
+        api = Mock(side_effect=[[], PR, branch(), {}])
         review.publish(
             api,
             dict(
                 DEFAULTS,
                 HEAD_SHA=values["head"],
                 BASE_SHA=values["base"],
+                BASE_REF_HASH=values["base_ref_hash"],
                 COMMENT=values["comment"],
             ),
         )
         self.assertEqual(
-            [x.kwargs.get("method") for x in api.call_args_list], [None, None, "POST"]
+            [x.kwargs.get("method") for x in api.call_args_list], [None, None, None, "POST"]
         )
         body = api.call_args.kwargs["body"]["body"]
         self.assertIn("verified", body)
@@ -195,6 +196,8 @@ class HostedTurns(unittest.TestCase):
                     live = Mock(side_effect=[draft] * (2 + after) + [stale])
 
                     def fetch(path):
+                        if path == "/git/ref/heads/main" and live.call_count > 2 + after:
+                            return branch(stale["base"]["sha"])
                         return live() if path == "/pulls/7" else get(path)
 
                     with (
@@ -237,9 +240,9 @@ class HostedTurns(unittest.TestCase):
             api = Mock(side_effect=[[], live])
             review.publish(api, dict(publish_config, BASE_REF_HASH=ref_hash))
             self.assertEqual(api.call_count, 2)
-        api = Mock(side_effect=[[], draft, {}])
+        api = Mock(side_effect=[[], draft, branch(), {}])
         review.publish(api, publish_config)
-        self.assertEqual([c.kwargs.get("method") for c in api.call_args_list], [None, None, "POST"])
+        self.assertEqual([c.kwargs.get("method") for c in api.call_args_list], [None, None, None, "POST"])
         body = api.call_args.kwargs["body"]["body"]
         self.assertIn("Pass 3/3", body)
         self.assertNotIn("**CI status**", body)
@@ -256,6 +259,8 @@ class HostedTurns(unittest.TestCase):
                 live = Mock(side_effect=[PR] * (1 + after) + [stale])
 
                 def fetch(path, live=live, **kwargs):
+                    if path == "/git/ref/heads/main" and live.call_count > 1 + after:
+                        return branch(stale["base"]["sha"])
                     if path.startswith("/issues/7/comments?"):
                         return []
                     return live() if path == "/pulls/7" else get(path)
@@ -280,6 +285,7 @@ class HostedTurns(unittest.TestCase):
                                 DEFAULTS,
                                 HEAD_SHA=HEAD,
                                 BASE_SHA=BASE,
+                                BASE_REF_HASH=values["base_ref_hash"],
                                 COMMENT=values["comment"],
                             ),
                         )
@@ -323,17 +329,18 @@ class HostedTurns(unittest.TestCase):
                     "body": review.MARKER
                     + f"\nprior\n<!-- hobby-run:{'a' * 16}:2:{HEAD}:{BASE} -->",
                 }
-                api = Mock(side_effect=[[existing], PR])
+                api = Mock(side_effect=[[existing], PR, branch()])
                 review.publish(
                     api,
                     dict(
                         DEFAULTS,
                         HEAD_SHA=HEAD,
                         BASE_SHA=BASE,
+                        BASE_REF_HASH=review.base_ref_hash(PR),
                         COMMENT=base64.b64encode(body.encode()).decode(),
                     ),
                 )
-                self.assertEqual(api.call_count, 2)
+                self.assertEqual(api.call_count, 3)
 
     def test_deadline_shared_and_no_retry(self):
         with patch.object(review.time, "monotonic", return_value=1) as clock:

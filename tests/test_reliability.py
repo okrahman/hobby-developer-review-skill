@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import yaml
-from test_review import BASE, CONFIG, EMPTY, HEAD, PR, REPO, completion, file, get
+from test_review import BASE, CONFIG, EMPTY, HEAD, PR, REPO, branch, completion, file, get
 
 from automation import review, tickets, workflows
 
@@ -181,12 +181,13 @@ class Publishing(unittest.TestCase):
             COMMENT=base64.b64encode(body.encode()).decode(),
             HEAD_SHA=HEAD,
             BASE_SHA=BASE,
+            BASE_REF_HASH=review.base_ref_hash(PR),
             GITHUB_WORKFLOW_REF=f"{REPO}/{CALLER}@refs/pull/7/merge",
             GITHUB_RUN_NUMBER="22",
         )
 
     def published_comment(self, pr=PR):
-        api = Mock(side_effect=[[], pr, {}])
+        api = Mock(side_effect=[[], pr, branch(pr["base"]["sha"]), {}])
         config = dict(self.cfg, HEAD_SHA=pr["head"]["sha"], BASE_SHA=pr["base"]["sha"])
         review.publish(api, config)
         body = api.call_args.kwargs["body"]["body"]
@@ -202,9 +203,9 @@ class Publishing(unittest.TestCase):
             GITHUB_RUN_NUMBER=str(number),
             **overrides,
         )
-        api = Mock(side_effect=[[existing] if existing else [], PR, {}])
+        api = Mock(side_effect=[[existing] if existing else [], PR, branch(), {}])
         review.publish(api, config)
-        if api.call_count == 2:
+        if api.call_count == 3:
             return None
         return dict(
             id=77, user={"login": "github-actions[bot]"}, body=api.call_args.kwargs["body"]["body"]
@@ -254,10 +255,10 @@ class Publishing(unittest.TestCase):
 
     def test_replay_cannot_replace_newer_result_for_same_commits(self):
         bot = self.published_comment()
-        api = Mock(side_effect=[[bot], PR])
+        api = Mock(side_effect=[[bot], PR, branch()])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
-        self.assertEqual(api.call_count, 2)
-        api = Mock(side_effect=[[bot], PR, {}])
+        self.assertEqual(api.call_count, 3)
+        api = Mock(side_effect=[[bot], PR, branch(), {}])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="23"))
         self.assertEqual(api.call_args.args[0], "/issues/comments/77")
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -270,7 +271,7 @@ class Publishing(unittest.TestCase):
             GITHUB_WORKFLOW_REF=f"{REPO}/.github/workflows/other.yml@refs/heads/main",
             GITHUB_RUN_NUMBER="5",
         )
-        api = Mock(side_effect=[[first], PR, {}])
+        api = Mock(side_effect=[[first], PR, branch(), {}])
         review.publish(api, second_config)
         self.assertEqual(api.call_args.args, ("/issues/comments/77",))
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -281,11 +282,11 @@ class Publishing(unittest.TestCase):
             line for line in shared_body.splitlines() if f":5:{HEAD}:{BASE} -->" in line
         )
 
-        api = Mock(side_effect=[[shared], PR])
+        api = Mock(side_effect=[[shared], PR, branch()])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
-        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_count, 3)
 
-        api = Mock(side_effect=[[shared], PR, {}])
+        api = Mock(side_effect=[[shared], PR, branch(), {}])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="23"))
         self.assertEqual(api.call_args.args, ("/issues/comments/77",))
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -300,7 +301,7 @@ class Publishing(unittest.TestCase):
             with self.subTest(changed_ref=changed_ref):
                 old_pr = dict(PR, **{changed_ref: dict(PR[changed_ref], sha="d" * 40)})
                 bot = self.published_comment(old_pr)
-                api = Mock(side_effect=[[bot], PR, {}])
+                api = Mock(side_effect=[[bot], PR, branch(), {}])
                 review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
                 self.assertEqual(api.call_args.args, ("/issues/comments/77",))
                 self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -332,7 +333,7 @@ class Publishing(unittest.TestCase):
     def test_replay_replaces_legacy_marker_without_commit_pair(self):
         bot = self.published_comment()
         bot["body"] = bot["body"].replace(f":22:{HEAD}:{BASE} -->", ":22 -->")
-        api = Mock(side_effect=[[bot], PR, {}])
+        api = Mock(side_effect=[[bot], PR, branch(), {}])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
         self.assertEqual(api.call_args.args, ("/issues/comments/77",))
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -345,9 +346,9 @@ class Publishing(unittest.TestCase):
             dict(PR, head=dict(PR["head"], sha=BASE)),
             dict(PR, base=dict(PR["base"], sha=HEAD)),
         ):
-            api = Mock(side_effect=[[], changed])
+            api = Mock(side_effect=[[], changed, branch(HEAD)])
             review.publish(api, self.cfg)
-            self.assertEqual(api.call_count, 2)
+            self.assertEqual(api.call_count, 3 if changed["base"]["sha"] == HEAD else 2)
 
     def test_draft_publication_requires_confirmed_draft(self):
         pr = dict(PR, draft=True, base=dict(PR["base"], ref="main"))
@@ -358,7 +359,7 @@ class Publishing(unittest.TestCase):
                 review.publish(api, cfg)
                 self.assertEqual(api.call_count, 2)
 
-        api = Mock(side_effect=[[], pr, {}])
+        api = Mock(side_effect=[[], pr, branch(pr["base"]["sha"]), {}])
         review.publish(api, cfg)
         self.assertEqual(api.call_args.kwargs["method"], "POST")
 
