@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from scripts.c3d_deadline import MAX_STARTUP_SECONDS
-from scripts.c3d_startup_deadline import TemporaryAPIError, ThrottledAPIError, api as github_api, watch
+from scripts.c3d_startup_deadline import RECOVERY_SECONDS, TemporaryAPIError, ThrottledAPIError, api as github_api, watch
 
 
 REPO = "example/reviewer"
@@ -93,6 +93,27 @@ class StartupDeadline(unittest.TestCase):
         self.assertEqual(api.call_args_list, [
             call(JOB), call(RUN), call(JOB), call(RUN + "/cancel", method="POST"), call(RUN), call(RUN),
         ])
+
+    def test_unconfirmed_cancellation_reads_stay_inside_the_recovery_window(self):
+        now, sleep = clock(DEADLINE)
+        script = [QUEUED, FIRST_ATTEMPT, QUEUED, TemporaryAPIError()]
+        seen = []
+
+        def api(path, method="GET", timeout=10):
+            seen.append((path, now(), timeout))
+            item = script.pop(0) if script else FIRST_ATTEMPT
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with self.assertRaises(TemporaryAPIError):
+            self.watch(api, now=now, sleep=sleep)
+        end = DEADLINE + RECOVERY_SECONDS
+        reconcile = [(at, cap) for path, at, cap in seen[4:] if path == RUN]
+        self.assertTrue(reconcile)
+        for at, cap in reconcile:
+            self.assertLess(at, end)
+            self.assertLessEqual(at + cap, end)
 
     def test_explicit_throttle_retries_cancellation_after_rechecking_the_target(self):
         now, sleep = clock(DEADLINE)

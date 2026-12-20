@@ -38,13 +38,13 @@ def is_secondary_rate_limit(body):
     )
 
 
-def api(path, method="GET"):
+def api(path, method="GET", timeout=10):
     try:
         result = subprocess.run(
             ["gh", "api", "--hostname", "github.com", "--include", "--method", method, path],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         raise TemporaryAPIError() from None
@@ -97,11 +97,11 @@ def watch(api, repo, run_id, job_id, label, deadline, *, now=time.time, sleep=ti
     run_path = f"{actions}/runs/{run_id}"
     recovery_until = max(deadline, started_at) + RECOVERY_SECONDS
 
-    def read(path):
+    def read(path, cap=None):
         delay = 1
         while True:
             try:
-                return api(path)
+                return api(path) if cap is None or cap >= 10 else api(path, timeout=max(1, cap))
             except TemporaryAPIError as error:
                 wait = max(delay, error.retry_after)
                 if now() + wait >= recovery_until:
@@ -119,8 +119,8 @@ def watch(api, repo, run_id, job_id, label, deadline, *, now=time.time, sleep=ti
             raise ValueError("GitHub returned an unexpected review job status.")
         return True
 
-    def first_attempt_active():
-        run = read(run_path)
+    def first_attempt_active(cap=None):
+        run = read(run_path, cap)
         if run["id"] != run_id:
             raise ValueError("GitHub returned a different review run.")
         return run["run_attempt"] == 1 and run["status"] != "completed"
@@ -145,7 +145,12 @@ def watch(api, repo, run_id, job_id, label, deadline, *, now=time.time, sleep=ti
             continue
         except TemporaryAPIError:
             # The server may already have accepted the write. Only read after uncertainty.
-            while first_attempt_active():
+            while True:
+                remaining = recovery_until - now()
+                if remaining <= 0:
+                    raise
+                if not first_attempt_active(remaining):
+                    break
                 remaining = recovery_until - now()
                 if remaining <= 0:
                     raise
