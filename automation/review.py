@@ -15,6 +15,8 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from scripts.c3d_deadline import parse_deadline
+
 from . import models, recovery
 from .budget import InputBudget
 from .context import (
@@ -777,12 +779,12 @@ def analyze(get, pr, config):
                     raise ReviewFailure("REQUEST_TIMEOUT")
                 if not review_current(get, pr, config):
                     return None
+                summary(f"- Inference pass {turn} of {turns} · Submitted diff: {sum(map(len, budget.patches)):,} characters")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ReviewFailure("REQUEST_TIMEOUT")
                 if turn == 1 and not c3d_startup_open(config):
                     return None
-                summary(f"- Inference pass {turn} of {turns} · Submitted diff: {sum(map(len, budget.patches)):,} characters")
                 metrics.append(f"Pass {turn}/{turns}")
                 response = provider(config, prompt, data, suffix, limits.output_limit, remaining)
                 if isinstance(response, dict):
@@ -879,9 +881,12 @@ def base_ref_hash(pr):
 def c3d_startup_open(config):
     if "C3D_AUTHOR_ID" not in config:
         return True
-    deadline = config.get("C3D_STARTUP_DEADLINE", "")
-    if re.fullmatch(r"[1-9][0-9]{0,11}", deadline) and time.time() < int(deadline):
-        return True
+    now = time.time()
+    try:
+        if now < parse_deadline(config.get("C3D_STARTUP_DEADLINE", ""), now):
+            return True
+    except ValueError:
+        pass
     summary("Skipped the C3D review because the startup deadline is missing, invalid or expired.")
     return False
 

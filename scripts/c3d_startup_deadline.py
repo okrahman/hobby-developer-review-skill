@@ -7,6 +7,11 @@ import subprocess
 import time
 from email.parser import Parser
 
+if __package__:
+    from .c3d_deadline import parse_deadline
+else:
+    from c3d_deadline import parse_deadline
+
 
 WAITING = {"queued", "pending", "waiting", "requested"}
 POLL_SECONDS = 5
@@ -16,6 +21,10 @@ RECOVERY_SECONDS = 30
 class TemporaryAPIError(OSError):
     def __init__(self, retry_after=0):
         self.retry_after = retry_after
+
+
+class ThrottledAPIError(TemporaryAPIError):
+    """GitHub explicitly rejected the request due to a rate limit."""
 
 
 def api(path, method="GET"):
@@ -36,10 +45,17 @@ def api(path, method="GET"):
             raise TemporaryAPIError()
         raise ValueError("GitHub returned no HTTP status.")
     status = int(match[1])
-    retry_after = Parser().parsestr(fields).get("Retry-After", "")
-    if status >= 500 or status in {408, 429} or (status == 403 and retry_after):
-        delay = int(retry_after) if re.fullmatch(r"[0-9]{1,9}", retry_after) else 0
-        raise TemporaryAPIError(delay or (60 if status in {403, 429} else 0))
+    headers = Parser().parsestr(fields)
+    retry_after = headers.get("Retry-After", "")
+    delay = int(retry_after) if re.fullmatch(r"[0-9]{1,9}", retry_after) else None
+    rate_exhausted = headers.get("X-RateLimit-Remaining") == "0"
+    if status == 429 or (status == 403 and (retry_after or rate_exhausted)):
+        reset = headers.get("X-RateLimit-Reset", "")
+        if rate_exhausted and re.fullmatch(r"[0-9]{1,12}", reset):
+            delay = max(delay or 0, int(reset) - int(time.time()))
+        raise ThrottledAPIError(60 if delay is None else delay)
+    if status >= 500 or status == 408:
+        raise TemporaryAPIError(delay or 0)
     if method == "POST" and status == 409:
         raise TemporaryAPIError()
     if method == "GET" and status == 200 and result.returncode == 0:
@@ -52,14 +68,16 @@ def watch(api, repo, run_id, job_id, label, deadline, *, now=time.time, sleep=ti
     if (
         not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
         or repo.split("/")[1] in {".", ".."}
-        or min(run_id, job_id, deadline) < 1
+        or min(run_id, job_id) < 1
         or not re.fullmatch(r"c3d-[0-9a-f]{32}", label)
     ):
-        raise ValueError("Expected a repository, run ID, job ID, disposable label and deadline.")
+        raise ValueError("Expected a repository, run ID, job ID and disposable label.")
 
+    started_at = now()
+    deadline = parse_deadline(deadline, started_at)
     actions = f"repos/{repo}/actions"
     run_path = f"{actions}/runs/{run_id}"
-    recovery_until = max(deadline, now()) + RECOVERY_SECONDS
+    recovery_until = max(deadline, started_at) + RECOVERY_SECONDS
 
     def read(path):
         delay = 1
@@ -96,8 +114,17 @@ def watch(api, repo, run_id, job_id, label, deadline, *, now=time.time, sleep=ti
             continue
         if not first_attempt_active() or not waiting():
             break
+        if now() >= recovery_until:
+            raise TimeoutError("The cancellation window expired while checking the job.")
         try:
             api(f"{run_path}/cancel", method="POST")
+        except ThrottledAPIError as error:
+            # An explicit rejection permits a retry after a fresh run and job check.
+            wait = max(1, error.retry_after)
+            if now() + wait >= recovery_until:
+                raise
+            sleep(wait)
+            continue
         except TemporaryAPIError:
             # The server may already have accepted the write. Only read after uncertainty.
             while first_attempt_active():
@@ -116,7 +143,7 @@ if __name__ == "__main__":
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--job-id", required=True, type=int)
     parser.add_argument("--label", required=True)
-    parser.add_argument("--deadline", required=True, type=int, help="Startup deadline as Unix seconds")
+    parser.add_argument("--deadline", required=True, help="Startup deadline as Unix seconds")
     try:
         print(watch(api, **vars(parser.parse_args())))
     except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):

@@ -99,8 +99,8 @@ class Disposable(unittest.TestCase):
         self.assertNotIn("DEMO-1", comment)
 
     def test_expired_or_invalid_startup_deadline_stops_before_github_reads(self):
-        for deadline in ("", "bad-value", "99", "100"):
-            with self.subTest(deadline=deadline), patch.object(review.time, "time", return_value=100):
+        for deadline in ("", "bad-value", "1800000000000", "1800000901", "1799999999", "1800000000"):
+            with self.subTest(deadline=deadline), patch.object(review.time, "time", return_value=1_800_000_000):
                 cfg = dict(self.cfg, C3D_STARTUP_DEADLINE=deadline)
                 self.assertFalse(review.preflight(self.api, cfg))
                 review.run_review(self.api, cfg)
@@ -108,7 +108,7 @@ class Disposable(unittest.TestCase):
         self.assertFalse(review.local_result(self.cfg).exists())
 
     def test_deadline_can_expire_during_the_final_freshness_check(self):
-        cfg = dict(self.cfg, C3D_STARTUP_DEADLINE="101", EXPANDED_CONTEXT="false")
+        cfg = dict(self.cfg, C3D_STARTUP_DEADLINE="1800000001", EXPANDED_CONTEXT="false")
 
         def fetch(path):
             if path.startswith("/compare/") or path.startswith("/contents/"):
@@ -116,13 +116,13 @@ class Disposable(unittest.TestCase):
             return self.get(path)
 
         with (
-            patch.object(review.time, "time", return_value=100) as clock,
+            patch.object(review.time, "time", return_value=1_800_000_000) as clock,
             patch.object(review, "_pause"),
             patch.object(review, "review_current") as current,
             patch.object(review, "request") as provider,
         ):
             def finishes_after_deadline(*args):
-                clock.return_value = 101
+                clock.return_value = 1_800_000_001
                 return True
 
             current.side_effect = finishes_after_deadline
@@ -131,3 +131,27 @@ class Disposable(unittest.TestCase):
         provider.assert_not_called()
         self.assertFalse(review.local_result(cfg).exists())
         self.assertFalse(Path(cfg["GITHUB_OUTPUT"]).exists())
+
+    def test_deadline_can_expire_while_writing_the_inference_summary(self):
+        cfg = dict(self.cfg, C3D_STARTUP_DEADLINE="1800000001", EXPANDED_CONTEXT="false")
+
+        def fetch(path):
+            if path.startswith("/compare/") or path.startswith("/contents/"):
+                return get(path)
+            return self.get(path)
+
+        with (
+            patch.object(review.time, "time", return_value=1_800_000_000) as clock,
+            patch.object(review, "_pause"),
+            patch.object(review, "summary") as summary,
+            patch.object(review, "request") as provider,
+        ):
+            def record(line):
+                if line.startswith("- Inference pass 1"):
+                    clock.return_value = 1_800_000_001
+
+            summary.side_effect = record
+            review.run_review(fetch, cfg)
+        self.assertEqual(clock.return_value, 1_800_000_001)
+        provider.assert_not_called()
+        self.assertFalse(review.local_result(cfg).exists())

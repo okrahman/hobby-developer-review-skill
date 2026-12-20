@@ -76,7 +76,15 @@ secrets:
 
 Add `needs: provision` to the calling job when its trusted provisioner is a preceding job. Fix the provider endpoint in trusted configuration. If you enable Linear, supply its named secret and team keys. A missing key leaves a coverage note in the published review.
 
-Run the launcher outside the disposable worker. Give each C3D review a dedicated workflow run, because cancellation applies to the whole run. Record one absolute deadline as Unix seconds when launching the worker. Allow time for runner registration, checkout and evidence preparation before the first paid request. Require a synchronized clock on the launcher and the worker. Pass the recorded value as `c3d_startup_deadline` and to the [deadline helper](../scripts/c3d_startup_deadline.py). When the launcher gets the first attempt's trusted `workflow_job` queued event, verify the repository, run, job and label against its record and start the helper alongside provisioning. Run it on a host with `gh` and a repository-scoped `Actions: write` credential. The helper targets GitHub.com.
+Run the launcher outside the disposable worker. Give each C3D review a dedicated workflow run, because cancellation applies to the whole run. Before invoking Actions, record one deadline as a 10-digit Unix timestamp in seconds. Choose a deadline within the next 15 minutes that covers runner registration, checkout and evidence preparation before the first paid request. Use synchronized clocks on the launcher and worker. Run the validator from the pinned reviewer checkout and stop provisioning if it fails.
+
+```bash
+startup_deadline=$(python3 scripts/c3d_deadline.py "$startup_deadline") || exit 1
+```
+
+Pass that value as `c3d_startup_deadline` and to the [deadline helper](../scripts/c3d_startup_deadline.py). GitHub Actions reports a configuration error on a GitHub-hosted runner when an otherwise eligible C3D call omits the input or supplies a value outside the Unix-seconds range. The disposable job stays out of the publication queue. The launcher validator also checks the exact format and the launch window.
+
+When the launcher gets the first attempt's trusted `workflow_job` queued event, verify the repository, run, job and label against its record and start the helper alongside provisioning. Run it on a host with `gh` and a repository-scoped `Actions: write` credential. The helper targets GitHub.com.
 
 ```bash
 python3 scripts/c3d_startup_deadline.py --repo "$repository" \
@@ -84,7 +92,9 @@ python3 scripts/c3d_startup_deadline.py --repo "$repository" \
   --deadline "$startup_deadline"
 ```
 
-Keep the cancellation credential in the launcher. The helper retries transient status reads with backoff without moving the original deadline. It uses a short recovery window to confirm status if GitHub is unavailable at the deadline. Cancellation is best effort. GitHub can start a worker between the last job-status read and the cancellation request. The worker checks the same deadline in preflight and immediately before its first paid request. The helper reads run status after an ambiguous cancellation request. Monitor the first attempt to completion, reconcile any uncertain outcome before retrying, and tear down the worker on success or failure.
+Keep the cancellation credential in the launcher. The helper retries transient status reads with backoff within a short recovery window. If GitHub explicitly rate-limits a cancellation, the helper honors the wait and checks the run attempt and job again before retrying within that window. After an ambiguous response, it reads run status to reconcile the outcome. Cancellation is best effort. GitHub can start a worker between the final job-status read and the cancellation request. The worker checks the same deadline in preflight and immediately before its first paid request.
+
+**Retry in a fresh workflow run.** Monitor the original run to completion, reconcile any outstanding cancellation, stop its watcher, and tear down its worker. Launch any retry with a new run ID, runner label and deadline. GitHub cancels by run ID, so its rerun button can put a later attempt within reach of a cancellation already sent for the original run.
 
 Live C3D reviews share the per-PR write queue with hosted publishers. Each C3D preview uses a separate concurrency group and skips inference and writes. The worker's execution timeout starts after scheduling, so the launcher must watch for a stalled start and release the shared queue. [GitHub's runner queue limits](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#routing-precedence-for-self-hosted-runners) · [Cancel a workflow run](https://docs.github.com/en/rest/actions/workflow-runs#cancel-a-workflow-run)
 

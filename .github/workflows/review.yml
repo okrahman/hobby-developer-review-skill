@@ -112,7 +112,8 @@ permissions: {}
 concurrency:
   group: >-
     hobby-review-${{ github.repository }}-${{
-      !(inputs.c3d_enabled && (inputs.budget_preview || inputs.c3d_startup_deadline == '')) &&
+      !(inputs.c3d_enabled && (inputs.budget_preview ||
+        !(inputs.c3d_startup_deadline >= 1000000000 && inputs.c3d_startup_deadline < 1e10))) &&
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
       ((!inputs.draft_advisory_enabled &&
         format('{0}-{1}', github.workflow_ref, github.event.pull_request.number)) ||
@@ -262,11 +263,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m automation.review publish
 
-  # The caller generates and validates the label before invoking this job.
+  # Configuration errors must stay out of the disposable runner and publication queues.
+  c3d_deadline_error:
+    if: >-
+      inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') &&
+      !(inputs.c3d_startup_deadline >= 1000000000 && inputs.c3d_startup_deadline < 1e10) &&
+      inputs.draft_advisory_enabled && !inputs.github_issues_enabled &&
+      github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      (github.event.action == 'opened' || github.event.action == 'reopened' ||
+       github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
+      github.event.pull_request.state == 'open' && github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == inputs.draft_advisory_base_ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Report the invalid C3D startup deadline
+        run: |
+          echo "::error::Set c3d_startup_deadline to the trusted launcher's 10-digit Unix timestamp in seconds. See the Disposable C3D runners setup guide."
+          exit 1
+
+  # The caller validates the label and the time window before invoking this job.
   # Live runs share the hosted publication queue. Previews cannot publish.
   c3d:
     if: >-
-      inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') && inputs.c3d_startup_deadline != '' &&
+      inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') &&
+      inputs.c3d_startup_deadline >= 1000000000 && inputs.c3d_startup_deadline < 1e10 &&
       inputs.draft_advisory_enabled && !inputs.github_issues_enabled &&
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
       (github.event.action == 'opened' || github.event.action == 'reopened' ||

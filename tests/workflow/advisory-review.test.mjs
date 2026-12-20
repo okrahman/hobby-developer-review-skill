@@ -463,9 +463,9 @@ test('repository caller enables expanded evidence within its input budget', () =
   assert.equal(review.with.workflow_repository_allowlist, undefined);
 });
 
-test('one disposable job, no hosted validation, analysis or publication on the C3D path', () => {
-  const { analyze, publish, c3d } = shared.jobs;
-  assert.deepEqual(Object.keys(shared.jobs).sort(), ['analyze', 'c3d', 'publish']);
+test('valid C3D calls use one disposable job, and invalid deadlines fail before runner assignment', () => {
+  const { analyze, publish, c3d, c3d_deadline_error: deadlineError } = shared.jobs;
+  assert.deepEqual(Object.keys(shared.jobs).sort(), ['analyze', 'c3d', 'c3d_deadline_error', 'publish']);
   assert.equal(shared.on.workflow_call.inputs.c3d_enabled.default, false);
   assert.equal(shared.on.workflow_call.inputs.c3d_label.default, '');
   assert.equal(shared.on.workflow_call.inputs.c3d_startup_deadline.default, '');
@@ -486,15 +486,30 @@ test('one disposable job, no hosted validation, analysis or publication on the C
     [{},true], [{c3d_label:''},false], [{c3d_label:'ubuntu-latest'},false],
     [{c3d_label:'swarm-launcher'},false], [{c3d_enabled:false},false],
     [{draft_advisory_enabled:false},false], [{draft_advisory_base_ref:'other'},false],
-    [{github_issues_enabled:true},false], [{c3d_startup_deadline:''},false],
+    [{github_issues_enabled:true},false],
   ]) {
     const c = {github, needs, inputs: {...inputs,...changes}};
     assert.equal(evaluate(c3d.if, c), String(allowed));
     for (const job of [analyze,publish]) assert.equal(evaluate(job.if, c), 'false');
+    assert.equal(evaluate(deadlineError.if, c), 'false');
+  }
+  for (const deadline of ['', 'bad-value', '1800000000000', '-1800000000']) {
+    const broken = {...inputs, c3d_startup_deadline:deadline};
+    const context = {github, needs, inputs:broken};
+    assert.equal(evaluate(c3d.if, context), 'false');
+    assert.equal(evaluate(deadlineError.if, context), 'true');
+    for (const job of [analyze,publish]) assert.equal(evaluate(job.if, context), 'false');
+    assert.notEqual(groupKey(shared.concurrency.group, github, broken), groupKey(shared.concurrency.group, github, inputs));
   }
   for (const change of [{runAttempt:'2'}, {headRepo:'fork/r'}, {draft:false}, {state:'closed'}]) {
-    assert.equal(evaluate(c3d.if, {github:{...github,...githubContext({draft:true,...change})},inputs}), 'false');
+    const rejected = {...github,...githubContext({draft:true,...change})};
+    assert.equal(evaluate(c3d.if, {github:rejected,inputs}), 'false');
+    assert.equal(evaluate(deadlineError.if, {github:rejected,inputs:{...inputs,c3d_startup_deadline:''}}), 'false');
   }
+  assert.deepEqual(deadlineError.permissions, {});
+  const diagnostic = spawnSync('bash', ['-e','-c',deadlineError.steps[0].run], {encoding:'utf8'});
+  assert.equal(diagnostic.status, 1);
+  assert.match(diagnostic.stdout, /::error::.*c3d_startup_deadline/);
   for (const label of [valid, '', 'self-hosted', valid.toUpperCase(), valid + '\nextra=1',
     valid + 'f', 'c3d-' + 'g'.repeat(32)]) {
     const check = spawnSync('bash', ['-e','-c',c3d.steps[0].run], {env:{LABEL:label}});
