@@ -165,6 +165,18 @@ def review_files(get, pr):
     return files, len(files)
 
 
+def base_current(get, pr, live, initial_tip):
+    # Only the pinned comparison is independent of the PR's reported base.
+    # Bracket the PR read with ref lookups to catch a move during either read.
+    expected = pr["base"]["sha"]
+    return (
+        initial_tip == expected
+        and live["base"]["ref"] == pr["base"]["ref"]
+        and (pr.get("stale_base") or live["base"]["sha"] == expected)
+        and live_base(get, pr) == expected
+    )
+
+
 def draft_current(get, pr, config, checkpoint):
     try:
         current_base = live_base(get, pr)
@@ -185,8 +197,7 @@ def draft_current(get, pr, config, checkpoint):
         current = (
             eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
             and head["sha"] == pr["head"]["sha"]
-            and base["ref"] == pr["base"]["ref"]
-            and current_base == pr["base"]["sha"]
+            and base_current(get, pr, live, current_base)
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn(f"Draft freshness check unavailable {checkpoint}. Skipping review.", summary)
@@ -609,8 +620,7 @@ def review_current(get, pr, config):
             and live["draft"] is False
             and eligible(live, config["GITHUB_REPOSITORY"])
             and live["head"]["sha"] == pr["head"]["sha"]
-            and live["base"]["ref"] == pr["base"]["ref"]
-            and current_base == pr["base"]["sha"]
+            and base_current(get, pr, live, current_base)
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn("Cannot confirm the current pull request. Skipping inference.", summary)
@@ -936,13 +946,16 @@ def publish(api, config):
         summary("Skipped publication because the pull request changed.")
         return
 
-    try:
-        current_base = live_base(api, pr)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        warn("Cannot confirm the target branch. Skipping publication.", summary)
-        return
-    if current_base != base:
-        summary("Skipped publication because the target branch moved.")
+    def target_matches():
+        try:
+            if live_base(api, pr) == base:
+                return True
+            summary("Skipped publication because the target branch moved.")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            warn("Cannot confirm the target branch. Skipping publication.", summary)
+        return False
+
+    if not target_matches():
         return
 
     # Completed assessments (including coverage-limited INCOMPLETE) always take
@@ -994,9 +1007,11 @@ def publish(api, config):
         )
         body += f"\n\n{footer}"
     # A push or retarget during the ref lookup can leave the old tip unchanged.
-    # Make the PR read the last network operation before writing the comment.
+    # The target can also advance during the PR refresh. Check both directions.
     if not matches_review(api(f"/pulls/{number}")):
         summary("Skipped publication because the pull request changed.")
+        return
+    if not target_matches():
         return
     if existing is None:
         api(path, body={"body": body}, method="POST")

@@ -187,7 +187,7 @@ class Publishing(unittest.TestCase):
         )
 
     def published_comment(self, pr=PR):
-        api = Mock(side_effect=[[], pr, branch(pr["base"]["sha"]), pr, {}])
+        api = Mock(side_effect=[[], pr, branch(pr["base"]["sha"]), pr, branch(pr["base"]["sha"]), {}])
         config = dict(self.cfg, HEAD_SHA=pr["head"]["sha"], BASE_SHA=pr["base"]["sha"])
         review.publish(api, config)
         body = api.call_args.kwargs["body"]["body"]
@@ -203,7 +203,7 @@ class Publishing(unittest.TestCase):
             GITHUB_RUN_NUMBER=str(number),
             **overrides,
         )
-        api = Mock(side_effect=[[existing] if existing else [], PR, branch(), PR, {}])
+        api = Mock(side_effect=[[existing] if existing else [], PR, branch(), PR, branch(), {}])
         review.publish(api, config)
         if api.call_count == 3:
             return None
@@ -258,7 +258,7 @@ class Publishing(unittest.TestCase):
         api = Mock(side_effect=[[bot], PR, branch()])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
         self.assertEqual(api.call_count, 3)
-        api = Mock(side_effect=[[bot], PR, branch(), PR, {}])
+        api = Mock(side_effect=[[bot], PR, branch(), PR, branch(), {}])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="23"))
         self.assertEqual(api.call_args.args[0], "/issues/comments/77")
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -271,7 +271,7 @@ class Publishing(unittest.TestCase):
             GITHUB_WORKFLOW_REF=f"{REPO}/.github/workflows/other.yml@refs/heads/main",
             GITHUB_RUN_NUMBER="5",
         )
-        api = Mock(side_effect=[[first], PR, branch(), PR, {}])
+        api = Mock(side_effect=[[first], PR, branch(), PR, branch(), {}])
         review.publish(api, second_config)
         self.assertEqual(api.call_args.args, ("/issues/comments/77",))
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -286,7 +286,7 @@ class Publishing(unittest.TestCase):
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
         self.assertEqual(api.call_count, 3)
 
-        api = Mock(side_effect=[[shared], PR, branch(), PR, {}])
+        api = Mock(side_effect=[[shared], PR, branch(), PR, branch(), {}])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="23"))
         self.assertEqual(api.call_args.args, ("/issues/comments/77",))
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -301,7 +301,7 @@ class Publishing(unittest.TestCase):
             with self.subTest(changed_ref=changed_ref):
                 old_pr = dict(PR, **{changed_ref: dict(PR[changed_ref], sha="d" * 40)})
                 bot = self.published_comment(old_pr)
-                api = Mock(side_effect=[[bot], PR, branch(), PR, {}])
+                api = Mock(side_effect=[[bot], PR, branch(), PR, branch(), {}])
                 review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
                 self.assertEqual(api.call_args.args, ("/issues/comments/77",))
                 self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -333,7 +333,7 @@ class Publishing(unittest.TestCase):
     def test_replay_replaces_legacy_marker_without_commit_pair(self):
         bot = self.published_comment()
         bot["body"] = bot["body"].replace(f":22:{HEAD}:{BASE} -->", ":22 -->")
-        api = Mock(side_effect=[[bot], PR, branch(), PR, {}])
+        api = Mock(side_effect=[[bot], PR, branch(), PR, branch(), {}])
         review.publish(api, dict(self.cfg, GITHUB_RUN_NUMBER="21"))
         self.assertEqual(api.call_args.args, ("/issues/comments/77",))
         self.assertEqual(api.call_args.kwargs["method"], "PATCH")
@@ -359,7 +359,7 @@ class Publishing(unittest.TestCase):
                 review.publish(api, cfg)
                 self.assertEqual(api.call_count, 2)
 
-        api = Mock(side_effect=[[], pr, branch(pr["base"]["sha"]), pr, {}])
+        api = Mock(side_effect=[[], pr, branch(pr["base"]["sha"]), pr, branch(pr["base"]["sha"]), {}])
         review.publish(api, cfg)
         self.assertEqual(api.call_args.kwargs["method"], "POST")
 

@@ -82,7 +82,7 @@ class HostedTurns(unittest.TestCase):
         self.assertNotIn("first-only", json.dumps(b))
         self.assertIn("Independently", b[2]["content"])
         self.assertIn("deduplicate", c[2]["content"])
-        api = Mock(side_effect=[[], PR, branch(), PR, {}])
+        api = Mock(side_effect=[[], PR, branch(), PR, branch(), {}])
         review.publish(
             api,
             dict(
@@ -94,7 +94,7 @@ class HostedTurns(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            [x.kwargs.get("method") for x in api.call_args_list], [None, None, None, None, "POST"]
+            [x.kwargs.get("method") for x in api.call_args_list], [None] * 5 + ["POST"]
         )
         body = api.call_args.kwargs["body"]["body"]
         self.assertIn("verified", body)
@@ -195,7 +195,7 @@ class HostedTurns(unittest.TestCase):
                     # Initial read, quiet period, then one check per paid pass.
                     live = Mock(side_effect=[draft] * (2 + after) + [stale])
                     tip = stale["base"]["sha"] if isinstance(stale, dict) else BASE
-                    refs = Mock(side_effect=[branch()] * (2 + after) + [branch(tip)])
+                    refs = Mock(side_effect=[branch()] * (3 + 2 * after) + [branch(tip)])
 
                     def fetch(path):
                         if path == "/git/ref/heads/main":
@@ -242,9 +242,9 @@ class HostedTurns(unittest.TestCase):
             api = Mock(side_effect=[[], live])
             review.publish(api, dict(publish_config, BASE_REF_HASH=ref_hash))
             self.assertEqual(api.call_count, 2)
-        api = Mock(side_effect=[[], draft, branch(), draft, {}])
+        api = Mock(side_effect=[[], draft, branch(), draft, branch(), {}])
         review.publish(api, publish_config)
-        self.assertEqual([c.kwargs.get("method") for c in api.call_args_list], [None, None, None, None, "POST"])
+        self.assertEqual([c.kwargs.get("method") for c in api.call_args_list], [None] * 5 + ["POST"])
         body = api.call_args.kwargs["body"]["body"]
         self.assertIn("Pass 3/3", body)
         self.assertNotIn("**CI status**", body)
@@ -259,7 +259,7 @@ class HostedTurns(unittest.TestCase):
         ]:
             for after in range(4):
                 live = Mock(side_effect=[PR] * (1 + after) + [stale])
-                refs = Mock(side_effect=[branch()] * (1 + after) + [branch(stale["base"]["sha"])])
+                refs = Mock(side_effect=[branch()] * (1 + 2 * after) + [branch(stale["base"]["sha"])])
 
                 def fetch(path, live=live, **kwargs):
                     if path == "/git/ref/heads/main":

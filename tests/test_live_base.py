@@ -76,7 +76,7 @@ class LiveBase(unittest.TestCase):
         for draft in (False, True):
             with self.subTest(draft=draft):
                 self.pr = dict(self.pr, draft=draft, head=PR["head"])
-                snapshot = dict(self.pr, base=dict(self.pr["base"], sha=TIP))
+                snapshot = dict(self.pr, base=dict(self.pr["base"], sha=TIP), stale_base=True)
 
                 def push(path):
                     if path == REF_PATH:
@@ -85,6 +85,67 @@ class LiveBase(unittest.TestCase):
 
                 config = dict(self.config, DRAFT_ADVISORY_ENABLED=str(draft).lower())
                 self.assertFalse(review.review_current(push, snapshot, config))
+
+    def test_rollback_after_unpinned_file_read_discards_evidence(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                self.tip = BASE
+                self.pr = dict(PR, draft=draft, base=dict(PR["base"], ref=REF))
+
+                def rollback(path):
+                    if path.startswith("/pulls/7/files"):
+                        # PR metadata still reflects the intervening base after rollback.
+                        self.pr = dict(self.pr, base=dict(self.pr["base"], sha=TIP))
+                        return [file("intervening.py")]
+                    return self.fetch(path)
+
+                config = dict(self.config, DRAFT_ADVISORY_ENABLED=str(draft).lower())
+                with (
+                    patch.object(review, "_pause"),
+                    patch.object(review, "request", return_value=completion()) as send,
+                ):
+                    review.run_review(rollback, config)
+                send.assert_not_called()
+                self.assertFalse(self.output.exists())
+
+    def test_target_move_during_pr_read_stops_inference_even_with_lagging_metadata(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                self.tip = TIP
+                self.pr = dict(self.pr, draft=draft)
+                snapshot = dict(self.pr, base=dict(self.pr["base"], sha=TIP), stale_base=True)
+
+                def move(path):
+                    if path == "/pulls/7":
+                        self.tip = HEAD
+                    return self.fetch(path)
+
+                config = dict(self.config, DRAFT_ADVISORY_ENABLED=str(draft).lower())
+                self.assertFalse(review.review_current(move, snapshot, config))
+
+    def test_target_move_during_final_pr_read_prevents_publication(self):
+        reads = 0
+
+        def move(path, **kwargs):
+            nonlocal reads
+            if path == "/pulls/7":
+                reads += 1
+                if reads == 2:
+                    self.tip = HEAD
+                    self.pr = dict(self.pr, base=dict(self.pr["base"], sha=HEAD))
+            return self.fetch(path, **kwargs)
+
+        api = Mock(side_effect=move)
+        config = dict(
+            self.config,
+            HEAD_SHA=HEAD,
+            BASE_SHA=TIP,
+            BASE_REF_HASH=review.base_ref_hash(self.pr),
+            COMMENT=base64.b64encode((review.MARKER + "\nreview").encode()).decode(),
+        )
+        review.publish(api, config)
+        self.assertEqual(reads, 2)
+        self.assertFalse(any(c.kwargs for c in api.call_args_list))
 
     def test_retarget_during_publication_lookup_prevents_write(self):
         def retarget(path, **kwargs):
