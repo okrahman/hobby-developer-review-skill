@@ -463,19 +463,24 @@ test('repository caller enables expanded evidence within its input budget', () =
   assert.equal(review.with.workflow_repository_allowlist, undefined);
 });
 
-test('one disposable job, no hosted validation, analysis or publication on the C3D path', () => {
-  const { analyze, publish, c3d } = shared.jobs;
-  assert.deepEqual(Object.keys(shared.jobs).sort(), ['analyze', 'c3d', 'publish']);
+test('valid C3D calls use one disposable job, and invalid deadlines fail before runner assignment', () => {
+  const { analyze, publish, c3d, c3d_deadline_error: deadlineError } = shared.jobs;
+  assert.deepEqual(Object.keys(shared.jobs).sort(), ['analyze', 'c3d', 'c3d_deadline_error', 'publish']);
   assert.equal(shared.on.workflow_call.inputs.c3d_enabled.default, false);
   assert.equal(shared.on.workflow_call.inputs.c3d_label.default, '');
+  assert.equal(shared.on.workflow_call.inputs.c3d_startup_deadline.default, '');
   assert.equal(c3d.outputs, undefined);
   assert.deepEqual(c3d.permissions, {contents: 'read', checks: 'read', 'pull-requests': 'write'});
-  assert.deepEqual(c3d.concurrency, publish.concurrency);
   assert.equal(c3d['runs-on'], '${{ inputs.c3d_label }}');
   const valid = 'c3d-' + 'a1'.repeat(16);
-  const inputs = {c3d_enabled:true, c3d_label:valid, draft_advisory_enabled:true,
+  const inputs = {c3d_enabled:true, c3d_label:valid, c3d_startup_deadline:'1800000000', draft_advisory_enabled:true,
     draft_advisory_base_ref:'main', budget_preview:false, github_issues_enabled:false};
-  const github = {...githubContext({draft:true}), event_name:'pull_request'};
+  const github = {...githubContext({draft:true}), event_name:'pull_request', workflow_ref: `${repository}/.github/workflows/draft.yml@refs/pull/7/merge`};
+  const preview = {...inputs, budget_preview:true};
+  assert.equal(c3d.concurrency.queue, publish.concurrency.queue);
+  assert.equal(groupKey(c3d.concurrency.group, github, inputs), groupKey(publish.concurrency.group, github, inputs));
+  assert.notEqual(groupKey(c3d.concurrency.group, github, preview), groupKey(publish.concurrency.group, github, inputs));
+  assert.notEqual(groupKey(shared.concurrency.group, github, preview), groupKey(shared.concurrency.group, github, inputs));
   const needs = {analyze: {outputs: {comment:'old'}}};
   for (const [changes, allowed] of [
     [{},true], [{c3d_label:''},false], [{c3d_label:'ubuntu-latest'},false],
@@ -486,10 +491,35 @@ test('one disposable job, no hosted validation, analysis or publication on the C
     const c = {github, needs, inputs: {...inputs,...changes}};
     assert.equal(evaluate(c3d.if, c), String(allowed));
     for (const job of [analyze,publish]) assert.equal(evaluate(job.if, c), 'false');
+    assert.equal(evaluate(deadlineError.if, c), 'false');
+  }
+  for (const deadline of [
+    '', 'bad-value', '1800000000000', '-1800000000', '+1800000000',
+    '1.8e9', '18E08', '1800000000.0', '1800000000.5', '01800000000',
+    ' 1800000000', '1800000000 ', '1800000000\n', '1800\t000000',
+    '0x6b49d200', '999999999', '10000000000',
+  ]) {
+    const broken = {...inputs, c3d_startup_deadline:deadline};
+    const context = {github, needs, inputs:broken};
+    assert.equal(evaluate(c3d.if, context), 'false');
+    assert.equal(evaluate(deadlineError.if, context), 'true');
+    for (const job of [analyze,publish]) assert.equal(evaluate(job.if, context), 'false');
+    assert.notEqual(groupKey(shared.concurrency.group, github, broken), groupKey(shared.concurrency.group, github, inputs));
+  }
+  for (const deadline of ['1000000000', '9999999999']) {
+    const context = {github, inputs:{...inputs,c3d_startup_deadline:deadline}};
+    assert.equal(evaluate(c3d.if, context), 'true');
+    assert.equal(evaluate(deadlineError.if, context), 'false');
   }
   for (const change of [{runAttempt:'2'}, {headRepo:'fork/r'}, {draft:false}, {state:'closed'}]) {
-    assert.equal(evaluate(c3d.if, {github:{...github,...githubContext({draft:true,...change})},inputs}), 'false');
+    const rejected = {...github,...githubContext({draft:true,...change})};
+    assert.equal(evaluate(c3d.if, {github:rejected,inputs}), 'false');
+    assert.equal(evaluate(deadlineError.if, {github:rejected,inputs:{...inputs,c3d_startup_deadline:''}}), 'false');
   }
+  assert.deepEqual(deadlineError.permissions, {});
+  const diagnostic = spawnSync('bash', ['-e','-c',deadlineError.steps[0].run], {encoding:'utf8'});
+  assert.equal(diagnostic.status, 1);
+  assert.match(diagnostic.stdout, /::error::.*c3d_startup_deadline/);
   for (const label of [valid, '', 'self-hosted', valid.toUpperCase(), valid + '\nextra=1',
     valid + 'f', 'c3d-' + 'g'.repeat(32)]) {
     const check = spawnSync('bash', ['-e','-c',c3d.steps[0].run], {env:{LABEL:label}});
@@ -497,7 +527,10 @@ test('one disposable job, no hosted validation, analysis or publication on the C
   }
   assert.deepEqual(c3d.steps.slice(1,4),analyze.steps.slice(0,3));
   assert.deepEqual(c3d.steps.slice(4).map(s=>s.id), ['preflight','review','comment']);
+  assert.equal(c3d.env.C3D_STARTUP_DEADLINE, '${{ inputs.c3d_startup_deadline }}');
   assert.deepEqual(c3d.steps.filter(s=>s.env?.REVIEW_API_KEY || s.env?.LINEAR_API_KEY).map(s=>s.id),['review']);
+  const { env } = c3d.steps.find(s => s.id === 'review');
+  assert.equal(evaluate(env.LINEAR_ENABLED, { inputs: {...inputs, linear_enabled:true}, secrets:{} }), 'true');
   assert.equal(c3d.steps.at(-1).env.COMMENT, undefined);
   assert.equal(c3d.steps.at(-1).run.includes('publish-local'), true);
 });

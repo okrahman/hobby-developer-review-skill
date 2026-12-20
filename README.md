@@ -75,15 +75,10 @@ For a missing comment, an unexpected verdict, or a provider warning, see [verdic
 
 ### Optional single-use draft review
 
-Existing callers keep the two hosted jobs. A trusted draft caller can instead
-set `draft_advisory_enabled` and `c3d_enabled` to true, specify
-`draft_advisory_base_ref` and pass a fresh `c3d_label` to run preflight,
-analysis and commenting in one job. Keep GitHub issue lookup off for this mode.
-No hosted job runs on this path, including publication and failure handling.
-
-Generate and validate the label in trusted code **before calling** this workflow.
-Use `c3d-` plus 32 random lowercase hexadecimal characters. Never use PR input.
-The workflow checks the prefix before scheduling and the full format before
-checkout. The caller must provision one isolated runner bound to this exact job,
-verify eligibility and remove the VM afterwards. Pin the workflow to a reviewed
-commit and fix the API endpoint. See [the shared-token risk](SECURITY.md).
+A trusted draft caller can run preflight, analysis and commenting on one disposable
+runner. On GitHub.com the caller and reviewer must share an owner to use the
+caller's self-hosted runner. Generate the runner label in trusted code and keep
+PR input out of it. Configure a launcher-side startup watcher before enabling
+C3D. Without it, a missing worker can delay hosted comments for the same PR.
+See the [C3D setup guide](docs/automation.md#disposable-c3d-runners) and the
+[shared-token risk](SECURITY.md#workflow-authority).

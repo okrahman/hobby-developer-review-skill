@@ -72,7 +72,9 @@ credentials, prompts and finding text out of diagnostics.
   short-lived GitHub token with PR write and contents/checks read. Only analysis
   receives the provider and optional Linear keys. A compromised VM could steal
   keys and change PRs. Use trusted authors, scoped and rotatable keys, a fresh
-  disposable VM, and a pinned reviewer checkout. Never run PR code. Pass the
+  disposable VM, and a pinned reviewer checkout. Keep the launcher and its
+  `Actions: write` cancellation credential outside the worker. Bind cancellation
+  to the dedicated review run and one-use label. Never run PR code. Pass the
   proposed comment in a private temporary file. Keep secrets out of logs,
   metadata and artifacts. Never replay a paid call or write after uncertainty.
 - Treat model output as untrusted. Validate citations against the supplied
