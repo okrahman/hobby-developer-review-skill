@@ -780,6 +780,8 @@ def analyze(get, pr, config):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ReviewFailure("REQUEST_TIMEOUT")
+                if turn == 1 and not c3d_startup_open(config):
+                    return None
                 summary(f"- Inference pass {turn} of {turns} · Submitted diff: {sum(map(len, budget.patches)):,} characters")
                 metrics.append(f"Pass {turn}/{turns}")
                 response = provider(config, prompt, data, suffix, limits.output_limit, remaining)
@@ -874,6 +876,16 @@ def base_ref_hash(pr):
     return hashlib.sha256(ref.encode()).hexdigest() if isinstance(ref, str) and ref else ""
 
 
+def c3d_startup_open(config):
+    if "C3D_AUTHOR_ID" not in config:
+        return True
+    deadline = config.get("C3D_STARTUP_DEADLINE", "")
+    if re.fullmatch(r"[1-9][0-9]{0,11}", deadline) and time.time() < int(deadline):
+        return True
+    summary("Skipped the C3D review because the startup deadline is missing, invalid or expired.")
+    return False
+
+
 def bound_draft(pr, config):
     if "C3D_AUTHOR_ID" not in config:
         return True
@@ -886,6 +898,8 @@ def bound_draft(pr, config):
 
 
 def preflight(get, config):
+    if not c3d_startup_open(config):
+        return False
     pr = get(f"/pulls/{int(config['PR_NUMBER'])}")
     return (
         bound_draft(pr, config)
@@ -920,6 +934,8 @@ def publish_local(api, config):
 
 
 def run_review(get, config):
+    if not c3d_startup_open(config):
+        return
     number = int(config["PR_NUMBER"])
     pr = get(f"/pulls/{number}")
     if not bound_draft(pr, config) or not eligible(

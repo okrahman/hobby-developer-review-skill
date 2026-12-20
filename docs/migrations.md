@@ -6,7 +6,7 @@ Check the revision in the calling workflow before upgrading. The [current settin
 
 ## Upgrading an opt-in C3D caller
 
-Keep the four existing caller permissions, including `issues: read`. Check that the pinned reviewer shares the caller's owner and that `/usr/bin/python3` on the trusted worker image can import PyYAML. Configure a startup deadline in the launcher before using the revised pin. See the [C3D setup guide](automation.md#disposable-c3d-runners) for the caller configuration and deadline helper.
+Keep the four existing caller permissions, including `issues: read`. Check that the pinned reviewer shares the caller's owner and that `/usr/bin/python3` on the trusted worker image can import PyYAML. When switching pins, run the startup watcher in the launcher and pass its absolute deadline to the new required `c3d_startup_deadline` input. The revised C3D job skips calls without this input. See the [C3D setup guide](automation.md#disposable-c3d-runners).
 
 ## Moving from v2.3.0 to three passes
 

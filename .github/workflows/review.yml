@@ -10,6 +10,10 @@ on:
         description: Exact one-use label issued by the trusted caller
         type: string
         default: ""
+      c3d_startup_deadline:
+        description: Unix seconds from the trusted launcher, required for C3D
+        type: string
+        default: ""
       pr_number:
         description: Pull request number for a manual run
         type: number
@@ -108,7 +112,7 @@ permissions: {}
 concurrency:
   group: >-
     hobby-review-${{ github.repository }}-${{
-      !(inputs.c3d_enabled && inputs.budget_preview) &&
+      !(inputs.c3d_enabled && (inputs.budget_preview || inputs.c3d_startup_deadline == '')) &&
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
       ((!inputs.draft_advisory_enabled &&
         format('{0}-{1}', github.workflow_ref, github.event.pull_request.number)) ||
@@ -262,7 +266,7 @@ jobs:
   # Live runs share the hosted publication queue. Previews cannot publish.
   c3d:
     if: >-
-      inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') &&
+      inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') && inputs.c3d_startup_deadline != '' &&
       inputs.draft_advisory_enabled && !inputs.github_issues_enabled &&
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
       (github.event.action == 'opened' || github.event.action == 'reopened' ||
@@ -285,6 +289,7 @@ jobs:
     env:
       C3D_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
       C3D_BASE: ${{ github.event.pull_request.base.sha }}
+      C3D_STARTUP_DEADLINE: ${{ inputs.c3d_startup_deadline }}
     steps:
       - name: Require the disposable runner label before checkout
         env:

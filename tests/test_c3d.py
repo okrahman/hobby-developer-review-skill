@@ -1,6 +1,7 @@
 """One runner, no actual provider calls or publication."""
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -22,6 +23,7 @@ class Disposable(unittest.TestCase):
             DRAFT_ADVISORY_EXPECTED_BASE_REF="main",
             C3D_AUTHOR_ID="123",
             C3D_BASE=BASE,
+            C3D_STARTUP_DEADLINE=str(int(time.time()) + 300),
             RUNNER_TEMP=tmp.name,
             GITHUB_OUTPUT=tmp.name + "/outputs",
         )
@@ -95,3 +97,37 @@ class Disposable(unittest.TestCase):
         comment = api.call_args.kwargs["body"]["body"]
         self.assertIn("Linear configuration unavailable", comment)
         self.assertNotIn("DEMO-1", comment)
+
+    def test_expired_or_invalid_startup_deadline_stops_before_github_reads(self):
+        for deadline in ("", "bad-value", "99", "100"):
+            with self.subTest(deadline=deadline), patch.object(review.time, "time", return_value=100):
+                cfg = dict(self.cfg, C3D_STARTUP_DEADLINE=deadline)
+                self.assertFalse(review.preflight(self.api, cfg))
+                review.run_review(self.api, cfg)
+        self.api.assert_not_called()
+        self.assertFalse(review.local_result(self.cfg).exists())
+
+    def test_deadline_can_expire_during_the_final_freshness_check(self):
+        cfg = dict(self.cfg, C3D_STARTUP_DEADLINE="101", EXPANDED_CONTEXT="false")
+
+        def fetch(path):
+            if path.startswith("/compare/") or path.startswith("/contents/"):
+                return get(path)
+            return self.get(path)
+
+        with (
+            patch.object(review.time, "time", return_value=100) as clock,
+            patch.object(review, "_pause"),
+            patch.object(review, "review_current") as current,
+            patch.object(review, "request") as provider,
+        ):
+            def finishes_after_deadline(*args):
+                clock.return_value = 101
+                return True
+
+            current.side_effect = finishes_after_deadline
+            review.run_review(fetch, cfg)
+        current.assert_called_once()
+        provider.assert_not_called()
+        self.assertFalse(review.local_result(cfg).exists())
+        self.assertFalse(Path(cfg["GITHUB_OUTPUT"]).exists())

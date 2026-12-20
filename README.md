@@ -77,5 +77,8 @@ For a missing comment, an unexpected verdict, or a provider warning, see [verdic
 
 A trusted draft caller can run preflight, analysis and commenting on one disposable
 runner. On GitHub.com the caller and reviewer must share an owner to use the
-caller's self-hosted runner. Use the [C3D setup guide](docs/automation.md#disposable-c3d-runners)
-for the caller permissions, worker image and launcher deadline.
+caller's self-hosted runner. Generate the runner label in trusted code and keep
+PR input out of it. Configure a launcher-side startup watcher before enabling
+C3D. Without it, a missing worker can delay hosted comments for the same PR.
+See the [C3D setup guide](docs/automation.md#disposable-c3d-runners) and the
+[shared-token risk](SECURITY.md#workflow-authority).

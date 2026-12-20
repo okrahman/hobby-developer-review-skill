@@ -468,11 +468,12 @@ test('one disposable job, no hosted validation, analysis or publication on the C
   assert.deepEqual(Object.keys(shared.jobs).sort(), ['analyze', 'c3d', 'publish']);
   assert.equal(shared.on.workflow_call.inputs.c3d_enabled.default, false);
   assert.equal(shared.on.workflow_call.inputs.c3d_label.default, '');
+  assert.equal(shared.on.workflow_call.inputs.c3d_startup_deadline.default, '');
   assert.equal(c3d.outputs, undefined);
   assert.deepEqual(c3d.permissions, {contents: 'read', checks: 'read', 'pull-requests': 'write'});
   assert.equal(c3d['runs-on'], '${{ inputs.c3d_label }}');
   const valid = 'c3d-' + 'a1'.repeat(16);
-  const inputs = {c3d_enabled:true, c3d_label:valid, draft_advisory_enabled:true,
+  const inputs = {c3d_enabled:true, c3d_label:valid, c3d_startup_deadline:'1800000000', draft_advisory_enabled:true,
     draft_advisory_base_ref:'main', budget_preview:false, github_issues_enabled:false};
   const github = {...githubContext({draft:true}), event_name:'pull_request', workflow_ref: `${repository}/.github/workflows/draft.yml@refs/pull/7/merge`};
   const preview = {...inputs, budget_preview:true};
@@ -485,7 +486,7 @@ test('one disposable job, no hosted validation, analysis or publication on the C
     [{},true], [{c3d_label:''},false], [{c3d_label:'ubuntu-latest'},false],
     [{c3d_label:'swarm-launcher'},false], [{c3d_enabled:false},false],
     [{draft_advisory_enabled:false},false], [{draft_advisory_base_ref:'other'},false],
-    [{github_issues_enabled:true},false],
+    [{github_issues_enabled:true},false], [{c3d_startup_deadline:''},false],
   ]) {
     const c = {github, needs, inputs: {...inputs,...changes}};
     assert.equal(evaluate(c3d.if, c), String(allowed));
@@ -501,6 +502,7 @@ test('one disposable job, no hosted validation, analysis or publication on the C
   }
   assert.deepEqual(c3d.steps.slice(1,4),analyze.steps.slice(0,3));
   assert.deepEqual(c3d.steps.slice(4).map(s=>s.id), ['preflight','review','comment']);
+  assert.equal(c3d.env.C3D_STARTUP_DEADLINE, '${{ inputs.c3d_startup_deadline }}');
   assert.deepEqual(c3d.steps.filter(s=>s.env?.REVIEW_API_KEY || s.env?.LINEAR_API_KEY).map(s=>s.id),['review']);
   const { env } = c3d.steps.find(s => s.id === 'review');
   assert.equal(evaluate(env.LINEAR_ENABLED, { inputs: {...inputs, linear_enabled:true}, secrets:{} }), 'true');
