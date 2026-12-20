@@ -20,7 +20,8 @@ const bot = 'openbotgit[bot]';
 const outsider = 'external-user';
 
 function evaluate(source, context) {
-  const expression = source.replace(/^\$\{\{([\s\S]*)\}\}$/, '$1').trim();
+  // The standalone expression library lacks Actions job status functions.
+  const expression = source.replaceAll('cancelled()', 'false').replace(/^\$\{\{([\s\S]*)\}\}$/, '$1').trim();
   const { tokens } = new Lexer(expression).lex();
   const parsed = new Parser(tokens, Object.keys(context), []).parse();
   const values = JSON.parse(JSON.stringify(context), data.reviver);
@@ -268,7 +269,7 @@ test('manual review accepts only the full ref of the default branch', () => {
       };
       const context = {
         github,
-        inputs: { pr_number: 7, draft_advisory_enabled: false, draft_advisory_base_ref: '' },
+        inputs: { c3d_label: '', pr_number: 7, draft_advisory_enabled: false, draft_advisory_base_ref: '' },
         vars: { REVIEW_ALLOWED_ACTORS: JSON.stringify([maintainer]) },
       };
       assert.equal(evaluate(jobs[job].if, context), expected, [path, ref].join(' '));
@@ -373,7 +374,7 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
     ['opt-in rejects rerun attempt 2', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), run_attempt: '2'}, 'false'],
     ['opt-out admits ready rerun attempt 2 as before', { draft_advisory_enabled: false, draft_advisory_base_ref: '', pr_number: 0 }, {...draftGithub(), run_attempt: '2', event: { action: 'ready_for_review', pull_request: { state: 'open', draft: false, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'true'],
   ]) {
-    assert.equal(evaluate(analyze.if, { github, inputs }), expected, name);
+    assert.equal(evaluate(analyze.if, { github, inputs: { c3d_label: '', ...inputs } }), expected, name);
   }
   assert.equal(review.with.draft_advisory_enabled, true);
   assert.equal(review.with.draft_advisory_base_ref, 'main');
@@ -460,4 +461,43 @@ test('repository caller enables expanded evidence within its input budget', () =
   assert.equal(review.with.expanded_context, true);
   assert.equal(review.with.max_input_tokens, 80000);
   assert.equal(review.with.workflow_repository_allowlist, undefined);
+});
+
+test('one disposable job, no hosted validation, analysis or publication on the C3D path', () => {
+  const { analyze, publish, c3d } = shared.jobs;
+  assert.deepEqual(Object.keys(shared.jobs).sort(), ['analyze', 'c3d', 'publish']);
+  assert.equal(shared.on.workflow_call.inputs.c3d_enabled.default, false);
+  assert.equal(shared.on.workflow_call.inputs.c3d_label.default, '');
+  assert.equal(c3d.outputs, undefined);
+  assert.deepEqual(c3d.permissions, {contents: 'read', checks: 'read', 'pull-requests': 'write'});
+  assert.deepEqual(c3d.concurrency, publish.concurrency);
+  assert.equal(c3d['runs-on'], '${{ inputs.c3d_label }}');
+  const valid = 'c3d-' + 'a1'.repeat(16);
+  const inputs = {c3d_enabled:true, c3d_label:valid, draft_advisory_enabled:true,
+    draft_advisory_base_ref:'main', budget_preview:false, github_issues_enabled:false};
+  const github = {...githubContext({draft:true}), event_name:'pull_request'};
+  const needs = {analyze: {outputs: {comment:'old'}}};
+  for (const [changes, allowed] of [
+    [{},true], [{c3d_label:''},false], [{c3d_label:'ubuntu-latest'},false],
+    [{c3d_label:'swarm-launcher'},false], [{c3d_enabled:false},false],
+    [{draft_advisory_enabled:false},false], [{draft_advisory_base_ref:'other'},false],
+    [{github_issues_enabled:true},false],
+  ]) {
+    const c = {github, needs, inputs: {...inputs,...changes}};
+    assert.equal(evaluate(c3d.if, c), String(allowed));
+    for (const job of [analyze,publish]) assert.equal(evaluate(job.if, c), 'false');
+  }
+  for (const change of [{runAttempt:'2'}, {headRepo:'fork/r'}, {draft:false}, {state:'closed'}]) {
+    assert.equal(evaluate(c3d.if, {github:{...github,...githubContext({draft:true,...change})},inputs}), 'false');
+  }
+  for (const label of [valid, '', 'self-hosted', valid.toUpperCase(), valid + '\nextra=1',
+    valid + 'f', 'c3d-' + 'g'.repeat(32)]) {
+    const check = spawnSync('bash', ['-e','-c',c3d.steps[0].run], {env:{LABEL:label}});
+    assert.equal(check.status === 0, label === valid);
+  }
+  assert.deepEqual(c3d.steps.slice(1,4),analyze.steps.slice(0,3));
+  assert.deepEqual(c3d.steps.slice(4).map(s=>s.id), ['preflight','review','comment']);
+  assert.deepEqual(c3d.steps.filter(s=>s.env?.REVIEW_API_KEY || s.env?.LINEAR_API_KEY).map(s=>s.id),['review']);
+  assert.equal(c3d.steps.at(-1).env.COMMENT, undefined);
+  assert.equal(c3d.steps.at(-1).run.includes('publish-local'), true);
 });

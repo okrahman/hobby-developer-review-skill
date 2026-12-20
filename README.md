@@ -72,3 +72,18 @@ If you enable Linear, finding explanations can reveal private requirements to an
 Start with the commit and coverage in the comment. The workflow in this checkout compares two fixed commits. At GitHub’s 300-file comparison limit it reports `INCOMPLETE` and skips inference. If an important patch was omitted, use a local review to inspect it. The hosted reviewer samples checks without waiting for CI to finish.
 
 For a missing comment, an unexpected verdict, or a provider warning, see [verdicts and troubleshooting](docs/results.md). For draft reviews, restricted callers, or release management, see the [GitHub Actions guide](docs/automation.md).
+
+### Optional single-use draft review
+
+Existing callers keep the two hosted jobs. A trusted draft caller can instead
+set `draft_advisory_enabled` and `c3d_enabled` to true, specify
+`draft_advisory_base_ref` and pass a fresh `c3d_label` to run preflight,
+analysis and commenting in one job. Keep GitHub issue lookup off for this mode.
+No hosted job runs on this path, including publication and failure handling.
+
+Generate and validate the label in trusted code **before calling** this workflow.
+Use `c3d-` plus 32 random lowercase hexadecimal characters. Never use PR input.
+The workflow checks the prefix before scheduling and the full format before
+checkout. The caller must provision one isolated runner bound to this exact job,
+verify eligibility and remove the VM afterwards. Pin the workflow to a reviewed
+commit and fix the API endpoint. See [the shared-token risk](SECURITY.md).

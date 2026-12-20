@@ -2,6 +2,14 @@ name: Hobby Developer Review
 on:
   workflow_call:
     inputs:
+      c3d_enabled:
+        description: Require a single-use C3D worker for the entire review for draft advisory runs
+        type: boolean
+        default: false
+      c3d_label:
+        description: Exact one-use label issued by the trusted caller
+        type: string
+        default: ""
       pr_number:
         description: Pull request number for a manual run
         type: number
@@ -123,7 +131,8 @@ jobs:
     # only on the first attempt, so a rerun in an isolated concurrency group
     # cannot keep spending after the PR is marked ready or closed.
     if: >-
-      (!inputs.draft_advisory_enabled &&
+      !inputs.c3d_enabled && inputs.c3d_label == '' &&
+      ((!inputs.draft_advisory_enabled &&
        github.event_name == 'pull_request' &&
        (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
        !github.event.pull_request.draft &&
@@ -139,7 +148,7 @@ jobs:
         github.event.pull_request.base.ref == inputs.draft_advisory_base_ref)) ||
       (!inputs.draft_advisory_enabled &&
        github.event_name == 'workflow_dispatch' && inputs.pr_number > 0 &&
-       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -153,32 +162,35 @@ jobs:
       base: ${{ steps.review.outputs.base }}
       base_ref_hash: ${{ steps.review.outputs.base_ref_hash }}
     steps:
-      - name: Verify workflow source identity
+      - &source
+        name: Verify workflow source identity
         env:
           SOURCE: ${{ job.workflow_repository }}
           REVISION: ${{ job.workflow_sha }}
         run: |
           test -n "$SOURCE"
           [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
-      - name: Load trusted reviewer
+      - &checkout
+        name: Load trusted reviewer
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
-      - name: Verify reviewer checkout
+      - &revision
+        name: Verify reviewer checkout
         env:
           REVISION: ${{ job.workflow_sha }}
         run: test "$(git rev-parse HEAD)" = "$REVISION"
       - name: Analyze static evidence
         id: review
-        env:
+        env: &analysis
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           DRAFT_ADVISORY_ENABLED: ${{ inputs.draft_advisory_enabled }}
           DRAFT_ADVISORY_EXPECTED_BASE_REF: ${{ inputs.draft_advisory_base_ref }}
           REVIEW_GITHUB_ISSUES_ENABLED: ${{ inputs.github_issues_enabled }}
-          LINEAR_ENABLED: ${{ inputs.linear_enabled }}
+          LINEAR_ENABLED: ${{ inputs.linear_enabled && (!inputs.c3d_enabled || secrets.LINEAR_API_KEY != '') }}
           ALLOW_PRIVATE_PROSE: ${{ inputs.allow_private_prose }}
           LINEAR_TEAM_KEYS: ${{ inputs.linear_team_keys }}
           LINEAR_API_KEY: ${{ inputs.linear_enabled && secrets.LINEAR_API_KEY || '' }}
@@ -201,12 +213,13 @@ jobs:
         run: /usr/bin/python3 -m automation.review analyze
 
   publish:
-    concurrency:
+    concurrency: &publication
       group: hobby-publish-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
       queue: max
     needs: analyze
     # A publish-only rerun can reuse analysis outputs from attempt one.
     if: >-
+      !inputs.c3d_enabled && inputs.c3d_label == '' &&
       inputs.budget_preview == false && needs.analyze.outputs.comment != '' &&
       (!inputs.draft_advisory_enabled || github.run_attempt == '1')
     runs-on: ubuntu-latest
@@ -243,3 +256,72 @@ jobs:
           COMMENT: ${{ needs.analyze.outputs.comment }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -m automation.review publish
+
+  # The caller generates and validates the label before invoking this job.
+  # Keep publication serialized with the hosted publisher for the same PR.
+  c3d:
+    if: >-
+      inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') &&
+      inputs.draft_advisory_enabled && !inputs.github_issues_enabled &&
+      github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      (github.event.action == 'opened' || github.event.action == 'reopened' ||
+       github.event.action == 'synchronize' || github.event.action == 'converted_to_draft') &&
+      github.event.pull_request.state == 'open' && github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == inputs.draft_advisory_base_ref
+    runs-on: ${{ inputs.c3d_label }}
+    concurrency: *publication
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: write
+    env:
+      C3D_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+      C3D_BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Require the disposable runner label before checkout
+        env:
+          LABEL: ${{ inputs.c3d_label }}
+        run: |
+          export LC_ALL=C
+          [[ "$LABEL" =~ ^c3d-[0-9a-f]{32}$ ]]
+      - *source
+      - *checkout
+      - *revision
+      - name: Check live eligibility and configuration
+        id: preflight
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          DRAFT_ADVISORY_ENABLED: ${{ inputs.draft_advisory_enabled }}
+          DRAFT_ADVISORY_EXPECTED_BASE_REF: ${{ inputs.draft_advisory_base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          HAS_PROVIDER: ${{ inputs.budget_preview || secrets.REVIEW_API_KEY != '' }}
+          WANT_LINEAR: ${{ inputs.linear_enabled }}
+          HAS_LINEAR: ${{ secrets.LINEAR_API_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ $HAS_PROVIDER != true ]]; then
+            echo "::warning::Missing provider key. Skipping review."
+            exit 0
+          fi
+          if [[ $WANT_LINEAR == true && $HAS_LINEAR != true ]]; then
+            echo "::warning::Missing Linear key. Reviewing without Linear."
+          fi
+          /usr/bin/python3 -m automation.review preflight
+      - name: Analyze static evidence
+        id: review
+        if: steps.preflight.outputs.eligible == 'true'
+        env: *analysis
+        run: /usr/bin/python3 -m automation.review analyze
+      - name: Refresh the marked PR comment
+        id: comment
+        if: steps.review.outputs.publishable == 'true' && !inputs.budget_preview
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DRAFT_ADVISORY_ENABLED: ${{ inputs.draft_advisory_enabled }}
+          DRAFT_ADVISORY_EXPECTED_BASE_REF: ${{ inputs.draft_advisory_base_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -m automation.review publish-local

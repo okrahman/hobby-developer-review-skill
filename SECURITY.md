@@ -65,9 +65,16 @@ credentials, prompts and finding text out of diagnostics.
   draft starts can cancel work for the same head. Live checks discard work
   after the PR changes or leaves draft. Restricted callers should check
   eligibility before entering the reusable workflow’s cancellation group.
-- Pass named secrets only. Analysis reads GitHub evidence and uses the
+- Pass named secrets only. In hosted mode, analysis reads GitHub evidence and uses the
   provider and optional Linear credentials. Only the publisher needs PR
   write access. Keep provider and Linear credentials out of that job.
+- The opt-in C3D draft job combines those roles. Every step can access the
+  short-lived GitHub token with PR write and contents/checks read. Only analysis
+  receives the provider and optional Linear keys. A compromised VM could steal
+  keys and change PRs. Use trusted authors, scoped and rotatable keys, a fresh
+  disposable VM, and a pinned reviewer checkout. Never run PR code. Pass the
+  proposed comment in a private temporary file. Keep secrets out of logs,
+  metadata and artifacts. Never replay a paid call or write after uncertainty.
 - Treat model output as untrusted. Validate citations against the supplied
   patch and constrain rendered content before publication. Serialize writes
   per PR, recheck eligibility and both commit SHAs immediately before
