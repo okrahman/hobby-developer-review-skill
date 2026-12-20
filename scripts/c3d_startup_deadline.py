@@ -27,6 +27,17 @@ class ThrottledAPIError(TemporaryAPIError):
     """GitHub explicitly rejected the request due to a rate limit."""
 
 
+def is_secondary_rate_limit(body):
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    message = payload.get("message") if isinstance(payload, dict) else None
+    return isinstance(message, str) and message.casefold().startswith(
+        "you have exceeded a secondary rate limit"
+    )
+
+
 def api(path, method="GET"):
     try:
         result = subprocess.run(
@@ -49,7 +60,9 @@ def api(path, method="GET"):
     retry_after = headers.get("Retry-After", "")
     delay = int(retry_after) if re.fullmatch(r"[0-9]{1,9}", retry_after) else None
     rate_exhausted = headers.get("X-RateLimit-Remaining") == "0"
-    if status == 429 or (status == 403 and (retry_after or rate_exhausted)):
+    if status == 429 or (
+        status == 403 and (retry_after or rate_exhausted or is_secondary_rate_limit(body))
+    ):
         reset = headers.get("X-RateLimit-Reset", "")
         if rate_exhausted and re.fullmatch(r"[0-9]{1,12}", reset):
             delay = max(delay or 0, int(reset) - int(time.time()))

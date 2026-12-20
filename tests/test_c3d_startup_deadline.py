@@ -14,6 +14,11 @@ JOB = "repos/example/reviewer/actions/jobs/9"
 QUEUED = {"id": 9, "run_id": 7, "labels": [LABEL], "status": "queued"}
 FIRST_ATTEMPT = {"id": 7, "run_attempt": 1, "status": "in_progress"}
 DEADLINE = 1_800_000_100
+SECONDARY_LIMIT = subprocess.CompletedProcess(
+    [], 1,
+    'HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 120\n\n'
+    '{"message":"You have exceeded a secondary rate limit. Please wait before retrying."}',
+)
 
 
 def clock(start):
@@ -191,3 +196,38 @@ class StartupDeadline(unittest.TestCase):
                 self.assertEqual(calls, [
                     ["GET", JOB], ["GET", JOB], ["GET", RUN], ["GET", JOB], ["POST", RUN + "/cancel"],
                 ])
+
+    def test_secondary_rate_limit_without_retry_after_backs_off_for_one_minute(self):
+        now, sleep = clock(DEADLINE - 90)
+        started = json.dumps(dict(QUEUED, status="in_progress"))
+        with patch("scripts.c3d_startup_deadline.subprocess.run") as run:
+            run.side_effect = [
+                SECONDARY_LIMIT,
+                subprocess.CompletedProcess([], 0, "HTTP/2.0 200 OK\n\n" + started),
+            ]
+            self.watch(github_api, now=now, sleep=sleep)
+        sleep.assert_called_once_with(60)
+        self.assertEqual([item.args[0][-2:] for item in run.call_args_list], [["GET", JOB], ["GET", JOB]])
+
+    def test_secondary_rate_limit_without_retry_after_respects_the_recovery_window(self):
+        now, sleep = clock(DEADLINE)
+        with patch("scripts.c3d_startup_deadline.subprocess.run", return_value=SECONDARY_LIMIT) as run:
+            with self.assertRaises(ThrottledAPIError):
+                self.watch(github_api, now=now, sleep=sleep)
+        sleep.assert_not_called()
+        run.assert_called_once()
+
+    def test_unrelated_forbidden_responses_are_rejected_without_retry(self):
+        for body in (
+            '{"message":"Resource not accessible by integration"}',
+            '{"documentation_url":"https://example.org/secondary rate limit"}',
+            '{"message":',
+        ):
+            with self.subTest(body=body):
+                response = subprocess.CompletedProcess([], 1, "HTTP/2.0 403 Forbidden\n\n" + body)
+                sleep = Mock()
+                with patch("scripts.c3d_startup_deadline.subprocess.run", return_value=response) as run:
+                    with self.assertRaises(ValueError):
+                        self.watch(github_api, now=lambda: DEADLINE - 90, sleep=sleep)
+                sleep.assert_not_called()
+                run.assert_called_once()
