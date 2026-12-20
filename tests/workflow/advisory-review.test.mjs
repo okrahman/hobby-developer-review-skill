@@ -269,7 +269,6 @@ test('manual review accepts only the full ref of the default branch', () => {
       };
       const context = {
         github,
-        needs: { validate_runner: { result: 'skipped' } },
         inputs: { c3d_label: '', pr_number: 7, draft_advisory_enabled: false, draft_advisory_base_ref: '' },
         vars: { REVIEW_ALLOWED_ACTORS: JSON.stringify([maintainer]) },
       };
@@ -375,7 +374,7 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
     ['opt-in rejects rerun attempt 2', { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', pr_number: 0 }, {...draftGithub(), run_attempt: '2'}, 'false'],
     ['opt-out admits ready rerun attempt 2 as before', { draft_advisory_enabled: false, draft_advisory_base_ref: '', pr_number: 0 }, {...draftGithub(), run_attempt: '2', event: { action: 'ready_for_review', pull_request: { state: 'open', draft: false, head: { repo: { full_name: repository } }, base: { ref: 'main', repo: { full_name: repository } } } }}, 'true'],
   ]) {
-    assert.equal(evaluate(analyze.if, { github, inputs: { c3d_label: '', ...inputs }, needs: {validate_runner: {result: 'skipped'}} }), expected, name);
+    assert.equal(evaluate(analyze.if, { github, inputs: { c3d_label: '', ...inputs } }), expected, name);
   }
   assert.equal(review.with.draft_advisory_enabled, true);
   assert.equal(review.with.draft_advisory_base_ref, 'main');
@@ -464,36 +463,41 @@ test('repository caller enables expanded evidence within its input budget', () =
   assert.equal(review.with.workflow_repository_allowlist, undefined);
 });
 
-test('C3D validates the single analysis label before scheduling and never moves publication', () => {
-  const { validate_runner: gate, analyze, publish } = shared.jobs;
-  const inputs = shared.on.workflow_call.inputs;
-  assert.equal(inputs.c3d_enabled.default, false);
-  assert.equal(inputs.c3d_label.default, '');
-  assert.equal(gate['runs-on'], 'ubuntu-latest');
-  assert.deepEqual(gate.permissions, {});
-  assert.equal(gate.steps.length, 1);
-  assert.equal(gate.steps[0].env.LABEL, '${{ inputs.c3d_label }}');
-  assert.equal(analyze.needs, 'validate_runner');
-  assert.equal(publish['runs-on'], 'ubuntu-latest');
+test('one disposable job, no hosted validation, analysis or publication on the C3D path', () => {
+  const { analyze, publish, c3d } = shared.jobs;
+  assert.deepEqual(Object.keys(shared.jobs).sort(), ['analyze', 'c3d', 'publish']);
+  assert.equal(shared.on.workflow_call.inputs.c3d_enabled.default, false);
+  assert.equal(shared.on.workflow_call.inputs.c3d_label.default, '');
+  assert.equal(c3d.outputs, undefined);
+  assert.deepEqual(c3d.permissions, {contents: 'read', checks: 'read', 'pull-requests': 'write'});
+  assert.deepEqual(c3d.concurrency, publish.concurrency);
+  assert.equal(c3d['runs-on'], '${{ inputs.c3d_label }}');
   const valid = 'c3d-' + 'a1'.repeat(16);
-  for (const label of [valid, '', 'ubuntu-latest', 'self-hosted', 'swarm-launcher',
-    valid.slice(1), valid.toUpperCase(), valid + '\nextra=1', valid + 'f', 'c3d-' + 'g'.repeat(32)]) {
-    const check = spawnSync('bash', ['-e', '-c', gate.steps[0].run], {
-      env: { LABEL: label, DRAFT: 'true', MODE: 'true' },
-    });
-    assert.equal(check.status === 0, label === valid, label);
-  }
-  const github = { ...githubContext({draft:true}), event_name: 'pull_request' };
-  for (const [mode, label, result, allowed] of [
-    [false, '', 'skipped', true], [false, valid, 'success', false],
-    [true, valid, 'success', true], [true, valid, 'skipped', false],
-    [true, valid, 'failure', false], [true, valid, 'cancelled', false],
-    [true, '', 'failure', false],
+  const inputs = {c3d_enabled:true, c3d_label:valid, draft_advisory_enabled:true,
+    draft_advisory_base_ref:'main', budget_preview:false, github_issues_enabled:false};
+  const github = {...githubContext({draft:true}), event_name:'pull_request'};
+  const needs = {analyze: {outputs: {comment:'old'}}};
+  for (const [changes, allowed] of [
+    [{},true], [{c3d_label:''},false], [{c3d_label:'ubuntu-latest'},false],
+    [{c3d_label:'swarm-launcher'},false], [{c3d_enabled:false},false],
+    [{draft_advisory_enabled:false},false], [{draft_advisory_base_ref:'other'},false],
+    [{github_issues_enabled:true},false],
   ]) {
-    const inputs = { c3d_enabled: mode, c3d_label: label, draft_advisory_enabled: true, draft_advisory_base_ref: '' };
-    const needs = { validate_runner: { result } };
-    assert.equal(evaluate(gate.if, {inputs}), String(mode || label !== ''));
-    assert.equal(evaluate(analyze.if, {github, inputs, needs}), String(allowed));
-    if (allowed) assert.equal(evaluate(analyze['runs-on'], {inputs}), mode ? valid : 'ubuntu-latest');
+    const c = {github, needs, inputs: {...inputs,...changes}};
+    assert.equal(evaluate(c3d.if, c), String(allowed));
+    for (const job of [analyze,publish]) assert.equal(evaluate(job.if, c), 'false');
   }
+  for (const change of [{runAttempt:'2'}, {headRepo:'fork/r'}, {draft:false}, {state:'closed'}]) {
+    assert.equal(evaluate(c3d.if, {github:{...github,...githubContext({draft:true,...change})},inputs}), 'false');
+  }
+  for (const label of [valid, '', 'self-hosted', valid.toUpperCase(), valid + '\nextra=1',
+    valid + 'f', 'c3d-' + 'g'.repeat(32)]) {
+    const check = spawnSync('bash', ['-e','-c',c3d.steps[0].run], {env:{LABEL:label}});
+    assert.equal(check.status === 0, label === valid);
+  }
+  assert.deepEqual(c3d.steps.slice(1,4),analyze.steps.slice(0,3));
+  assert.deepEqual(c3d.steps.slice(4).map(s=>s.id), ['preflight','review','comment']);
+  assert.deepEqual(c3d.steps.filter(s=>s.env?.REVIEW_API_KEY || s.env?.LINEAR_API_KEY).map(s=>s.id),['review']);
+  assert.equal(c3d.steps.at(-1).env.COMMENT, undefined);
+  assert.equal(c3d.steps.at(-1).run.includes('publish-local'), true);
 });

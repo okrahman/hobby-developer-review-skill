@@ -11,6 +11,7 @@ import sys
 import time
 from collections import Counter
 from http.client import HTTPException
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -179,6 +180,7 @@ def snapshot_current(get, pr, config):
             raise ValueError("invalid pull request response")
         if not (
             tip == pr["base"]["sha"]
+            and bound_draft(live, config)
             and eligible(live, config["GITHUB_REPOSITORY"], *draft_mode(config))
             and live["head"]["sha"] == pr["head"]["sha"]
             and live["base"]["ref"] == pr["base"]["ref"]
@@ -872,10 +874,57 @@ def base_ref_hash(pr):
     return hashlib.sha256(ref.encode()).hexdigest() if isinstance(ref, str) and ref else ""
 
 
+def bound_draft(pr, config):
+    if "C3D_AUTHOR_ID" not in config:
+        return True
+    return (
+        draft_mode(config)[0]
+        and pr["number"] == int(config["PR_NUMBER"])
+        and str(pr["user"]["id"]) == config["C3D_AUTHOR_ID"]
+        and pr["base"]["sha"] == config["C3D_BASE"]
+    )
+
+
+def preflight(get, config):
+    pr = get(f"/pulls/{int(config['PR_NUMBER'])}")
+    return (
+        bound_draft(pr, config)
+        and eligible(pr, config["GITHUB_REPOSITORY"], *draft_mode(config))
+        and pr["head"]["sha"] == config["EVENT_HEAD"]
+        and live_base(get, pr) == config["C3D_BASE"]
+    )
+
+
+def local_result(config):
+    return Path(config["RUNNER_TEMP"]) / "hobby-review.json"
+
+
+def publish_local(api, config):
+    path = local_result(config)
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_bytes())
+        publish(
+            api,
+            dict(
+                config,
+                HEAD_SHA=data["head"],
+                BASE_SHA=data["base"],
+                BASE_REF_HASH=data["ref"],
+                COMMENT=data["comment"],
+            ),
+        )
+    finally:
+        path.unlink()
+
+
 def run_review(get, config):
     number = int(config["PR_NUMBER"])
     pr = get(f"/pulls/{number}")
-    if not eligible(pr, config["GITHUB_REPOSITORY"], *draft_mode(config)):
+    if not bound_draft(pr, config) or not eligible(
+        pr, config["GITHUB_REPOSITORY"], *draft_mode(config)
+    ):
         summary("Skipped an ineligible pull request.")
         return
     head = pr["head"]["sha"]
@@ -887,9 +936,27 @@ def run_review(get, config):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         warn("Cannot confirm the target branch. Skipping review.", summary)
         return
+    if "C3D_AUTHOR_ID" in config and config["C3D_BASE"] != base:
+        return
     pr = dict(pr, base=dict(pr["base"], sha=base), stale_base=pr["base"]["sha"] != base)
     body = analyze(get, pr, config)
     if body is None:
+        return
+    if "C3D_AUTHOR_ID" in config:
+        # Never serialize a review body into an Actions output on a disposable VM.
+        fd = os.open(local_result(config), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as output:
+            json.dump(
+                {
+                    "head": head,
+                    "base": base,
+                    "ref": base_ref_hash(pr),
+                    "comment": base64.b64encode(body.encode()).decode(),
+                },
+                output,
+            )
+        with open(config["GITHUB_OUTPUT"], "a") as output:
+            print("publishable=true", file=output)
         return
     with open(config["GITHUB_OUTPUT"], "a") as output:
         print(f"head={head}\nbase={base}", file=output)
@@ -919,6 +986,7 @@ def publish(api, config):
     def matches_review(current):
         return (
             current["number"] == number
+            and bound_draft(current, config)
             and eligible(current, config["GITHUB_REPOSITORY"], *draft_mode(config))
             and current["head"]["sha"] == head
             and analyzed_ref
@@ -1006,9 +1074,17 @@ def publish(api, config):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["analyze"]:
+    if sys.argv[1:] == ["preflight"]:
+        if preflight(github, os.environ):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print("eligible=true", file=output)
+        else:
+            summary("Skipped a changed or ineligible draft.")
+    elif sys.argv[1:] == ["publish-local"]:
+        publish_local(github, os.environ)
+    elif sys.argv[1:] == ["analyze"]:
         run_review(github, os.environ)
     elif sys.argv[1:] == ["publish"]:
         publish(github, os.environ)
     else:
-        raise SystemExit("expected analyze or publish")
+        raise SystemExit("expected preflight, analyze, publish or publish-local")
