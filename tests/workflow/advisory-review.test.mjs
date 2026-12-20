@@ -493,13 +493,23 @@ test('valid C3D calls use one disposable job, and invalid deadlines fail before 
     for (const job of [analyze,publish]) assert.equal(evaluate(job.if, c), 'false');
     assert.equal(evaluate(deadlineError.if, c), 'false');
   }
-  for (const deadline of ['', 'bad-value', '1800000000000', '-1800000000']) {
+  for (const deadline of [
+    '', 'bad-value', '1800000000000', '-1800000000', '+1800000000',
+    '1.8e9', '18E08', '1800000000.0', '1800000000.5', '01800000000',
+    ' 1800000000', '1800000000 ', '1800000000\n', '1800\t000000',
+    '0x6b49d200', '999999999', '10000000000',
+  ]) {
     const broken = {...inputs, c3d_startup_deadline:deadline};
     const context = {github, needs, inputs:broken};
     assert.equal(evaluate(c3d.if, context), 'false');
     assert.equal(evaluate(deadlineError.if, context), 'true');
     for (const job of [analyze,publish]) assert.equal(evaluate(job.if, context), 'false');
     assert.notEqual(groupKey(shared.concurrency.group, github, broken), groupKey(shared.concurrency.group, github, inputs));
+  }
+  for (const deadline of ['1000000000', '9999999999']) {
+    const context = {github, inputs:{...inputs,c3d_startup_deadline:deadline}};
+    assert.equal(evaluate(c3d.if, context), 'true');
+    assert.equal(evaluate(deadlineError.if, context), 'false');
   }
   for (const change of [{runAttempt:'2'}, {headRepo:'fork/r'}, {draft:false}, {state:'closed'}]) {
     const rejected = {...github,...githubContext({draft:true,...change})};

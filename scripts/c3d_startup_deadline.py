@@ -58,8 +58,13 @@ def api(path, method="GET"):
         raise TemporaryAPIError(delay or 0)
     if method == "POST" and status == 409:
         raise TemporaryAPIError()
-    if method == "GET" and status == 200 and result.returncode == 0:
-        return json.loads(body)
+    if method == "GET" and status == 200:
+        if result.returncode:
+            raise TemporaryAPIError(delay or 0)
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            raise TemporaryAPIError(delay or 0) from None
     if method != "POST" or status != 202:
         raise ValueError("GitHub rejected the review job request.")
 

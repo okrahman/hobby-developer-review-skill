@@ -110,10 +110,14 @@ on:
 
 permissions: {}
 concurrency:
+  # Surround the deadline with 1 and 0. Ten digits with a nonzero first digit
+  # give 110000000000 through 199999999990. Signs and spaces inside fail conversion.
   group: >-
     hobby-review-${{ github.repository }}-${{
       !(inputs.c3d_enabled && (inputs.budget_preview ||
-        !(inputs.c3d_startup_deadline >= 1000000000 && inputs.c3d_startup_deadline < 1e10))) &&
+        !(!contains(inputs.c3d_startup_deadline, '.') && !contains(inputs.c3d_startup_deadline, 'e') &&
+          format('1{0}0', inputs.c3d_startup_deadline) >= 1.1e11 &&
+          format('1{0}0', inputs.c3d_startup_deadline) < 2e11))) &&
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
       ((!inputs.draft_advisory_enabled &&
         format('{0}-{1}', github.workflow_ref, github.event.pull_request.number)) ||
@@ -267,7 +271,9 @@ jobs:
   c3d_deadline_error:
     if: >-
       inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') &&
-      !(inputs.c3d_startup_deadline >= 1000000000 && inputs.c3d_startup_deadline < 1e10) &&
+      !(!contains(inputs.c3d_startup_deadline, '.') && !contains(inputs.c3d_startup_deadline, 'e') &&
+        format('1{0}0', inputs.c3d_startup_deadline) >= 1.1e11 &&
+        format('1{0}0', inputs.c3d_startup_deadline) < 2e11) &&
       inputs.draft_advisory_enabled && !inputs.github_issues_enabled &&
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
       (github.event.action == 'opened' || github.event.action == 'reopened' ||
@@ -290,7 +296,9 @@ jobs:
   c3d:
     if: >-
       inputs.c3d_enabled && startsWith(inputs.c3d_label, 'c3d-') &&
-      inputs.c3d_startup_deadline >= 1000000000 && inputs.c3d_startup_deadline < 1e10 &&
+      !contains(inputs.c3d_startup_deadline, '.') && !contains(inputs.c3d_startup_deadline, 'e') &&
+      format('1{0}0', inputs.c3d_startup_deadline) >= 1.1e11 &&
+      format('1{0}0', inputs.c3d_startup_deadline) < 2e11 &&
       inputs.draft_advisory_enabled && !inputs.github_issues_enabled &&
       github.event_name == 'pull_request' && github.run_attempt == '1' &&
       (github.event.action == 'opened' || github.event.action == 'reopened' ||

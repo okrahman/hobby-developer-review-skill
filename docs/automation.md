@@ -82,7 +82,7 @@ Run the launcher outside the disposable worker. Give each C3D review a dedicated
 startup_deadline=$(python3 scripts/c3d_deadline.py "$startup_deadline") || exit 1
 ```
 
-Pass that value as `c3d_startup_deadline` and to the [deadline helper](../scripts/c3d_startup_deadline.py). GitHub Actions reports a configuration error on a GitHub-hosted runner when an otherwise eligible C3D call omits the input or supplies a value outside the Unix-seconds range. The disposable job stays out of the publication queue. The launcher validator also checks the exact format and the launch window.
+Pass that value as `c3d_startup_deadline` and to the [deadline helper](../scripts/c3d_startup_deadline.py). GitHub Actions reports a configuration error on a GitHub-hosted runner when an otherwise eligible C3D call lacks a 10-digit Unix timestamp in seconds. The disposable job stays out of the publication queue. The launcher validator also checks the launch window.
 
 When the launcher gets the first attempt's trusted `workflow_job` queued event, verify the repository, run, job and label against its record and start the helper alongside provisioning. Run it on a host with `gh` and a repository-scoped `Actions: write` credential. The helper targets GitHub.com.
 

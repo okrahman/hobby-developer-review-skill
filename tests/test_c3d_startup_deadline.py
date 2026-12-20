@@ -1,3 +1,4 @@
+import json
 import subprocess
 import unittest
 from unittest.mock import Mock, call, patch
@@ -163,3 +164,30 @@ class StartupDeadline(unittest.TestCase):
             self.assertEqual(caught.exception.retry_after, 9)
             with self.assertRaises(ValueError):
                 github_api(JOB)
+
+    def test_interrupted_http_200_status_reads_retry_then_cancel_a_stalled_job(self):
+        def response(status, body=None, exit_code=0):
+            return subprocess.CompletedProcess([], exit_code, f"HTTP/2.0 {status}\n\n{body or ''}")
+
+        failures = (
+            response("200 OK", json.dumps(QUEUED), exit_code=1),
+            response("200 OK", '{"id":'),
+        )
+        for interrupted in failures:
+            with self.subTest(interrupted=interrupted), patch(
+                "scripts.c3d_startup_deadline.subprocess.run"
+            ) as run:
+                now, sleep = clock(DEADLINE)
+                run.side_effect = [
+                    interrupted,
+                    response("200 OK", json.dumps(QUEUED)),
+                    response("200 OK", json.dumps(FIRST_ATTEMPT)),
+                    response("200 OK", json.dumps(QUEUED)),
+                    response("202 Accepted"),
+                ]
+                self.assertIn("accepted the cancellation", self.watch(github_api, now=now, sleep=sleep))
+                sleep.assert_called_once_with(1)
+                calls = [item.args[0][-2:] for item in run.call_args_list]
+                self.assertEqual(calls, [
+                    ["GET", JOB], ["GET", JOB], ["GET", RUN], ["GET", JOB], ["POST", RUN + "/cancel"],
+                ])
