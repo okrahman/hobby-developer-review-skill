@@ -434,6 +434,8 @@ def cited(item, locations):
         and path in locations
         and line in (locations[path] or {0})
         and bool(normalized_failure(item))
+        and isinstance(item.get("impact"), str)
+        and bool(item["impact"].strip())
     )
 
 
@@ -476,7 +478,7 @@ def render(
     for item in findings:
         if not cited(item, locations):
             missing.append(
-                "A finding had an unverifiable citation, severity or failure description"
+                "A finding had an unverifiable citation, severity, failure description or impact"
             )
             continue
         valid.append(item)

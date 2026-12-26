@@ -315,6 +315,37 @@ class RoundTrip(unittest.TestCase):
                     if turns == "3":
                         self.assertNotIn(" ... ", self.provider.call_args.args[3])
 
+    def test_restricted_linear_review_keeps_blocker_when_sibling_lacks_impact(self):
+        ticket = {"id": "L1", "criteria": {}, "description": "Private ticket text"}
+        valid = completion({"findings": [HIGH], "gaps": []})
+        for turns in (1, 3):
+            for fields in ({}, {"impact": None}, {"impact": "  "}, {"impact": 42}):
+                with self.subTest(turns=turns, fields=fields):
+                    sibling = finding("Private low finding", severity="Low")
+                    del sibling["impact"]
+                    sibling.update(fields)
+                    final = completion({"findings": [HIGH, sibling], "gaps": []})
+                    config = dict(CONFIG, REVIEW_TURNS=str(turns), ALLOW_PRIVATE_PROSE="false")
+                    with (
+                        patch.object(review, "collect", return_value=Supplement(tickets=[ticket])),
+                        patch.object(
+                            review, "provider", side_effect=[valid] * (turns - 1) + [final]
+                        ),
+                        patch.object(review, "summary"),
+                    ):
+                        body = review.analyze(self.fetch, self.pr, config)
+                    self.assertIn("**BLOCK**", body)
+                    self.assertIn("**High · Proven**", body)
+                    self.assertNotIn("**Low", body)
+                    self.assertIn("**Coverage**", body)
+                    self.assertIn("impact", body)
+                    history = state(body)
+                    self.assertFalse(history["fingerprint"])
+                    (record,) = history["findings"]
+                    self.assertEqual(record["severity"], "High")
+                    for private in (ticket["description"], HIGH["failure"], sibling["failure"]):
+                        self.assertNotIn(private, body + str(history))
+
     def test_published_provider_failure_preserves_original_history_only(self):
         key = self.first()
         self.comments.append(command(key))
