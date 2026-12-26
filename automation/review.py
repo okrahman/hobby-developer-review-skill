@@ -29,7 +29,7 @@ from .context import (
     risk_paths,
     select,
 )
-from .diagnostics import ReviewFailure, warn
+from .diagnostics import ReviewFailure, strict_json, warn
 from .memory import MARKER, RUN_MARKER, Memory, normalized_failure, own_comment
 from .pass_journal import PassJournal
 from .redaction import YamlReadLimit, redact
@@ -52,7 +52,9 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request(url, token, body=None, method=None, *, timeout=90, max_bytes=16_000_000):
+def request(
+    url, token, body=None, method=None, *, timeout=90, max_bytes=16_000_000, provider_json=False
+):
     if not token.strip():
         raise ValueError("missing credential")
     req = Request(
@@ -66,10 +68,10 @@ def request(url, token, body=None, method=None, *, timeout=90, max_bytes=16_000_
         },
         data=json.dumps(body).encode() if body is not None else None,
     )
-    return read_json(req, timeout, max_bytes)
+    return read_json(req, timeout, max_bytes, provider_json=provider_json)
 
 
-def read_json(req, timeout, max_bytes):
+def read_json(req, timeout, max_bytes, *, provider_json=False):
     try:
         with build_opener(NoRedirect).open(req, timeout=timeout) as response:
             raw = response.read(max_bytes + 1)
@@ -79,6 +81,11 @@ def read_json(req, timeout, max_bytes):
             missing = getattr(response, "length", None)
             if isinstance(missing, int) and missing > 0:
                 raise IncompleteRead(raw, missing)
+            if provider_json:
+                try:
+                    return strict_json(raw)
+                except (ValueError, RecursionError):
+                    raise json.JSONDecodeError("invalid provider JSON", "", 0) from None
             return json.loads(raw)
     except (IncompleteRead, RemoteDisconnected) as exc:
         if req.get_method() == "GET":
@@ -364,8 +371,12 @@ def candidate_findings(result, locations, gaps, capacity):
     return "[" + ",".join(rows) + "]"
 
 
+def provider_request(*args, **kwargs):
+    return request(*args, provider_json=True, **kwargs)
+
+
 def provider(route, prompt, data, suffix, output_limit, timeout):
-    return route.submit(request, prompt, data, suffix, output_limit, timeout)
+    return route.submit(provider_request, prompt, data, suffix, output_limit, timeout)
 
 
 def clean(value):
@@ -887,7 +898,7 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                     return None
                 metrics.append(f"Pass {turn}/{turns}")
                 generated = providers.generate(
-                    routes, provider, request, prompt, data, suffix, limits.output_limit,
+                    routes, provider, provider_request, prompt, data, suffix, limits.output_limit,
                     deadline, turn, journal,
                     fresh,
                 )

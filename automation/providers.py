@@ -3,7 +3,6 @@
 import random
 import re
 import time
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, IncompleteRead
@@ -199,19 +198,6 @@ class Provider:
         resume: bool,
     ):
         """A persisted handle only opens the GET path, including after a restart."""
-        with journal.poll_owner() if journal else nullcontext():
-            return self._poll(send, job, deadline, turn, journal, resume=resume)
-
-    def _poll(
-        self,
-        send,
-        job: str,
-        deadline: float,
-        turn: int,
-        journal: PassJournal | None,
-        *,
-        resume: bool,
-    ):
         delay = 0.0 if resume else 2.0
         failures = 0
         if journal:
@@ -223,37 +209,50 @@ class Provider:
             if delay:
                 time.sleep(delay)
             delay = min(15.0, 2 ** min(4, attempt + 2) + random.uniform(0, 0.5))
+            remaining(deadline)
             if journal:
                 journal.before_read(turn)
-            timeout = min(10, remaining(deadline))
             try:
-                result = self.retrieve(send, job, timeout)
-            except HTTPError as exc:
-                if exc.code != 429 and not 500 <= exc.code < 600:
-                    raise ReviewFailure(provider_error(exc)) from None
-                try:
-                    delay = max(delay, retry_after(exc))
-                finally:
-                    exc.close()
-                failures += 1
-            except (OSError, IncompleteRead):
-                failures += 1
-            except ReviewFailure:
+                result, retry = self._poll_once(send, job, min(10, remaining(deadline)))
+            except ReviewFailure as exc:
+                # A known failure is not an interrupted read. Commit its fixed
+                # diagnostic without refunding the GET or resetting prior failures.
+                if journal:
+                    journal.after_read(turn, failures, 0, error=exc.category)
                 raise
-            except ValueError as exc:
-                raise ReviewFailure(provider_error(exc)) from None
-            else:
-                remaining(deadline)
-                if result["status"] == "completed":
-                    if journal:
-                        journal.after_read(turn, 0, 0, True)
-                    return result
-                failures = 0
+            failures = failures + 1 if result is None else 0
+            completed = result is not None and result["status"] == "completed"
+            delay = 0.0 if completed else max(delay, retry)
             if journal:
-                journal.after_read(turn, failures, delay)
+                journal.after_read(turn, failures, delay, completed)
+            remaining(deadline)
+            if completed:
+                return result
             if failures >= 3:
                 raise ReviewFailure("PROVIDER_UNAVAILABLE")
         raise ReviewFailure("POLL_LIMIT")
+
+    def _poll_once(self, send, job: str, timeout: float):
+        """Return (response, minimum delay). Only transient failures return no response."""
+        try:
+            return self.retrieve(send, job, timeout), 0.0
+        except HTTPError as exc:
+            if exc.code == 429 or 500 <= exc.code < 600:
+                try:
+                    return None, retry_after(exc)
+                finally:
+                    exc.close()
+            if exc.code in (401, 403, 404, 410):
+                exc.close()
+                category = "MISSING_RESPONSE" if exc.code in (404, 410) else "AUTHENTICATION_FAILED"
+                raise ReviewFailure(category) from None
+            raise ReviewFailure(provider_error(exc)) from None
+        except (OSError, IncompleteRead):
+            return None, 0.0
+        except ReviewFailure:
+            raise
+        except ValueError as exc:
+            raise ReviewFailure(provider_error(exc)) from None
 
     def parse(self, response, summary):
         if not self.responses:
