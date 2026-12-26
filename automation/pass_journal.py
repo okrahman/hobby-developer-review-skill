@@ -30,12 +30,14 @@ def pass_journal(path: Path, *, resume: bool) -> Iterator["PassJournal"]:
                 CREATE TABLE passes (
                     turn INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL, fallback INTEGER DEFAULT 0,
                     response_id TEXT, reads INTEGER DEFAULT 0, failures INTEGER DEFAULT 0,
-                    retry_at REAL DEFAULT 0, UNIQUE(fallback, response_id)
+                    retry_at REAL DEFAULT 0, in_flight INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0, recovery_reads INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(fallback, response_id)
                 );
-                PRAGMA user_version = 1;
+                PRAGMA user_version = 2;
             """)
-        elif db.execute("PRAGMA user_version").fetchone()[0] != 1:
-            # Legacy rows cannot attest the original project or pre-intent evidence.
+        elif db.execute("PRAGMA user_version").fetchone()[0] != 2:
+            # A legacy counter cannot prove its last read outcome was committed.
             raise ReviewFailure("JOURNAL_VERSION")
         yield PassJournal(db, resume, path.absolute())
     finally:
@@ -71,6 +73,9 @@ class PassJournal:
             row = self.db.execute("SELECT binding, expires FROM review WHERE id=1").fetchone()
             if not row or row[0] != binding:
                 raise ReviewFailure("REVIEW_MISMATCH")
+            # Stop before replaying even an earlier pass if any cooldown is unknown.
+            if self.db.execute("SELECT 1 FROM passes WHERE in_flight").fetchone():
+                raise ReviewFailure("UNRESOLVED_READ")
             remaining = row[1] - time.time()
             if not 0 < remaining <= timeout:
                 raise ReviewFailure("REQUEST_TIMEOUT")
@@ -95,33 +100,44 @@ class PassJournal:
             )
         return None
 
-    def accepted(self, turn: int, route: int, response_id: str) -> None:
+    def accepted(self, turn: int, route: int, response_id: str, completed: bool = False) -> None:
         with self.db:
             saved = self.db.execute(
-                "UPDATE passes SET fallback=?, response_id=? WHERE turn=? AND response_id IS NULL",
-                (route, response_id, turn),
+                "UPDATE passes SET fallback=?, response_id=?, completed=? "
+                "WHERE turn=? AND response_id IS NULL",
+                (route, response_id, completed, turn),
             )
             if saved.rowcount != 1:
                 raise ReviewFailure("REVIEW_MISMATCH")
 
     def before_read(self, turn: int) -> None:
+        """Charge the GET and commit its marker together, before any outbound read."""
         with self.db:
             saved = self.db.execute(
-                "UPDATE passes SET reads=reads+1 WHERE turn=? AND reads<60 AND failures<3",
+                """UPDATE passes SET in_flight=1, reads=reads+(1-completed),
+                          recovery_reads=recovery_reads+completed
+                   WHERE turn=? AND response_id IS NOT NULL AND in_flight=0 AND failures<3
+                     AND ((completed=0 AND reads<60) OR (completed=1 AND recovery_reads<3))""",
                 (turn,),
             )
             if saved.rowcount != 1:
                 raise ReviewFailure("POLL_LIMIT")
 
     def poll_state(self, turn: int) -> tuple[int, float]:
-        row = self.db.execute(
-            "SELECT failures, retry_at FROM passes WHERE turn=?", (turn,)
+        failures, retry_at, in_flight = self.db.execute(
+            "SELECT failures, retry_at, in_flight FROM passes WHERE turn=?", (turn,)
         ).fetchone()
-        return row[0], max(0.0, row[1] - time.time())
+        if in_flight:
+            raise ReviewFailure("UNRESOLVED_READ")
+        return failures, max(0.0, retry_at - time.time())
 
-    def after_read(self, turn: int, failures: int, delay: float) -> None:
+    def after_read(self, turn: int, failures: int, delay: float, completed: bool = False) -> None:
+        """Commit the outcome before unlocking. Recovery can never reopen normal polling."""
         with self.db:
-            self.db.execute(
-                "UPDATE passes SET failures=?, retry_at=? WHERE turn=?",
-                (failures, time.time() + delay, turn),
+            saved = self.db.execute(
+                """UPDATE passes SET failures=?, retry_at=?, completed=max(completed, ?), in_flight=0
+                   WHERE turn=? AND in_flight=1""",
+                (failures, time.time() + delay, completed, turn),
             )
+            if saved.rowcount != 1:
+                raise ReviewFailure("UNRESOLVED_READ")

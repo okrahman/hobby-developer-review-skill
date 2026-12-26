@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from http.client import HTTPException, IncompleteRead
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -80,7 +80,7 @@ def read_json(req, timeout, max_bytes):
             if isinstance(missing, int) and missing > 0:
                 raise IncompleteRead(raw, missing)
             return json.loads(raw)
-    except IncompleteRead as exc:
+    except (IncompleteRead, RemoteDisconnected) as exc:
         if req.get_method() == "GET":
             raise ConnectionError("incomplete response") from exc
         raise ValueError("invalid response") from exc

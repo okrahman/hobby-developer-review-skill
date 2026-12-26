@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from http.client import IncompleteRead
+from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
@@ -250,7 +250,8 @@ class Providers(unittest.TestCase):
         c = completed("resp_3", model=model)
         queued = dict(QUEUED, id="resp_2", model=model)
         with (
-            patch.object(review, "request", side_effect=[a, queued, KeyboardInterrupt()]) as first,
+            patch.object(review, "request", side_effect=[a, queued, queued]) as first,
+            patch("automation.providers.time.sleep", side_effect=[None, KeyboardInterrupt()]),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.analyze(cfg)
@@ -313,8 +314,9 @@ class Providers(unittest.TestCase):
             patch.object(
                 review,
                 "request",
-                side_effect=[http(), dict(QUEUED, model="backup"), KeyboardInterrupt()],
+                side_effect=[http(), dict(QUEUED, model="backup")],
             ),
+            patch("automation.providers.time.sleep", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.analyze(cfg)
@@ -356,9 +358,9 @@ class Providers(unittest.TestCase):
                     QUEUED,
                     http(503),
                     http(headers={"Retry-After": "24"}),
-                    KeyboardInterrupt(),
                 ],
             ),
+            patch("automation.providers.time.sleep", side_effect=[None, None, KeyboardInterrupt()]),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.analyze()
@@ -594,6 +596,11 @@ with pass_journal(Path(sys.argv[1]), resume=True) as journal:
         raise AssertionError("expected busy")
 """
 
+        def interrupt_cooldown(delay):
+            # The subprocess wait loop also sleeps, but only the poller waits 31s.
+            if delay >= 31:
+                raise KeyboardInterrupt
+
         def compete(method):
             def probe(journal, *args):
                 subprocess.run([sys.executable, "-c", rival, str(self.path)], check=True, timeout=8)
@@ -607,8 +614,9 @@ with pass_journal(Path(sys.argv[1]), resume=True) as journal:
             patch.object(
                 review,
                 "request",
-                side_effect=[QUEUED, http(headers={"Retry-After": "31"}), KeyboardInterrupt()],
+                side_effect=[QUEUED, http(headers={"Retry-After": "31"})],
             ),
+            patch("automation.providers.time.sleep", side_effect=interrupt_cooldown),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.analyze()
@@ -616,3 +624,234 @@ with pass_journal(Path(sys.argv[1]), resume=True) as journal:
         with patch.object(review, "request", return_value=completed()):
             self.assertIn("CLEAR", self.analyze(resume=True))
         self.assertGreater(self.sleep.call_args.args[0], 29)
+
+    def test_completed_at_read_limit_can_rebuild_under_original_deadline(self):
+        cfg = dict(BG, REVIEW_TURNS="3", MODEL_TIMEOUT_SECONDS="1200")
+        a = completed(data={"findings": [finding("saved first")], "gaps": []})
+        b, c = completed("b"), completed("c")
+        # Complete pass one at its last permitted GET. Stop after saving pass two's handle.
+        with (
+            patch.object(
+                review, "request", side_effect=[QUEUED] * 60 + [a, dict(QUEUED, id="b")]
+            ) as first,
+            patch(
+                "automation.providers.time.sleep", side_effect=[None] * 60 + [KeyboardInterrupt()]
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze(cfg)
+        self.assertEqual(first.call_count, 62)
+        self.assertEqual(self.rows(), [(1, 0, "resp_1"), (2, 0, "b")])
+        with patch.object(review, "request", side_effect=[a, b, c]) as restart:
+            self.assertIn("CLEAR", self.analyze(cfg, resume=True))
+        self.assertEqual([len(x.args) for x in restart.call_args_list], [2, 2, 3])
+        self.assertIn("saved first", str(restart.call_args.args[2]))
+        for _ in range(2):
+            with patch.object(review, "request", side_effect=[a, b, c]) as reads:
+                self.assertIn("CLEAR", self.analyze(cfg, resume=True))
+            self.assertEqual([len(x.args) for x in reads.call_args_list], [2, 2, 2])
+        with (
+            patch.object(review, "request") as send,
+            self.assertRaisesRegex(ReviewFailure, "POLL_LIMIT"),
+        ):
+            self.analyze(cfg, resume=True)
+        send.assert_not_called()
+        with pass_journal(self.path, resume=True) as journal:
+            self.assertEqual(
+                journal.db.execute(
+                    "SELECT reads, recovery_reads FROM passes WHERE turn=1"
+                ).fetchone(),
+                (60, 3),
+            )
+
+    def test_unfinished_read_limit_has_no_recovery_allowance(self):
+        with (
+            patch.object(review, "request", side_effect=[QUEUED] * 61),
+            self.assertRaisesRegex(ReviewFailure, "POLL_LIMIT"),
+        ):
+            self.analyze()
+        with (
+            patch.object(review, "request") as send,
+            self.assertRaisesRegex(ReviewFailure, "POLL_LIMIT"),
+        ):
+            self.analyze(resume=True)
+        send.assert_not_called()
+
+    def test_uncommitted_get_outcome_holds_the_whole_generation(self):
+        cfg = dict(BG, REVIEW_TURNS="3")
+        with (
+            patch.object(
+                review,
+                "request",
+                side_effect=[
+                    completed(),
+                    dict(QUEUED, id="b"),
+                    http(headers={"Retry-After": "43"}),
+                ],
+            ),
+            patch.object(PassJournal, "after_read", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze(cfg)
+        with (
+            patch.object(review, "request", return_value=completed()) as send,
+            self.assertRaisesRegex(ReviewFailure, "UNRESOLVED_READ"),
+        ):
+            self.analyze(cfg, resume=True)
+        send.assert_not_called()
+
+    def test_crash_inside_recovery_get_is_not_retry_permission(self):
+        with patch.object(review, "request", return_value=completed()):
+            self.analyze()
+        with (
+            patch.object(review, "request", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze(resume=True)
+        with (
+            patch.object(review, "request", return_value=completed()) as send,
+            self.assertRaisesRegex(ReviewFailure, "UNRESOLVED_READ"),
+        ):
+            self.analyze(resume=True)
+        send.assert_not_called()
+
+    def test_provider_shape_failures_have_fixed_diagnostics(self):
+        route = review.providers.Provider.read(BG)
+        for details in ("private", [], 1, {"reason": []}):
+            with (
+                self.subTest(details=details),
+                self.assertRaisesRegex(ReviewFailure, "INVALID_REVIEW_SCHEMA"),
+            ):
+                route.retrieve(
+                    MagicMock(
+                        return_value=dict(QUEUED, status="incomplete", incomplete_details=details)
+                    ),
+                    "resp_1",
+                    1,
+                )
+        message = completed()["output"][1]
+        for output in (
+            None,
+            "x",
+            {},
+            [None],
+            [1],
+            [{}],
+            [dict(message, content="x")],
+            [dict(message, content=[None])],
+            [dict(message, content=[{}])],
+            [dict(message, content=[{"type": "output_text"}])],
+        ):
+            with (
+                self.subTest(output=output),
+                self.assertRaisesRegex(ReviewFailure, "INVALID_REVIEW_SCHEMA"),
+            ):
+                route.parse(dict(completed(), output=output), lambda _: None)
+
+    def test_duplicate_assistant_fields_cannot_hide_findings_or_gaps(self):
+        for text in (
+            '{"findings":[{}],"findings":[],"gaps":[]}',
+            '{"findings":[],"gaps":["lost"],"gaps":[]}',
+            '{"findings":[],"gaps":[],"nested":{"x":1,"x":2}}',
+        ):
+            answer = completed()
+            answer["output"][1]["content"] = [{"type": "output_text", "text": text}]
+            chat = completion()
+            chat["choices"][0]["message"]["content"] = text
+            for cfg, reply in ((BG, answer), (CONFIG, chat)):
+                with (
+                    self.subTest(text=text, cfg=cfg["MODEL"]),
+                    patch.object(review, "request", return_value=reply) as send,
+                ):
+                    body = review.analyze(get, PR, dict(cfg, REVIEW_TURNS="3"))
+                    self.assertIn("INVALID_JSON", body)
+                    self.assertNotIn("**CLEAR**", body)
+                    send.assert_called_once()
+
+    def test_nonstandard_rejection_numbers_never_authorize_fallback(self):
+        for value in (float("nan"), float("inf"), -float("inf")):
+            error = http(body={"error": {"code": "rate_limit_exceeded", "nested": [value]}})
+            with (
+                self.subTest(value=value),
+                patch.object(review, "request", side_effect=[error, completion()]) as send,
+            ):
+                self.assertIn("RATE_LIMITED", review.analyze(get, PR, dict(BG, **BACKUP)))
+                send.assert_called_once()
+
+    def test_disconnect_before_headers_only_retries_get(self):
+        def reply(value):
+            response = MagicMock()
+            response.__enter__.return_value = response
+            response.read.return_value = json.dumps(value).encode()
+            return response
+
+        with patch.object(review, "build_opener") as opener:
+            send = opener.return_value.open
+            send.side_effect = [reply(QUEUED), RemoteDisconnected(), reply(completed())]
+            self.assertIn("CLEAR", review.analyze(get, PR, dict(BG, **BACKUP)))
+            self.assertEqual(
+                [c.args[0].get_method() for c in send.call_args_list], ["POST", "GET", "GET"]
+            )
+            send.reset_mock()
+            send.side_effect = [reply(QUEUED)] + [RemoteDisconnected() for _ in range(3)]
+            self.assertIn("PROVIDER_UNAVAILABLE", review.analyze(get, PR, BG))
+            self.assertEqual(send.call_count, 4)
+            send.reset_mock()
+            send.side_effect = [RemoteDisconnected()]
+            cfg = dict(BG, **BACKUP, FALLBACK_API_FORMAT="responses", FALLBACK_BACKGROUND="true")
+            with self.assertRaises(ReviewFailure):
+                self.analyze(cfg)
+            with self.assertRaisesRegex(ReviewFailure, "UNKNOWN_SPEND"):
+                self.analyze(cfg, resume=True)
+            send.assert_called_once()
+
+    def test_version_one_cannot_prove_last_read_was_resolved(self):
+        with sqlite3.connect(self.path) as db:
+            db.executescript("""
+                CREATE TABLE passes(turn INTEGER PRIMARY KEY, fingerprint TEXT, fallback INTEGER,
+                  response_id TEXT, reads INTEGER, failures INTEGER, retry_at REAL,
+                  UNIQUE(fallback,response_id));
+                INSERT INTO passes VALUES(1,'original',0,'resp_1',60,2,123);
+                PRAGMA user_version=1;
+            """)
+        db.close()
+        before = self.path.read_bytes()
+        with (
+            patch.object(review, "request") as send,
+            self.assertRaisesRegex(ReviewFailure, "JOURNAL_VERSION"),
+        ):
+            self.analyze(resume=True)
+        send.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_get_reservation_and_outcome_are_durable_across_failed_commits(self):
+        with pass_journal(self.path, resume=False) as journal:
+            journal.start("identity", 600)
+            journal.reserve(1, "evidence")
+            journal.accepted(1, 0, "resp_1", False)
+            journal.before_read(1)
+            query = "SELECT reads, in_flight, failures, retry_at FROM passes"
+            with pass_journal(self.path, resume=True) as other:
+                self.assertEqual(other.db.execute(query).fetchone(), (1, 1, 0, 0))
+            journal.db.execute("""CREATE TRIGGER fail BEFORE UPDATE ON passes
+                               BEGIN SELECT RAISE(ABORT,'write failed'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                journal.after_read(1, 1, 31)
+        with pass_journal(self.path, resume=True) as journal:
+            self.assertEqual(journal.db.execute(query).fetchone(), (1, 1, 0, 0))
+            with self.assertRaisesRegex(ReviewFailure, "UNRESOLVED_READ"):
+                journal.poll_state(1)
+
+    def test_chat_message_and_content_shape_failures_are_categorized(self):
+        route = review.providers.Provider.read(CONFIG)
+        for choices in (
+            {"bad": 1},
+            [None],
+            [{"finish_reason": "stop", "message": "bad"}],
+            [{"finish_reason": "stop", "message": {"content": ["bad"]}}],
+        ):
+            with (
+                self.subTest(choices=choices),
+                self.assertRaisesRegex(ReviewFailure, "INVALID_REVIEW_SCHEMA"),
+            ):
+                route.parse({"choices": choices}, lambda _: None)

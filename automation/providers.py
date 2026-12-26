@@ -1,6 +1,5 @@
 """One paid submission per pass. Only a primary POST rejection can switch routes."""
 
-import json
 import random
 import re
 import time
@@ -18,6 +17,7 @@ from .diagnostics import (
     parse_chat,
     provider_error,
     record_usage,
+    strict_json,
 )
 from .pass_journal import PassJournal
 
@@ -42,13 +42,6 @@ def remaining(deadline: float) -> float:
     return seconds
 
 
-def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return result
-
-
 def rejected(exc: HTTPError) -> bool:
     """Require an unambiguous rate-limit error envelope from the primary."""
     try:
@@ -56,7 +49,7 @@ def rejected(exc: HTTPError) -> bool:
         missing = getattr(exc.fp, "length", None)
         if len(raw) > 16_384 or (isinstance(missing, int) and missing > 0):
             return False
-        body = json.loads(raw, object_pairs_hook=unique_object)
+        body = strict_json(raw)
         return (
             isinstance(body, dict)
             and set(body) == {"error"}
@@ -170,8 +163,12 @@ class Provider:
         ):
             raise ReviewFailure("RESPONSE_MISMATCH")
         status = result.get("status")
+        details = result.get("incomplete_details")
+        if details is not None and not isinstance(details, dict):
+            raise ReviewFailure("INVALID_REVIEW_SCHEMA")
         if status == "incomplete":
-            details = result.get("incomplete_details") or {}
+            if not isinstance(details, dict) or not isinstance(details.get("reason"), str):
+                raise ReviewFailure("INVALID_REVIEW_SCHEMA")
             if details.get("reason") == "max_output_tokens":
                 raise ReviewFailure("OUTPUT_TOKEN_LIMIT")
             if details.get("reason") == "content_filter":
@@ -225,9 +222,9 @@ class Provider:
                 raise ReviewFailure("REQUEST_TIMEOUT")
             if delay:
                 time.sleep(delay)
+            delay = min(15.0, 2 ** min(4, attempt + 2) + random.uniform(0, 0.5))
             if journal:
                 journal.before_read(turn)
-            delay = min(15.0, 2 ** min(4, attempt + 2) + random.uniform(0, 0.5))
             timeout = min(10, remaining(deadline))
             try:
                 result = self.retrieve(send, job, timeout)
@@ -249,7 +246,7 @@ class Provider:
                 remaining(deadline)
                 if result["status"] == "completed":
                     if journal:
-                        journal.after_read(turn, 0, 0)
+                        journal.after_read(turn, 0, 0, True)
                     return result
                 failures = 0
             if journal:
@@ -261,30 +258,35 @@ class Provider:
     def parse(self, response, summary):
         if not self.responses:
             return parse_chat(response, summary)
+        if not isinstance(response, dict) or not isinstance(response.get("output"), list):
+            raise ReviewFailure("INVALID_REVIEW_SCHEMA")
         record_usage(response.get("usage"), summary)
         texts = []
         for item in response["output"]:
-            if item.get("status", "completed") != "completed":
+            if not isinstance(item, dict) or item.get("status", "completed") != "completed":
                 raise ReviewFailure("INVALID_REVIEW_SCHEMA")
-            if item["type"] == "reasoning":
+            if item.get("type") == "reasoning":
                 continue
             if (
-                item["type"] != "message"
+                item.get("type") != "message"
                 or item.get("role") != "assistant"
                 or item.get("status") != "completed"
-                or not item.get("content")
+                or not isinstance(item.get("content"), list)
+                or not item["content"]
             ):
                 raise ReviewFailure("INVALID_REVIEW_SCHEMA")
             for part in item["content"]:
-                if part["type"] == "refusal":
+                if not isinstance(part, dict):
+                    raise ReviewFailure("INVALID_REVIEW_SCHEMA")
+                if part.get("type") == "refusal":
                     raise ReviewFailure("MODEL_REFUSAL")
-                if part["type"] != "output_text" or not isinstance(part["text"], str):
+                if part.get("type") != "output_text" or not isinstance(part.get("text"), str):
                     raise ReviewFailure("INVALID_REVIEW_SCHEMA")
                 texts.append(part["text"])
         if not texts:
             raise ReviewFailure("MISSING_RESPONSE")
         try:
-            return json.loads("".join(texts))
+            return strict_json("".join(texts))
         except (ValueError, RecursionError):
             raise ReviewFailure("INVALID_JSON") from None
 
@@ -325,9 +327,14 @@ def generate(
             raise ReviewFailure(provider_error(exc)) from None
         if route.responses:
             job = response_id(result.get("id") if isinstance(result, dict) else None)
-            if journal:
-                journal.accepted(turn, index, job)
-            if route.check(result, job) != "completed":
+            completed = False
+            try:
+                completed = route.check(result, job) == "completed"
+            finally:
+                # Even a malformed acknowledgement can carry an ID worth reconciling.
+                if journal:
+                    journal.accepted(turn, index, job, completed)
+            if not completed:
                 if not route.background:
                     raise ReviewFailure("MISSING_RESPONSE")
                 result = route.poll(send, job, deadline, turn, journal, resume=False)

@@ -71,6 +71,21 @@ def record_usage(usage, summary):
             break
 
 
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def invalid_constant(_value: str) -> None:
+    raise ValueError("nonstandard JSON constant")
+
+
+def strict_json(raw: str | bytes):
+    return json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
 def parse_chat(response, summary):
     if not isinstance(response, dict):
         raise ReviewFailure("INVALID_REVIEW_SCHEMA")
@@ -79,19 +94,25 @@ def parse_chat(response, summary):
         raise ReviewFailure(classify(0, error_code(response)))
     if not response.get("choices"):
         raise ReviewFailure("MISSING_RESPONSE")
+    if not isinstance(response["choices"], list) or not isinstance(response["choices"][0], dict):
+        raise ReviewFailure("INVALID_REVIEW_SCHEMA")
     choice = response["choices"][0]
     if choice.get("finish_reason") == "length":
         raise ReviewFailure("OUTPUT_TOKEN_LIMIT")
-    message = choice.get("message") or {}
+    message = choice.get("message", {})
+    if not isinstance(message, dict):
+        raise ReviewFailure("INVALID_REVIEW_SCHEMA")
     if message.get("refusal") or choice.get("finish_reason") == "content_filter":
         raise ReviewFailure("MODEL_REFUSAL")
     if choice.get("finish_reason") != "stop":
         raise ReviewFailure("INVALID_REVIEW_SCHEMA")
     content = message.get("content")
-    if not content or (isinstance(content, str) and not content.strip()):
+    if content is not None and not isinstance(content, str):
+        raise ReviewFailure("INVALID_REVIEW_SCHEMA")
+    if not content or not content.strip():
         raise ReviewFailure("MISSING_RESPONSE")
     try:
-        return json.loads(content)
+        return strict_json(content)
     except (ValueError, RecursionError):
         raise ReviewFailure("INVALID_JSON") from None
 
