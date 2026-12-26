@@ -21,6 +21,20 @@ Critical means catastrophic or irreversible impact. High means a serious reachab
 
 The reviewer should skip unrelated technical debt, personal style preferences, and suggestions to add infrastructure for hypothetical future scale. No minimum finding count. A clean review is scoped evidence, never a deployment authorization.
 
+## Finding history
+
+The advisory comment displays an ID beside each active finding. A repository maintainer or administrator other than the PR author can post a new, unedited, single-line PR conversation comment after the finding appears. Include the ID and a public reason of up to 500 characters. For example,
+
+```text
+/hobby-dismiss 1234567890abcdef12345678 Offline mode intentionally accepts this format.
+```
+
+The next eligible run checks permissions and applies the command. Posting it does not trigger a workflow. Dismissed findings stay out of the verdict even on forced reviews. A change to the cited code reopens the issue if reported again. A complete review marks missing active findings resolved for one cycle. A coverage gap alone cannot establish a resolution.
+
+Matching uses the file, exact added row and normalized failure text. Unique added rows can move. Repeated rows and deletions require an unchanged patch and coordinate. A substantially reworded failure can appear as a new issue so that separate defects on one line remain reportable. The host sends prior locations, severity, category and status for selected paths to synthesis or the single pass when space permits. It never replays old prose or dismissal reasons.
+
+**Sensitive paths** lists deterministic path matches across both names of a rename, including workflows, migrations, infrastructure, Dockerfiles, dependency manifests and lockfiles. This bounded list uses the priority patterns and excludes private paths. It can appear even when inference fails. It neither requires another model request nor changes the verdict.
+
 ## Reading CI status
 
 Check names, outcomes and validated GitHub run links refer to the check's associated head SHA. The reviewer can show up to five simple test commands from verified `jobs.*.steps[*].run` values in complete, redacted workflows. It skips ambiguous definitions and incomplete excerpts. These are configuration evidence only. A passing check alone cannot confirm the checkout revision, individual test cases or commands executed. Review does not fetch raw job logs.

@@ -54,6 +54,8 @@ review_turns: 1
 review_mode: auto
 ```
 
+This checkout tracks [finding history and dismissals](docs/results.md#finding-history), lists sensitive paths and prioritizes shared test setup. A matching complete review can [skip inference](docs/costs.md#unchanged-reviews). The released examples remain pinned to v2.3.0.
+
 Each live rerun can incur charges. Token limits and preview estimates don't guarantee a dollar ceiling. See [cost controls](docs/costs.md) for examples and the [migration guide](docs/migrations.md) before changing versions. Callers using `@advisory-stable` adopt stable releases automatically.
 
 The provider receives selected patches, nearby code, base instructions, and check results. Expanded context can include unchanged files. Set `expanded_context: false` to disable related-file discovery. Redaction is best effort. Only enable reviews where you can share the selected material with your provider.

@@ -25,21 +25,19 @@ from .context import (
     instructions,
     profile,
     read_source,
+    risk_paths,
     select,
 )
 from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
+from .memory import MARKER, RUN_MARKER, Memory, own_comment
 from .redaction import YamlReadLimit, redact
 from .supplement import CATEGORIES, CONTRACT, collect, expanded_context
 from .tickets import LINEAR_GRAPHQL, TICKET
 from .workflows import configured_commands
 
-MARKER = "<!-- hobby-project-review:v2 -->"
 # Only the host appends this internal signal, after rendering an unassessed result.
 COMMENT_BYTES = 45_000
 FALLBACK = "\n\n<!-- hobby-review-unavailable -->"
-RUN_MARKER = re.compile(
-    r"<!-- hobby-(run|failure):([0-9a-f]{16}):([0-9]+):([0-9a-f]{40}):([0-9a-f]{40}) -->"
-)
 LEGACY_HEADING = re.compile(
     re.escape(MARKER) + r"\n\n## Hobby Developer Review\n\n"
     r"\*\*(?:CLEAR|INCOMPLETE|FIX RECOMMENDED|BLOCK)\*\* · (?:Quick|Risk|Release|Deep|Auto) · `([0-9a-f]{12})`(?:\n|$)"
@@ -81,6 +79,8 @@ def read_json(req, timeout, max_bytes):
 
 
 def github(path, **kwargs):
+    if path.startswith("/collaborators/") or re.match(r"/issues/\d+/comments\?", path):
+        kwargs.update(timeout=6)
     if path.startswith(("/contents/", "/git/trees/")) or re.fullmatch(r"/issues/\d+", path):
         kwargs.update(
             timeout=6,
@@ -162,7 +162,8 @@ def review_files(get, pr):
         raise ReviewFailure("INVALID_COMPARISON")
     if len(files) >= 300:
         raise ReviewFailure("COMPARISON_FILE_LIMIT")
-    return files, len(files) if pr.get("stale_base") else pr["changed_files"]
+    count = len(files) if pr.get("stale_base") else pr["changed_files"]
+    return files, count, (comparison.get("merge_base_commit") or {}).get("sha")
 
 
 def snapshot_current(get, pr, config):
@@ -338,6 +339,8 @@ def candidate_findings(result, locations, gaps, capacity):
         if any(len(value) > 1500 for value in prose.values()):
             continue
         row = {key: item[key] for key in ("path", "line", "severity", "confidence")}
+        if isinstance(item.get("category"), str) and item["category"] in CATEGORIES:
+            row["category"] = item["category"]
         row.update({key: redact(value) for key, value in prose.items()})
         # ASCII escaping makes the character count equal to the wire byte count.
         encoded = json.dumps(row, separators=(",", ":"))
@@ -378,7 +381,11 @@ def provider(config, prompt, data, suffix, output_limit, timeout):
         ],
     }
     if suffix:
-        if base == "https://api.openai.com/v1" and config["MODEL"] == "gpt-6.2-sol":
+        if (
+            str(config.get("REVIEW_TURNS", "3")) == "3"
+            and base == "https://api.openai.com/v1"
+            and config["MODEL"] == "gpt-6.2-sol"
+        ):
             # End the reusable prefix before the task and synthesis candidates vary.
             body["prompt_cache_options"] = {"mode": "explicit"}
             body["messages"][1]["content"] = [
@@ -440,6 +447,8 @@ def render(
     allow_private_prose=True,
     coverage="",
     draft_advisory=False,
+    memory=None,
+    risks=(),
 ):
     findings = result["findings"]
     if not isinstance(findings, list) or not isinstance(result["gaps"], list):
@@ -462,14 +471,22 @@ def render(
             missing.append("One or more explicit criteria need follow-up")
     rows, valid = [], []
     for item in findings:
-        path, line = item["path"], item["line"]
         if not cited(item, locations):
             missing.append("A finding had an unverifiable citation or severity")
             continue
         valid.append(item)
+    records = memory.reconcile(valid, not missing) if memory and assessed else [None] * len(valid)
+    active = []
+    for item, record in zip(valid, records, strict=True):
+        if record and record["state"] == "dismissed":
+            continue
+        active.append(item)
+        path, line = item["path"], item["line"]
         location = clean(TICKET.sub("[ticket]", path) if private else path) + (
             f":{line}" if line else " (deletion)"
         )
+        if record:
+            location += " · ID `" + record["id"] + "`"
         row = f"**{item['severity']} · {item['confidence']}** — {location}\n\n"
         if private and not allow_private_prose:
             category = item.get("category")
@@ -485,7 +502,7 @@ def render(
 
             row += f"{prose('failure')} {prose('impact')} **Suggested fix** — {prose('fix')}"
         rows.append((SEVERITY.index(item["severity"]), row))
-    decision = verdict(valid, missing)
+    decision = verdict(active, missing)
     parts = [
         MARKER,
         "## Hobby Developer Review",
@@ -514,6 +531,14 @@ def render(
             parts.append(f"**Review mode** — {mode.title()} → {recommendation.title()} · {detail}")
     parts.extend(context_rows)
     parts.extend(row for _, row in sorted(rows))
+    if memory and assessed and memory.records:
+        states = Counter(item["state"] for item in memory.records.values())
+        parts.append(
+            f"**Finding history** — {states['active']} active · {states['resolved']} resolved · "
+            f"{states['dismissed']} dismissed"
+        )
+        if rows:
+            parts.append("Maintainers other than the PR author can comment `/hobby-dismiss ID reason`.")
     if private and rows and not allow_private_prose:
         parts.append("Private context used. Finding descriptions use fixed categories.")
     if decision == "CLEAR" and not rows:
@@ -549,7 +574,23 @@ def render(
                     required.append(line)
             coverage = "  \n".join(required)
         parts.append(coverage)
-    return decision, "\n\n".join(parts + footer)
+    room = COMMENT_BYTES - (0 if assessed else len(FALLBACK.encode()))
+    if risks:
+        label = "**Sensitive paths** — deterministic matches only"
+        available = min(4_000, room - len("\n\n".join(parts + footer).encode()) - 1000)
+        for index, path in enumerate(risks):
+            path = TICKET.sub("[ticket]", path) if private else path
+            row = "\n- " + clean(path[:300].strip() or "Unnamed file")
+            if len((label + row).encode()) > available:
+                label += f"\n- {len(risks) - index} more matches"
+                break
+            label += row
+        if available > 0:
+            parts.append(label)
+    body = "\n\n".join(parts + footer)
+    if memory:
+        body = memory.append(body, room, failure=not assessed)
+    return decision, body
 
 
 def coverage_report(budget, private, commands=()):
@@ -623,14 +664,25 @@ def analyze(get, pr, config):
     mode, gaps, checks, supplement = "auto", [], None, None
     draft_advisory = draft_mode(config)[0]
     coverage = ""
+    memory, risks = None, ()
     category = "UNKNOWN_ERROR"
     try:
         if draft_advisory and not preview:
             _pause(DRAFT_QUIET_SECONDS)
             if not draft_current(get, pr, config, "after the quiet period"):
                 return None
+        if not preview and config.get("REVIEW_API_KEY"):
+            memory = Memory(config, pr)
+            try:
+                memory.load(
+                    pages(get, f"/issues/{pr['number']}/comments", 10), get, request, config, pr
+                )
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                memory.last = ""
+                summary("- Review history unavailable. Reviewing afresh.")
         category = "DIFF_UNAVAILABLE"
-        files, count = review_files(get, pr)
+        files, count, merge_base = review_files(get, pr)
+        risks = risk_paths(files)
         summary(f"- Diff retrieval: {time.monotonic() - started:.1f}s")
         category = "CONFIGURATION_ERROR"
         limits = InputBudget.load(config)
@@ -759,6 +811,17 @@ def analyze(get, pr, config):
             )
             summary("- Preview complete · Inference requests: 0 · Inference cost: $0.00")
             return None
+        history = ""
+        if memory:
+            if memory.unchanged(config, pr, merge_base, files, prompt, data, checks) and not gaps:
+                summary(
+                    f"- Skipped inference. Evidence matches the review of {memory.last_head[:12]}. "
+                    "The comment remains scoped to its original revision."
+                )
+                return None
+            space = 3 * (limits.effective - budget.estimated) if limits.effective else 6000
+            history = memory.prepare(files, budget.locations, space)
+            summary(f"- Prior finding context for final pass: {len(history)} bytes")
         category = "INVALID_REVIEW_SCHEMA"
         metrics, candidates = [], []
         totals = models.UsageTotals()
@@ -775,6 +838,8 @@ def analyze(get, pr, config):
                     suffix = REVIEW if turn == 1 else INDEPENDENT
                 elif candidates:
                     suffix = SYNTHESIS + "[" + ",".join(candidates) + "]"
+                if turn == turns:
+                    suffix += history
                 if time.monotonic() >= deadline:
                     raise ReviewFailure("REQUEST_TIMEOUT")
                 if not review_current(get, pr, config):
@@ -822,6 +887,8 @@ def analyze(get, pr, config):
             coverage=coverage,
             allow_private_prose=str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true",
             draft_advisory=draft_advisory,
+            memory=memory,
+            risks=risks,
         )
         if len(body.encode()) > COMMENT_BYTES:
             raise ReviewFailure("OVERSIZED_REVIEW")
@@ -860,6 +927,8 @@ def analyze(get, pr, config):
             assessed=False,
             coverage=coverage,
             draft_advisory=draft_advisory,
+            memory=memory,
+            risks=risks,
         )
         return body + FALLBACK
     finally:
@@ -995,8 +1064,7 @@ def publish(api, config):
         (
             item
             for item in pages(api, path, 100)
-            if item["user"]["login"] == "github-actions[bot]"
-            and item["body"].startswith((MARKER + "\n", MARKER + "\r\n"))
+            if own_comment(item)
         ),
         None,
     )

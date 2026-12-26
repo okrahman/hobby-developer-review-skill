@@ -52,6 +52,14 @@ Both modes number Linear criteria and suppress model gap, limitation and
 escalation prose when Linear context is present. Keep raw provider errors,
 credentials, prompts and finding text out of diagnostics.
 
+## Review history
+
+The hidden v1 marker is public to PR readers. It contains bounded structured records, keyed fingerprints and revision metadata. No ticket text, model prose, dismissal reason, path or credential is stored there. Analysis checks the GitHub Actions bot identity, the exact review prefix and an HMAC over the visible assessment and state. It derives a domain-separated per-repository, per-PR key from the existing provider key. Use a high-entropy key. Rotation, different caller keys, comment deletion or invalid state reset history. Only analysis uses this key. The publisher retains its existing credentials and run-order checks.
+
+Analysis inspects up to 1,000 conversation comments and checks up to 20 candidate commands. It excludes the PR author's numeric identity and bots, checks the commenter's ID and current [repository role](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user) (`maintain` or `admin`), and verifies the original body and [edit metadata](https://docs.github.com/en/graphql/reference/issues#issuecomment) before accepting a reasoned dismissal. An unavailable check cannot grant permission. Reasons are public in the original comments. Keep confidential details out of them.
+
+Up to 48 records fit within the comment budget, prioritizing dismissals. The final model pass may receive structured metadata for previously cited paths still in scope. No user comments or prior free-form descriptions are forwarded. Review history does not change the Linear publishing policy above.
+
 ## Workflow authority
 
 - The [reusable workflow](.github/workflows/review.yml) loads reviewer code

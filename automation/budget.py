@@ -131,8 +131,22 @@ class InputBudget:
                     if (item["kind"] == "doc") == docs:
                         supplement.related.append(item)
                         if not try_supplement():
-                            supplement.related.pop()
                             supplement.notes.add("Related context reduced for input budget")
+                            if item.get("setup"):
+                                # Keep the longest complete, already-redacted prefix that fits.
+                                lines = item["text"].split("\n")
+                                low, high = 0, len(lines) - 1
+                                while low < high:
+                                    mid = (low + high + 1) // 2
+                                    item["text"] = "\n".join(lines[:mid])
+                                    if try_supplement():
+                                        low = mid
+                                    else:
+                                        high = mid - 1
+                                item["text"] = "\n".join(lines[:low])
+                                if item["text"].strip():
+                                    continue
+                            supplement.related.pop()
 
             if supplement:
                 add_related(False)

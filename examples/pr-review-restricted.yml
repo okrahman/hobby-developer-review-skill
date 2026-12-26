@@ -39,6 +39,8 @@ jobs:
     with:
       pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
       budget_preview: ${{ inputs.budget_preview || false }}
+      # After upgrading to a revision with review history, uncomment to bypass skips.
+      # force_review: true
       expanded_context: true
       # Optional estimated input budget. Choose values for your provider.
       # max_input_tokens: 80000

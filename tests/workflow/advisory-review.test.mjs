@@ -284,6 +284,19 @@ function groupKey(group, github, inputs = {}) {
 
 const loadWorkflow = path => parse(readFileSync(new URL('../../' + path, import.meta.url), 'utf8'));
 const shared = loadWorkflow('.github/workflows/review.yml');
+test('force is opt-in and both analysis jobs bind history to the trusted reviewer revision', () => {
+  const force = shared.on.workflow_call.inputs.force_review;
+  assert.equal(force.type, 'boolean');
+  assert.equal(force.default, false);
+  for (const job of [shared.jobs.analyze, shared.jobs.c3d]) {
+    const env = job.steps.find(step => step.id === 'review').env;
+    assert.equal(env.FORCE_REVIEW, '${{ inputs.force_review }}');
+    assert.equal(env.REVIEWER_REVISION, '${{ job.workflow_sha }}');
+    assert.equal(env.BUDGET_PREVIEW, '${{ inputs.budget_preview }}');
+  }
+  assert.ok(!JSON.stringify(shared.jobs.publish).includes('REVIEW_API_KEY'));
+});
+
 const pin = review.uses.split('@').at(-1);
 assert.match(pin, /^[0-9a-f]{40}$/);
 const pinned = parse(execFileSync('git', ['show', `${pin}:.github/workflows/review.yml`], {
