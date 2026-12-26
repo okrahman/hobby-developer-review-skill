@@ -29,19 +29,37 @@ def pass_journal(path: Path, *, resume: bool) -> Iterator["PassJournal"]:
                 CREATE TABLE review (id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT, expires REAL);
                 CREATE TABLE passes (
                     turn INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL, fallback INTEGER DEFAULT 0,
-                    response_id TEXT UNIQUE, reads INTEGER DEFAULT 0, failures INTEGER DEFAULT 0,
-                    retry_at REAL DEFAULT 0
+                    response_id TEXT, reads INTEGER DEFAULT 0, failures INTEGER DEFAULT 0,
+                    retry_at REAL DEFAULT 0, UNIQUE(fallback, response_id)
                 );
+                PRAGMA user_version = 1;
             """)
-        yield PassJournal(db, resume)
+        elif db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            # Legacy rows cannot attest the original project or pre-intent evidence.
+            raise ReviewFailure("JOURNAL_VERSION")
+        yield PassJournal(db, resume, path.absolute())
     finally:
         db.close()
 
 
 class PassJournal:
-    def __init__(self, db: sqlite3.Connection, resume: bool):
+    def __init__(self, db: sqlite3.Connection, resume: bool, path: Path):
         self.db = db
         self.resume = resume
+        self.path = path
+
+    @contextmanager
+    def poll_owner(self) -> Iterator[None]:
+        """Serialize pollers without keeping a SQLite transaction open over HTTP."""
+        import fcntl  # Only the Unix supervisor uses the durable journal.
+
+        with self.path.open("rb") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ReviewFailure("POLL_BUSY") from None
+            # Closing the descriptor (including on process exit) releases the lock.
+            yield
 
     def start(self, identity: object, timeout: int) -> float:
         binding = digest(identity)

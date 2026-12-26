@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -75,7 +75,15 @@ def read_json(req, timeout, max_bytes):
             raw = response.read(max_bytes + 1)
             if len(raw) > max_bytes:
                 raise ValueError("response exceeds limit")
+            # A bounded HTTPResponse.read can return early without raising.
+            missing = getattr(response, "length", None)
+            if isinstance(missing, int) and missing > 0:
+                raise IncompleteRead(raw, missing)
             return json.loads(raw)
+    except IncompleteRead as exc:
+        if req.get_method() == "GET":
+            raise ConnectionError("incomplete response") from exc
+        raise ValueError("invalid response") from exc
     except (HTTPException, RecursionError) as exc:
         raise ValueError("invalid response") from exc
 
@@ -839,10 +847,19 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
         if journal is not None:
             if not all(route.background for route in routes):
                 raise ReviewFailure("CONFIGURATION_ERROR")
+            projects = [config.get("REVIEW_PROJECT_ID")]
+            if fallback:
+                projects.append(config.get("FALLBACK_REVIEW_PROJECT_ID"))
+            if not all(
+                isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", p)
+                for p in projects
+            ):
+                raise ReviewFailure("CONFIGURATION_ERROR")
             identity = (
                 config["GITHUB_REPOSITORY"], pr["number"], pr["head"]["sha"],
                 pr["base"]["sha"], pr["base"]["ref"], config.get("REVIEWER_REVISION"),
-                [route.settings for route in routes], turns, timeout, history,
+                [route.settings for route in routes], projects, turns, timeout, history,
+                prompt, data, limits.output_limit,
             )
             duration = journal.start(identity, timeout)
         inference = time.monotonic()

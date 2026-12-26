@@ -4,9 +4,10 @@ import json
 import random
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
@@ -41,13 +42,21 @@ def remaining(deadline: float) -> float:
     return seconds
 
 
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
 def rejected(exc: HTTPError) -> bool:
     """Require an unambiguous rate-limit error envelope from the primary."""
     try:
         raw = exc.read(16_385)
-        if len(raw) > 16_384:
+        missing = getattr(exc.fp, "length", None)
+        if len(raw) > 16_384 or (isinstance(missing, int) and missing > 0):
             return False
-        body = json.loads(raw)
+        body = json.loads(raw, object_pairs_hook=unique_object)
         return (
             isinstance(body, dict)
             and set(body) == {"error"}
@@ -193,6 +202,19 @@ class Provider:
         resume: bool,
     ):
         """A persisted handle only opens the GET path, including after a restart."""
+        with journal.poll_owner() if journal else nullcontext():
+            return self._poll(send, job, deadline, turn, journal, resume=resume)
+
+    def _poll(
+        self,
+        send,
+        job: str,
+        deadline: float,
+        turn: int,
+        journal: PassJournal | None,
+        *,
+        resume: bool,
+    ):
         delay = 0.0 if resume else 2.0
         failures = 0
         if journal:
@@ -217,7 +239,7 @@ class Provider:
                 finally:
                     exc.close()
                 failures += 1
-            except OSError:
+            except (OSError, IncompleteRead):
                 failures += 1
             except ReviewFailure:
                 raise
