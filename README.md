@@ -84,3 +84,7 @@ PR input out of it. Configure a launcher-side startup watcher before enabling
 C3D. Without it, a missing worker can delay hosted comments for the same PR.
 See the [C3D setup guide](docs/automation.md#disposable-c3d-runners) and the
 [shared-token risk](SECURITY.md#workflow-authority).
+
+## License
+
+Released under the [MIT License](LICENSE).
