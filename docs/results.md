@@ -23,13 +23,15 @@ The reviewer should skip unrelated technical debt, personal style preferences, a
 
 ## Finding history
 
-The advisory comment displays an ID beside each active finding. A repository maintainer or administrator other than the PR author can post a new, unedited, single-line PR conversation comment after the finding appears. Include the ID and a public reason of up to 500 characters. For example,
+The advisory comment displays IDs for active findings retained in history. When several findings share an ID, the strongest active finding gets the label. If space is tight, the reviewer drops history and its labels first so the findings and verdict still fit.
+
+A repository maintainer or administrator other than the PR author can post a new, unedited, single-line PR conversation comment after the finding appears. Include the ID and a public reason of up to 500 characters. For example,
 
 ```text
 /hobby-dismiss 1234567890abcdef12345678 Offline mode intentionally accepts this format.
 ```
 
-The next eligible run checks permissions and applies the command. Posting it does not trigger a workflow. A complete review marks missing active findings resolved for one cycle. A coverage gap alone cannot establish a resolution.
+The next eligible run checks permissions and applies the command. Posting it does not trigger a workflow. If the permission check fails temporarily, the finding stays active and the next eligible run can verify the original command against unchanged evidence. A complete review marks missing active findings resolved for one cycle. A coverage gap alone cannot establish a resolution.
 
 The tracking ID uses the file, exact added row and normalized failure text. It can survive a line shift. Repeated rows and deletions require an unchanged patch and coordinate. A substantially reworded failure can appear as a new issue so that separate defects on one line remain reportable.
 

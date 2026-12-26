@@ -299,7 +299,7 @@ class Memory:
         return self.digest("citation", path, code)[:32]
 
     def reconcile(self, findings, complete):
-        """Keep separate failures at the same citation independently dismissible."""
+        """Reconcile strongest-first findings, keeping one active record per ID."""
         candidates = []
         for item in findings:
             path = item["path"]
@@ -328,7 +328,10 @@ class Memory:
                     record["state"] = "dismissed"
                 elif old["state"] == "active" and "since" in old:
                     record["since"] = old["since"]
-            self.records[key] = record
+            # Never let a weaker or already dismissed sibling replace the
+            # strongest live finding. The renderer still sees every assessment.
+            if key not in self.records or self.records[key]["state"] == "dismissed":
+                self.records[key] = record
             candidates.append(record)
         for key, old in self.previous.items():
             if key in self.records or old["state"] == "resolved":
@@ -342,24 +345,33 @@ class Memory:
                 record["state"] = "active"
                 record.pop("since", None)
             self.records[key] = record
-        if not complete or self.scan_incomplete:
+        if not complete:
             self.fingerprint = ""
         return candidates
 
-    def append(self, body, limit, *, failure=False):
+    def append(self, body, limit, *, failure=False, annotate=None):
+        """Fit signed records and their visible labels together, or keep the plain review."""
         records = self.previous if failure else self.records
         order = ("dismissed", "active", "resolved")
         rows = sorted(records.values(), key=lambda row: order.index(row["state"]))[:MAX_RECORDS]
         while True:
             truncated = len(rows) != len(records)
-            notice = "\n\nFinding history limited by comment space. Some IDs are not retained."
-            visible = body + notice if truncated else body
+            if truncated and not rows:
+                return body
+            visible = annotate(rows) if rows and annotate else body
+            if truncated:
+                visible += (
+                    "\n\nFinding history limited by comment space. Some IDs are not retained."
+                )
+            # A failed permission lookup prevents a skip, but the original
+            # command cutoff and matching evidence remain valid on retry.
+            reusable = not (failure or truncated or self.scan_incomplete)
             payload = encoded(
                 {
                     "head": self.head,
                     "findings": rows,
                     "history_evidence": self.history_evidence if failure else self.fingerprint,
-                    "fingerprint": "" if failure or truncated else self.fingerprint,
+                    "fingerprint": self.fingerprint if reusable else "",
                 }
             )
             text = base64.b64encode(payload).decode()

@@ -310,6 +310,10 @@ def is_blocker(finding):
     return finding["severity"] in SEVERITY[:2] and finding["confidence"] == "Proven"
 
 
+def finding_priority(item):
+    return not is_blocker(item), SEVERITY.index(item["severity"]), item["confidence"] != "Proven"
+
+
 def candidate_findings(result, locations, gaps, capacity):
     """Forward only bounded, cited claims. Earlier omissions must not become CLEAR."""
     findings = result["findings"]
@@ -326,13 +330,7 @@ def candidate_findings(result, locations, gaps, capacity):
             continue
         candidates.append(item)
 
-    candidates.sort(
-        key=lambda item: (
-            not is_blocker(item),
-            SEVERITY.index(item["severity"]),
-            item["confidence"] != "Proven",
-        )
-    )
+    candidates.sort(key=finding_priority)
     rows = []
     for item in candidates:
         prose = {key: item[key] for key in ("failure", "impact", "fix")}
@@ -482,6 +480,7 @@ def render(
             )
             continue
         valid.append(item)
+    valid.sort(key=finding_priority)
     records = memory.reconcile(valid, not missing) if memory and assessed else [None] * len(valid)
     active = []
     for item, record in zip(valid, records, strict=True):
@@ -492,12 +491,10 @@ def render(
         location = clean(TICKET.sub("[ticket]", path) if private else path) + (
             f":{line}" if line else " (deletion)"
         )
-        if record:
-            location += " · ID `" + record["id"] + "`"
-        row = f"**{item['severity']} · {item['confidence']}** — {location}\n\n"
+        heading = f"**{item['severity']} · {item['confidence']}** — {location}"
         if private and not allow_private_prose:
             category = item.get("category")
-            row += (
+            detail = (
                 CATEGORIES.get(category, CATEGORIES["other"])
                 if isinstance(category, str)
                 else CATEGORIES["other"]
@@ -507,8 +504,9 @@ def render(
                 value = item[field]
                 return clean(TICKET.sub("[ticket]", value) if private else value)
 
-            row += f"{prose('failure')} {prose('impact')} **Suggested fix** — {prose('fix')}"
-        rows.append((SEVERITY.index(item["severity"]), row))
+            detail = f"{prose('failure')} {prose('impact')} **Suggested fix** — {prose('fix')}"
+        key = record["id"] if record and memory.records[record["id"]] is record else ""
+        rows.append((SEVERITY.index(item["severity"]), heading, detail, key))
     decision = verdict(active, missing)
     parts = [
         MARKER,
@@ -537,15 +535,12 @@ def render(
             )
             parts.append(f"**Review mode** — {mode.title()} → {recommendation.title()} · {detail}")
     parts.extend(context_rows)
-    parts.extend(row for _, row in sorted(rows))
-    if memory and assessed and memory.records:
-        states = Counter(item["state"] for item in memory.records.values())
-        parts.append(
-            f"**Finding history** — {states['active']} active · {states['resolved']} resolved · "
-            f"{states['dismissed']} dismissed"
-        )
-        if rows:
-            parts.append("Maintainers other than the PR author can comment `/hobby-dismiss ID reason`.")
+    labels = {}
+    for _, heading, detail, key in sorted(rows):
+        if key:
+            labels[key] = len(parts)
+        parts.extend((heading, detail))
+    history_at = len(parts)
     if private and rows and not allow_private_prose:
         parts.append("Private context used. Finding descriptions use fixed categories.")
     if decision == "CLEAR" and not rows:
@@ -594,9 +589,31 @@ def render(
             label += row
         if available > 0:
             parts.append(label)
+
+    def annotate(retained):
+        # Only advertise a command for an ID that will survive publication.
+        visible = parts.copy()
+        tracked = labels.keys() & {item["id"] for item in retained}
+        for key in tracked:
+            visible[labels[key]] += f" · ID `{key}`"
+        states = Counter(item["state"] for item in retained)
+        visible.insert(
+            history_at,
+            f"**Finding history** — {states['active']} active · {states['resolved']} resolved · "
+            f"{states['dismissed']} dismissed",
+        )
+        if tracked:
+            visible.insert(
+                history_at + 1,
+                "Maintainers other than the PR author can comment `/hobby-dismiss ID reason`.",
+            )
+        return "\n\n".join(visible + footer)
+
     body = "\n\n".join(parts + footer)
-    if memory:
-        body = memory.append(body, room, failure=not assessed)
+    if memory and len(body.encode()) <= room:
+        body = memory.append(
+            body, room, failure=not assessed, annotate=annotate if assessed else None
+        )
     return decision, body
 
 

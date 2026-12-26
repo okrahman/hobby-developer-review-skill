@@ -551,8 +551,77 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(body.count("Separate concern"), len(findings))
         self.assertIn("history limited", body)
         self.assertLessEqual(len(state(body)["findings"]), memory.MAX_RECORDS)
+        self.assertEqual(body.count(" · ID `"), len(state(body)["findings"]))
         self.assertFalse(state(body)["fingerprint"])
         self.publish(body)
+        self.assertIn("**BLOCK**", self.analyze())
+
+    def test_tracking_yields_to_large_publishable_reviews(self):
+        for width in (1415, 1430, 1440):
+            with self.subTest(width=width):
+                findings = [
+                    dict(
+                        HIGH,
+                        severity="Low" if i else "High",
+                        failure=f"Finding {i} " + "a" * width,
+                        impact="b" * width,
+                        fix="c" * width,
+                    )
+                    for i in range(10)
+                ]
+                body = self.analyze(findings)
+                self.assertIn("**BLOCK**", body)
+                self.assertIn("**High · Proven**", body)
+                self.assertFalse(body.endswith(review.FALLBACK))
+                self.assertLessEqual(len(body.encode()), review.COMMENT_BYTES)
+                for finding in findings:
+                    self.assertIn(finding["failure"], body)
+                restored = memory.Memory(CONFIG, self.pr)
+                restored.restore(body)
+                self.assertFalse(restored.last)
+                self.assertEqual(body.count(" · ID `"), len(restored.previous))
+                for key in restored.previous:
+                    self.assertIn(f" · ID `{key}`", body)
+                self.assertEqual("/hobby-dismiss" in body, bool(restored.previous))
+
+    def test_duplicate_id_keeps_strongest_active_record_in_either_order(self):
+        key = self.first()
+        self.comments.append(command(key))
+        self.publish(self.analyze(), 2)
+        self.comments.pop()
+        blocker = dict(HIGH, impact="New impact")
+        lower = dict(HIGH, severity="Low", impact="Another impact")
+        for findings in ([blocker, lower], [lower, blocker], [HIGH, blocker], [blocker, HIGH]):
+            with self.subTest(findings=findings):
+                body = self.analyze(findings, FORCE_REVIEW="true")
+                self.assertIn("**BLOCK**", body)
+                self.assertIn("New impact", body)
+                self.assertEqual("Another impact" in body, lower in findings)
+                self.assertIn("1 active", body)
+                self.assertIn("0 dismissed", body)
+                self.assertEqual(body.count(f" · ID `{key}`"), 1)
+                (record,) = state(body)["findings"]
+                self.assertEqual(
+                    (record["id"], record["state"], record["severity"]), (key, "active", "High")
+                )
+        self.publish(body, 3)
+        self.comments.append(command(key))
+        retry = self.analyze([blocker])
+        self.assertIsNotNone(retry)
+        self.assertIn("1 dismissed", retry)
+
+    def test_permission_outage_preserves_command_for_equivalent_retry_only(self):
+        key = self.first()
+        self.comments.append(command(key))
+        with patch.object(memory, "maintainer", side_effect=TimeoutError):
+            body = self.analyze()
+        self.assertIn("**BLOCK**", body)
+        self.assertFalse(state(body)["fingerprint"])
+        self.publish(body, 2)
+        self.comments[0]["updated_at"] = "2026-01-03"
+        self.assertIn("1 dismissed", self.analyze())
+        self.assertIn("**BLOCK**", self.analyze([dict(HIGH, impact="Changed impact")]))
+        self.merge_base = "d" * 40
         self.assertIn("**BLOCK**", self.analyze())
 
     def test_command_during_analysis_survives_a_comment_refresh(self):
