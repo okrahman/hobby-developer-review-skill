@@ -98,39 +98,17 @@ def unedited(send, config, comment):
     return node["lastEditedAt"] is None and node["body"] == comment["body"]
 
 
-def additions(path, patch, digest):
-    """Track a row independently from the local evidence needed to dismiss it."""
-    python = path.endswith(".py")
-    for hunk in re.split(r"\n(?=@@ )", patch):
-        header, _, body = hunk.partition("\n")
-        match = re.fullmatch(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)", header)
-        if not match:
-            continue
-        line = int(match[1])
-        rows = body.split("\n")
-        # Ignore hunk coordinates. Keep its section, surrounding context, removed
-        # code and added blocks. Independent Python module statements can shift
-        # the citation without changing its enclosing function.
-        context = []
-        for row in rows:
+def additions(patch):
+    """Added rows provide tracking IDs only. Dismissals require the entire blob."""
+    line = None
+    for row in patch.split("\n"):
+        if row.startswith("@@"):
+            match = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", row)
+            line = int(match[1]) if match else None
+        elif line is not None and row.startswith((" ", "+")):
             if row.startswith("+"):
-                code = row[1:].rstrip()
-                if not code or code.startswith("#" if python else "//"):
-                    continue
-                if (
-                    python
-                    and not code[0].isspace()
-                    and not code.startswith(("@", "def ", "class ", "async "))
-                    and not code.endswith((":", "(", "[", "{", "\\"))
-                ):
-                    continue
-            context.append(row)
-        scope = digest("scope", match[2], context)[:32]
-        for row in rows:
-            if row.startswith("+"):
-                yield line, row, scope
-            if row.startswith((" ", "+")):
-                line += 1
+                yield line, row
+            line += 1
 
 
 class Memory:
@@ -147,7 +125,7 @@ class Memory:
         self.last = self.fingerprint = ""
         self.records = {}
         self.changes = {}
-        self.scopes = {}
+        self.blobs = {}
         self.scan_incomplete = False
 
     def digest(self, *fields):
@@ -170,7 +148,7 @@ class Memory:
                 return
         self.previous = {item["id"]: item for item in state["findings"]}
         self.last = state["fingerprint"]
-        if any("scope" not in item or "confidence" not in item for item in self.previous.values()):
+        if any(not item.get("blob") for item in self.previous.values()):
             self.last = ""
         self.last_head = state["head"]
 
@@ -256,21 +234,23 @@ class Memory:
     def prepare(self, files, locations, limit):
         """Map signed anchors back to a supplied path. Never import comment prose."""
         paths = {}
-        prior = {item["file"] for item in self.previous.values()}
-        self.present = {}
-        tracked = {(item["anchor"], item.get("scope")) for item in self.previous.values()}
+        self.present = set()
         for file in files:
             path = file["filename"]
             if path not in locations:
                 continue
             self.changes[path] = file["patch"]
-            identity = self.digest("file", path)[:24]
-            if identity in prior:
-                paths[identity] = path
-                for line in locations[path] or {0}:
-                    anchor = self.anchor(path, line)
-                    if (anchor, self.scopes.get((path, line))) in tracked:
-                        self.present[anchor] = line
+            paths[self.digest("file", path)[:24]] = path
+            # GitHub's comparison identifies the entire head blob, including
+            # bytes outside the diff. A removed file has no head blob.
+            sha = file.get("sha")
+            if (
+                file["status"] != "removed"
+                and isinstance(sha, str)
+                and re.fullmatch("[0-9a-f]{40}", sha)
+                and sha != "0" * 40
+            ):
+                self.blobs[path] = self.digest("blob", sha)[:32]
 
         prefix = (
             "\nRecheck these prior finding locations independently. Report all supported defects, "
@@ -281,7 +261,16 @@ class Memory:
         for record in self.previous.values():
             path = paths.get(record["file"])
             if path:
-                line = self.present.get(record["anchor"])
+                line = record["line"]
+                if (
+                    path in self.blobs
+                    and self.blobs[path] == record.get("blob")
+                    and line in (locations[path] or {0})
+                    and self.anchor(path, line) == record["anchor"]
+                ):
+                    self.present.add(record["id"])
+                else:
+                    line = None
                 hint = encoded(
                     {
                         "path": path,
@@ -300,16 +289,12 @@ class Memory:
     def anchor(self, path, line):
         change = self.changes[path]
         if isinstance(change, str):
-            rows = {}
-            for number, row, scope in additions(path, change, self.digest):
-                rows[number] = row
-                self.scopes[path, number] = scope
+            rows = dict(additions(change))
             change = self.changes[path] = (
                 rows,
                 Counter(rows.values()),
                 self.digest("patch", change),
             )
-            self.scopes[path, 0] = change[2][:32]
         rows, counts, patch = change
         row = rows.get(line)
         # Deletions and repeated lines need a stronger identity than row text.
@@ -333,7 +318,7 @@ class Memory:
                 "id": key,
                 "file": self.digest("file", path)[:24],
                 "anchor": anchor,
-                "scope": self.scopes[path, item["line"]],
+                "blob": self.blobs.get(path),
                 "category": category,
                 "severity": item["severity"],
                 "confidence": item["confidence"],
@@ -343,8 +328,8 @@ class Memory:
             old = self.previous.get(key)
             # A matching ID alone cannot authorize suppressing a new assessment.
             # Also reset the command time boundary when the finding reopens.
-            if old and all(
-                old.get(k) == record[k] for k in ("scope", "severity", "confidence", "category")
+            if key in self.present and all(
+                old.get(k) == record[k] for k in ("severity", "confidence", "category")
             ):
                 if old["state"] == "dismissed" or key in self.dismiss:
                     record["state"] = "dismissed"
@@ -356,12 +341,13 @@ class Memory:
             if key in self.records or old["state"] == "resolved":
                 continue
             record = old.copy()
-            if old["anchor"] in self.present and (
-                old["state"] == "dismissed" or key in self.dismiss
-            ):
+            if key in self.present and (old["state"] == "dismissed" or key in self.dismiss):
                 record["state"] = "dismissed"
             elif complete:
                 record["state"] = "resolved"
+            elif key not in self.present:
+                record["state"] = "active"
+                record.pop("since", None)
             self.records[key] = record
         if not complete or self.scan_incomplete:
             self.fingerprint = ""

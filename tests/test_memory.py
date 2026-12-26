@@ -37,7 +37,7 @@ def command(key, user=20, reason="Accepted for offline use"):
 class RoundTrip(unittest.TestCase):
     def setUp(self):
         self.comments = []
-        self.files = [file()]
+        self.files = [dict(file(), sha="1" * 40)]
         self.permission = {"role_name": "maintain", "user": {"id": 20}}
         self.edited = None
         self.pr = PR
@@ -175,16 +175,22 @@ class RoundTrip(unittest.TestCase):
         self.comments.pop()
         self.assertIsNone(self.analyze())
         self.files = [
-            dict(file(), patch="@@ -1 +1,2 @@\n-return 1\n+unrelated\n+return 2", changes=3)
+            dict(
+                file(),
+                sha="2" * 40,
+                patch="@@ -1 +1,2 @@\n-return 1\n+unrelated\n+return 2",
+                changes=3,
+            )
         ]
         shifted = dict(HIGH, line=2, failure="ACCEPTS   an expired session.")
         body = self.analyze([shifted, dict(shifted, failure="A separate bug")])
         self.assertIn("**BLOCK**", body)
         self.assertIn("A separate bug", body)
-        self.assertNotIn("ACCEPTS", body)
+        self.assertIn("ACCEPTS", body)
         self.assertEqual(state(body)["findings"][0]["id"], key)
+        self.assertEqual(state(body)["findings"][0]["state"], "active")
         self.publish(body, 3)
-        self.files = [file(code="return 3")]
+        self.files = [dict(file(code="return 3"), sha="3" * 40)]
         body = self.analyze()
         self.assertIn("**BLOCK**", body)
         self.assertIn('"current_line":null', self.provider.call_args.args[3])
@@ -192,6 +198,62 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual({r["id"] for r in records if r["state"] == "dismissed"}, set())
         self.assertIn(key, {r["id"] for r in records if r["state"] == "resolved"})
         self.assertNotEqual(records[0]["id"], key)
+
+    def test_changed_recipient_reopens_dismissal_on_all_pass_counts(self):
+        def module(recipient, blob):
+            self.files = [
+                dict(
+                    file(),
+                    status="added",
+                    changes=2,
+                    sha=blob,
+                    patch=f'@@ -0,0 +1,2 @@\n+recipient = "{recipient}"\n+send_report(recipient, redact=False)',
+                )
+            ]
+
+        module("internal_audit", "1" * 40)
+        item = dict(HIGH, line=2, failure="Report sent without redaction")
+        body = self.analyze([item])
+        key = state(body)["findings"][0]["id"]
+        self.publish(body)
+        self.comments.append(command(key, reason="Internal audit only"))
+        dismissed = self.analyze([item])
+        self.assertIn("**CLEAR**", dismissed)
+        self.publish(dismissed, 2)
+        self.comments.pop()
+        self.pr = dict(PR, head=dict(PR["head"], sha="d" * 40))
+        module("external_vendor", "2" * 40)
+        for turns in ("1", "3"):
+            with self.subTest(turns=turns):
+                body = self.analyze([dict(item, impact="External disclosure")], REVIEW_TURNS=turns)
+                self.assertEqual(self.provider.call_count, int(turns))
+                self.assertIn("**BLOCK**", body)
+                self.assertIn("External disclosure", body)
+                (record,) = state(body)["findings"]
+                self.assertEqual((record["id"], record["state"]), (key, "active"))
+
+    def test_only_a_matching_whole_blob_preserves_a_dismissal(self):
+        key = self.first()
+        self.comments.append(command(key))
+        dismissed = self.analyze()
+        self.publish(dismissed, 2)
+        self.comments.pop()
+        self.pr = dict(PR, head=dict(PR["head"], sha="d" * 40))
+        self.assertIn("1 dismissed", self.analyze(FORCE_REVIEW="true"))
+        # Identical patch, but bytes outside the hunk changed or cannot be verified.
+        for blob in ("2" * 40, None, "", "invalid", "0" * 40):
+            with self.subTest(blob=blob):
+                self.files = [dict(file(), sha=blob)]
+                body = self.analyze()
+                self.assertIn("**BLOCK**", body)
+                self.assertIn('"state":"changed"', self.provider.call_args.args[3])
+                self.assertEqual(state(body)["findings"][0]["state"], "active")
+
+    def test_missing_blob_never_authorizes_pending_dismissal(self):
+        self.files = [file()]
+        key = self.first()
+        self.comments.append(command(key))
+        self.assertIn("**BLOCK**", self.analyze())
 
     def test_untrusted_dismissals_dont_suppress(self):
         key = self.first()
@@ -220,6 +282,7 @@ class RoundTrip(unittest.TestCase):
                 dict(
                     file(),
                     status="added",
+                    sha=("2" if prefix else "1" if name == "offline_preview" else "3") * 40,
                     changes=len(rows),
                     patch=f"@@ -0,0 +1,{len(rows)} @@\n+" + "\n+".join(rows),
                 )
@@ -237,7 +300,7 @@ class RoundTrip(unittest.TestCase):
         self.comments.pop()
         self.pr = dict(PR, head=dict(PR["head"], sha="d" * 40))
         handler("offline_preview", "# note\n")
-        self.assertIn("1 dismissed", self.analyze([dict(medium, line=3)]))
+        self.assertIn("**FIX RECOMMENDED**", self.analyze([dict(medium, line=3)]))
         for name, severity in (("admin", "Medium"), ("offline_preview", "High"), ("admin", "High")):
             with self.subTest(name=name, severity=severity):
                 handler(name)
@@ -299,7 +362,11 @@ class RoundTrip(unittest.TestCase):
     def test_hunk_section_change_invalidates_a_pending_command(self):
         def section(name):
             self.files = [
-                dict(file(), patch=f"@@ -1 +1 @@ def {name}():\n-    return 1\n+    return 2")
+                dict(
+                    file(),
+                    sha=("1" if name == "offline_preview" else "2") * 40,
+                    patch=f"@@ -1 +1 @@ def {name}():\n-    return 1\n+    return 2",
+                )
             ]
 
         section("offline_preview")

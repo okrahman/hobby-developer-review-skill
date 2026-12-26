@@ -6,7 +6,7 @@ PRIVATE = re.compile(
     r"(^|/)(\.env(?:\..*)?|\.ssh|\.aws|\.npmrc|\.netrc|secrets?|credentials?|"
     r"id_rsa|id_ed25519|\.pypirc)([./_-]|$)|"
     r"\.(?:pem|key|p12|pfx|jks|keystore|tfstate|db|sqlite3?|dump|log|csv|jsonl)$",
-    re.I,
+    re.IGNORECASE,
 )
 FIELD = (
     r"(?:api[_-]?key|password|passwd|authorization|access[_-]?token|secret|private[_-]?key|token)"
@@ -72,6 +72,10 @@ class UncertainRedaction(ValueError):
     reason = "uncertain redaction"
 
 
+class UnsafeSetup(UncertainRedaction):
+    reason = "Shared test setup withheld · unsafe credential assignment"
+
+
 class YamlReadLimit(UncertainRedaction):
     reason = "YAML snapshot read limit reached"
 
@@ -125,7 +129,7 @@ def yaml_tree(source):
         raise UnsafeYaml from None
 
 
-SENSITIVE_KEY = re.compile(FIELD + r"$", re.I)
+SENSITIVE_KEY = re.compile(FIELD + r"$", re.IGNORECASE)
 
 
 def sensitive_spans(node, protected=False):
@@ -163,24 +167,40 @@ def redact_yaml(source):
     return redact("".join(parts)).replace("\x00", "[REDACTED]")
 
 
-# Setup scripts can be included without an explicit import. A line redactor
-# cannot prove where an expression, template literal or triple-quoted value ends.
+JS_SETUP = re.compile(
+    r"(?:(?:jest|vitest)[.-]?(?:global[.-]?)?setup(?:afterenv)?|setup[.-]?tests?|"
+    r"test[.-]?setup|setup|global[.-]?setup)\.[cm]?[jt]sx?",
+    re.IGNORECASE,
+)
+
+
+def setup_path(path):
+    name = path.rsplit("/", 1)[-1]
+    return name == "conftest.py" or bool(JS_SETUP.fullmatch(name))
+
+
+# A newline alone does not terminate a JavaScript expression. Accept only
+# simple, quoted values that the line redactor masks in full.
 SETUP_ASSIGNMENT = re.compile(
     FIELD + r"""['"]?(?:\s*\])?\s*(?::|(?:\?\?|\|\||&&|\+)?=)""", re.IGNORECASE
 )
 INLINE_SETUP_VALUE = re.compile(
-    ASSIGNMENT + r"""(?:'[^'\\\r\n]*'|"[^"\\\r\n]*"|[a-z0-9_.-]+)(?:[ \t]*[,;])?[ \t]*\r?$""",
-    re.IGNORECASE | re.MULTILINE,
+    ASSIGNMENT + r"""(?:'[^'\\\r\n]*'|"[^"\\\r\n]*")(?:[ \t]*;|\s*\Z)""",
+    re.IGNORECASE,
 )
 
 
-def safe_source(path, source, *, setup=False):
-    if not source or KEY.search(source) or "\x00" in source:
-        return None
-    if setup and any(
+def unsafe_setup_assignment(source):
+    return any(
         not INLINE_SETUP_VALUE.match(source, match.start())
         for match in SETUP_ASSIGNMENT.finditer(source)
-    ):
+    )
+
+
+def safe_source(path, source):
+    if not source or KEY.search(source) or "\x00" in source:
+        return None
+    if setup_path(path) and unsafe_setup_assignment(source):
         return None
     if not path.lower().endswith((".yaml", ".yml")):
         return redact(source)
@@ -248,6 +268,8 @@ def yaml_patch(path, raw, read_head, *, modified=False):
 
 
 def redact_patch(path, old, raw, read_head=None, *, modified=False):
+    if (setup_path(path) or setup_path(old)) and unsafe_setup_assignment(raw):
+        raise UnsafeSetup
     if any(name.lower().endswith((".yml", ".yaml")) for name in (path, old)):
         return yaml_patch(path, raw, read_head, modified=modified)
     return redact(raw, diff=True, strict=True)

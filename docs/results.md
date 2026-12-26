@@ -31,7 +31,9 @@ The advisory comment displays an ID beside each active finding. A repository mai
 
 The next eligible run checks permissions and applies the command. Posting it does not trigger a workflow. Dismissed findings stay out of the verdict even on forced reviews. A change to the cited code reopens the issue if reported again. A complete review marks missing active findings resolved for one cycle. A coverage gap alone cannot establish a resolution.
 
-The tracking ID uses the file, exact added row and normalized failure text. An ID can survive a line shift. To keep a dismissal, the reviewer also requires matching local hunk context, severity, confidence and category. Moving the same statement into a different visible function or escalating its severity reopens it under the same ID. Older records missing this evidence need fresh confirmation. Repeated rows and deletions require an unchanged patch and coordinate. A substantially reworded failure can appear as a new issue so that separate defects on one line remain reportable.
+The tracking ID uses the file, exact added row and normalized failure text. It can survive a line shift. Repeated rows and deletions require an unchanged patch and coordinate. A substantially reworded failure can appear as a new issue so that separate defects on one line remain reportable.
+
+Both pending commands and existing dismissals require a byte-identical cited file, verified by its Git blob ID. Even a comment edit or a change outside the supplied patch requires a fresh dismissal. Removed files, missing or invalid blob IDs and older records without this evidence cannot suppress findings. The location, severity, confidence and category must still match.
 
 The host sends prior locations, severity, category and status for selected paths to synthesis or the single pass when space permits. It never replays old prose or dismissal reasons.
 

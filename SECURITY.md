@@ -58,7 +58,7 @@ The hidden v1 marker is public to PR readers. It contains bounded structured rec
 
 Analysis inspects up to 1,000 conversation comments. It filters out the PR author, bots, stale commands and visibly edited comments before spending up to 20 remote command checks. It checks the commenter's numeric ID and current [repository role](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user) (`maintain` or `admin`), and verifies the original body and [edit metadata](https://docs.github.com/en/graphql/reference/issues#issuecomment) before accepting a reasoned dismissal. Permission checks are cached per user for this scan. An incomplete scan is reported in the Actions summary and prevents reuse. Unverified commands cannot suppress a finding. Reasons are public in the original comments. Keep confidential details out of them.
 
-Up to 48 records fit within the comment budget, prioritizing dismissals. The final model pass may receive structured metadata for previously cited paths still in scope. No user comments or prior free-form descriptions are forwarded. Review history does not change the Linear publishing policy above.
+Up to 48 records fit within the comment budget, prioritizing dismissals. A keyed digest of the cited file's Git blob ID binds each dismissal to the entire file at the reviewed head. If the blob changes or its identity cannot be verified, neither an earlier dismissal nor a pending command can suppress the finding. The final model pass may receive structured metadata for previously cited paths still in scope. No user comments or prior free-form descriptions are forwarded. Review history does not change the Linear publishing policy above.
 
 ## Workflow authority
 

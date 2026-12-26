@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 
 from .context import priority, read_source
 from .dependencies import definitions, references
-from .redaction import private_path, safe_source
+from .redaction import JS_SETUP, private_path, safe_source, setup_path
 from .tickets import UNAVAILABLE, size
 from .workflows import workflows
 
@@ -14,12 +14,7 @@ SYMBOL = re.compile(r"\b(?:def|class|function|func|fn|interface|const|type)\s+([
 IMPORT = re.compile(r"""\b(?:from|import|use|require)\s*[( ]*['"]?([\w./:-]+)""")
 TEST = re.compile(
     r"(^|/)(?:tests?|__tests__|specs?|integration|test_[^/]*)\b|(?:[._](?:spec|test)|Test)\.|_test\.py$",
-    re.I,
-)
-JS_SETUP = re.compile(
-    r"(?:(?:jest|vitest)[.-]?(?:global[.-]?)?setup(?:afterenv)?|setup[.-]?tests?|"
-    r"test[.-]?setup|setup|global[.-]?setup)\.[cm]?[jt]sx?",
-    re.I,
+    re.IGNORECASE,
 )
 SKIP = re.compile(
     r"(^|/)(?:node_modules|vendor|dist|build|generated|coverage|\.git)(?:/|$)|\.min\."
@@ -45,7 +40,7 @@ def shared_setup(allowed, changed):
     python, javascript = set(), set()
     for path in changed:
         file = PurePosixPath(path)
-        if not (TEST.search(path) or file.name == "conftest.py" or JS_SETUP.fullmatch(file.name)):
+        if not (TEST.search(path) or setup_path(path)):
             continue
         if file.suffix == ".py":
             python.update(file.parents)
@@ -57,14 +52,14 @@ def shared_setup(allowed, changed):
     for path in allowed:
         file = PurePosixPath(path)
         parent = file.parent
-        if file.name == "conftest.py" and parent in python:
+        js_root = parent in javascript or (
+            parent.name in ("test", "tests", "__tests__", "src", "spec")
+            and parent.parent in javascript
+        )
+        if (file.name == "conftest.py" and parent in python) or (
+            js_root and JS_SETUP.fullmatch(file.name)
+        ):
             matches.append(path)
-        elif javascript and JS_SETUP.fullmatch(file.name):
-            if parent in javascript or (
-                parent.name in ("test", "tests", "__tests__", "src", "spec")
-                and parent.parent in javascript
-            ):
-                matches.append(path)
     return sorted(matches, key=lambda path: (-path.count("/"), path))
 
 
@@ -168,14 +163,9 @@ def discover(
         if path not in fixtures
     )
     queue.extend(
-        (path, kind)
-        for _, path, kind in ranked
-        if path not in direct
-        and path not in fixtures
-        and PurePosixPath(path).name != "conftest.py"
-        and not JS_SETUP.fullmatch(PurePosixPath(path).name)
+        (path, kind) for _, path, kind in ranked if path not in direct and not setup_path(path)
     )
-    remaining = dict(source=caps[0], test=caps[1])
+    remaining = {"source": caps[0], "test": caps[1]}
     for path, kind in queue:
         if kind == "workflow":
             results, spent = workflows(
@@ -204,9 +194,13 @@ def discover(
         stats["reads"] += 1
         source = read_source(get, path, sha)
         fixture = path in fixtures
-        safe = safe_source(path, source, setup=fixture) if len(source) <= 200_000 else None
+        safe = safe_source(path, source) if len(source) <= 200_000 else None
         if not safe:
-            notes.add("Related source unavailable")
+            notes.add(
+                "Shared test setup withheld · source unavailable or unsafe to redact"
+                if setup_path(path)
+                else "Related source unavailable"
+            )
             continue
         lines = safe.splitlines()
         spans = [(0, 100)] if fixture else []

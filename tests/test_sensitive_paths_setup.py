@@ -99,7 +99,7 @@ class StaticEvidence(unittest.TestCase):
             }
         if path.startswith("/contents/") and unquote(path[10:].split("?")[0]) in self.tree:
             self.assertTrue(path.endswith("?ref=" + HEAD))
-            source = b"token = 'must-not-cross'\nshared_setup()\n"
+            source = b"token = 'must-not-cross';\nshared_setup()\n"
             return {
                 "type": "file",
                 "encoding": "base64",
@@ -138,6 +138,14 @@ class StaticEvidence(unittest.TestCase):
 
     def test_multiline_setup_credentials_never_reach_provider(self):
         for path, source in (
+            ("web/jest.setup.mjs", "const API_KEY = process.env.API_KEY\n  ?? 'fixture-hidden';"),
+            (
+                "web/jest.setup.mjs",
+                "const API_KEY = process.env.API_KEY\n  ? 'fixture-hidden' : '';",
+            ),
+            ("web/vitest.setup.ts", "const API_KEY = 'part'\n  + 'fixture-hidden';"),
+            ("web/jest.setup.js", "const API_KEY = runtimeValue;\nfixture-hidden();"),
+            ("pkg/tests/conftest.py", "API_KEY = os.environ.get('KEY')\nfixture-hidden()"),
             ("web/jest.setup.cjs", "process.env.API_KEY ||= `\nfixture-hidden\n`;"),
             ("web/jest.setup.mjs", "const API_KEY = `\nfixture-hidden\n`;"),
             ("web/vitest.setup.ts", "const API_KEY: string = `prefix\nfixture-hidden`;"),
@@ -153,7 +161,9 @@ class StaticEvidence(unittest.TestCase):
                         return {
                             "type": "file",
                             "encoding": "base64",
-                            "content": base64.b64encode(source.encode()).decode(),
+                            "content": base64.b64encode(
+                                ("other_setup_code()\n" + source).encode()
+                            ).decode(),
                         }
                     return self.fetch(request)
 
@@ -161,13 +171,55 @@ class StaticEvidence(unittest.TestCase):
                     patch.object(review, "provider", return_value=completion()) as provider,
                     patch.object(review, "summary") as summary,
                 ):
-                    body = review.analyze(fetch, dict(PR, changed_files=2), CONFIG)
-                provider.assert_called_once()
+                    body = review.analyze(
+                        fetch, dict(PR, changed_files=2), dict(CONFIG, REVIEW_TURNS="3")
+                    )
+                self.assertEqual(provider.call_count, 3)
                 self.assertNotIn(
-                    "fixture-hidden", str(provider.call_args) + body + str(summary.call_args_list)
+                    "fixture-hidden",
+                    str(provider.call_args_list) + body + str(summary.call_args_list),
                 )
+                self.assertNotIn("other_setup_code", str(provider.call_args_list))
                 self.assertIn("**CLEAR**", body)
-                self.assertIn("Related source unavailable", body)
+                self.assertIn("Shared test setup withheld", body)
+                self.assertIn("Shared test setup withheld", str(summary.call_args_list))
+
+    def test_setup_credentials_also_withheld_for_direct_imports(self):
+        self.tree = ["web/jest.setup.ts"]
+        source = b"export const fixture = 42;\nconst API_KEY = process.env.API_KEY\n  ?? 'fixture-hidden';"
+
+        def fetch(request):
+            if request == f"/contents/web/jest.setup.ts?ref={HEAD}":
+                return {
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(source).decode(),
+                }
+            return self.fetch(request)
+
+        notes = set()
+        path = "web/src/client.ts"
+        client = "import { fixture } from '../jest.setup';\nfixture();"
+        items = discovery.discover(
+            fetch, PR, [file(path)], [], {}, 12, 40000, notes, sources={path: (client, {2})}
+        )
+        self.assertEqual(items, [])
+        self.assertIn("Shared test setup withheld", str(notes))
+
+    def test_changed_setup_with_unsafe_assignment_is_a_coverage_gap(self):
+        unsafe = dict(
+            file("web/jest.setup.ts"),
+            status="added",
+            changes=2,
+            patch="@@ -0,0 +1,2 @@\n+const API_KEY = process.env.API_KEY\n+  ?? 'fixture-hidden';",
+        )
+        self.files = [file("web/src/a.test.ts"), unsafe]
+        with patch.object(review, "provider", return_value=completion()) as provider:
+            body = review.analyze(self.fetch, dict(PR, changed_files=2), CONFIG)
+        provider.assert_called_once()
+        self.assertNotIn("fixture-hidden", str(provider.call_args_list) + body)
+        self.assertIn("**INCOMPLETE**", body)
+        self.assertIn("Shared test setup withheld", body)
 
     def test_setup_conventions_and_scope(self):
         for name in ("jest.setup.ts", "test/setup.ts", "setup-tests.mjs", "vitest.setup.tsx"):
