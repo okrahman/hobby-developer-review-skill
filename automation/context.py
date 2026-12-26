@@ -32,6 +32,29 @@ RISK = re.compile(
     re.I,
 )
 
+DEPENDENCIES = re.compile(
+    r"(?:^|/)(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|"
+    r"bun\.lockb?|deno\.(?:jsonc?|lock)|requirements(?:/)?[^/]*\.(?:txt|in)|pyproject\.toml|"
+    r"(?:uv|poetry|pdm)\.lock|Pipfile(?:\.lock)?|setup\.(?:cfg|py)|go\.(?:mod|sum)|"
+    r"Cargo\.(?:toml|lock)|Gemfile(?:\.lock)?|composer\.(?:json|lock)|pom\.xml|"
+    r"build\.gradle(?:\.kts)?|gradle\.lockfile|.*\.csproj|packages\.lock\.json)$", re.I
+)
+
+
+def risk_paths(files):
+    """Advisory path matches only. Do not escalate mode or inspect model output."""
+    matches = set()
+    for file in files:
+        names = {file["filename"], file.get("previous_filename", file["filename"])}
+        if any(private_path(name) for name in names) or KEY.search(file.get("patch") or ""):
+            continue
+        for path in names:
+            if path.isprintable() and any(
+                pattern.search(path) for pattern in (RELEASE, RISK, DEPENDENCIES)
+            ):
+                matches.add(path)
+    return sorted(matches)
+
 
 def profile(repo):
     slug = re.sub("[^a-z0-9]+", "-", repo.split("/")[-1].lower()).strip("-")
@@ -332,7 +355,7 @@ def read_source(get, path, sha):
         return ""
 
 
-def extra_context(get, pr, locations, *, expanded=False, sources=None):
+def extra_context(get, pr, locations, *, expanded=False, sources=None, snapshots=None):
     """Keep complete, numbered windows. Give each eligible file a turn before revisiting it."""
     result = {}
     guide = read_source(get, "AGENTS.md", pr["base"]["sha"])
@@ -348,7 +371,11 @@ def extra_context(get, pr, locations, *, expanded=False, sources=None):
         if not count:
             break
         count -= 1
-        source = read_source(get, path, pr["head"]["sha"])
+        source = (
+            snapshots[path]
+            if snapshots and path in snapshots
+            else read_source(get, path, pr["head"]["sha"])
+        )
         safe = safe_source(path, source)
         if not safe:
             continue
@@ -410,6 +437,8 @@ raw code. Use facts provided here only. Return a single JSON object without fenc
 "line":12,"failure":"trigger and outcome","impact":"why it matters","fix":"small correction"}],
 "gaps":[],"limitations":[]}
 Use only Proven or Supported findings. Use Critical, High, Medium, or Low.
+Give each finding a category from retry, state, validation, compatibility, access,
+requirement, other. Describe the failure consistently across reviews.
 Cite the new file path and an added line. For deletion-only hunks use line 0.
 Use [] for no findings. gaps contains short strings for material uncertainties
 only. Explain what behavior is unverified and how it could change the verdict.

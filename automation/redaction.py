@@ -6,7 +6,7 @@ PRIVATE = re.compile(
     r"(^|/)(\.env(?:\..*)?|\.ssh|\.aws|\.npmrc|\.netrc|secrets?|credentials?|"
     r"id_rsa|id_ed25519|\.pypirc)([./_-]|$)|"
     r"\.(?:pem|key|p12|pfx|jks|keystore|tfstate|db|sqlite3?|dump|log|csv|jsonl)$",
-    re.I,
+    re.IGNORECASE,
 )
 FIELD = (
     r"(?:api[_-]?key|password|passwd|authorization|access[_-]?token|secret|private[_-]?key|token)"
@@ -72,6 +72,10 @@ class UncertainRedaction(ValueError):
     reason = "uncertain redaction"
 
 
+class UnsafeSetup(UncertainRedaction):
+    reason = "Shared test setup withheld · possible credential or unverifiable source"
+
+
 class YamlReadLimit(UncertainRedaction):
     reason = "YAML snapshot read limit reached"
 
@@ -125,7 +129,7 @@ def yaml_tree(source):
         raise UnsafeYaml from None
 
 
-SENSITIVE_KEY = re.compile(FIELD + r"$", re.I)
+SENSITIVE_KEY = re.compile(FIELD + r"$", re.IGNORECASE)
 
 
 def sensitive_spans(node, protected=False):
@@ -163,8 +167,26 @@ def redact_yaml(source):
     return redact("".join(parts)).replace("\x00", "[REDACTED]")
 
 
+JS_SETUP = re.compile(
+    r"(?:(?:jest|vitest)[.-]?(?:global[.-]?)?setup(?:afterenv)?|setup[.-]?tests?|"
+    r"test[.-]?setup|setup|global[.-]?setup)\.[cm]?[jt]sx?",
+    re.IGNORECASE,
+)
+
+
+def setup_path(path):
+    name = path.rsplit("/", 1)[-1]
+    return name == "conftest.py" or bool(JS_SETUP.fullmatch(name))
+
+
+# Deliberately include comments, substrings in identifiers and setter arguments.
+SETUP_CREDENTIAL = re.compile(r"password|passwd|key|token|secret|authorization", re.IGNORECASE)
+
+
 def safe_source(path, source):
     if not source or KEY.search(source) or "\x00" in source:
+        return None
+    if setup_path(path) and SETUP_CREDENTIAL.search(source):
         return None
     if not path.lower().endswith((".yaml", ".yml")):
         return redact(source)
@@ -232,6 +254,18 @@ def yaml_patch(path, raw, read_head, *, modified=False):
 
 
 def redact_patch(path, old, raw, read_head=None, *, modified=False):
+    if setup_path(path) or setup_path(old):
+        if SETUP_CREDENTIAL.search(raw):
+            raise UnsafeSetup
+        if modified:
+            # A credential mention may be outside the patch. Share the bounded
+            # snapshot cache with YAML and fail closed on an unavailable file.
+            try:
+                source = read_head(path) if read_head else ""
+            except YamlReadLimit as exc:
+                raise UnsafeSetup from exc
+            if not source or SETUP_CREDENTIAL.search(source):
+                raise UnsafeSetup
     if any(name.lower().endswith((".yml", ".yaml")) for name in (path, old)):
         return yaml_patch(path, raw, read_head, modified=modified)
     return redact(raw, diff=True, strict=True)

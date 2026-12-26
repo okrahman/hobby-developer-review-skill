@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 
 from .context import priority, read_source
 from .dependencies import definitions, references
-from .redaction import private_path, safe_source
+from .redaction import JS_SETUP, UnsafeSetup, private_path, safe_source, setup_path
 from .tickets import UNAVAILABLE, size
 from .workflows import workflows
 
@@ -13,7 +13,8 @@ SOURCE = {".py", ".js", ".ts", ".jsx", ".tsx", ".rs", ".go", ".java", ".kt", ".r
 SYMBOL = re.compile(r"\b(?:def|class|function|func|fn|interface|const|type)\s+([a-zA-Z_]\w*)")
 IMPORT = re.compile(r"""\b(?:from|import|use|require)\s*[( ]*['"]?([\w./:-]+)""")
 TEST = re.compile(
-    r"(^|/)(?:tests?|__tests__|specs?|integration|test_[^/]*)\b|(?:[._](?:spec|test)|Test)\.", re.I
+    r"(^|/)(?:tests?|__tests__|specs?|integration|test_[^/]*)\b|(?:[._](?:spec|test)|Test)\.|_test\.py$",
+    re.IGNORECASE,
 )
 SKIP = re.compile(
     r"(^|/)(?:node_modules|vendor|dist|build|generated|coverage|\.git)(?:/|$)|\.min\."
@@ -32,6 +33,34 @@ def eligible(entry, changed):
         and not SKIP.search(path)
         and not private_path(path)
     )
+
+
+def shared_setup(allowed, changed):
+    """Prefer the nearest applicable fixtures, including conventional JS test roots."""
+    python, javascript = set(), set()
+    for path in changed:
+        file = PurePosixPath(path)
+        if not (TEST.search(path) or setup_path(path)):
+            continue
+        if file.suffix == ".py":
+            python.update(file.parents)
+        elif re.fullmatch(r"\.[cm]?[jt]sx?", file.suffix):
+            javascript.update(file.parents)
+    if not (python or javascript):
+        return []
+    matches = []
+    for path in allowed:
+        file = PurePosixPath(path)
+        parent = file.parent
+        js_root = parent in javascript or (
+            parent.name in ("test", "tests", "__tests__", "src", "spec")
+            and parent.parent in javascript
+        )
+        if (file.name == "conftest.py" and parent in python) or (
+            js_root and JS_SETUP.fullmatch(file.name)
+        ):
+            matches.append(path)
+    return sorted(matches, key=lambda path: (-path.count("/"), path))
 
 
 def candidates(allowed, changed, code, priority_paths):
@@ -88,12 +117,8 @@ def discover(
     caps=(8, 4),
     stats=None,
 ):
-    excerpts, spent = workflows(get, read_json, pr, files, allowlist, limit, chars, notes)
     if stats is None:
         stats = {}
-    stats["reads"] = spent
-    if spent == limit or size(excerpts) >= chars:
-        return excerpts
     sha = pr["head"]["sha"]
     try:
         listing = get(f"/git/trees/{sha}?recursive=1")
@@ -119,12 +144,44 @@ def discover(
         ranked, symbols = candidates(allowed - ambiguous, changed, code, priority_paths)
     except UNAVAILABLE:
         notes.add("Repository tree unavailable")
+        excerpts, stats["reads"] = workflows(
+            get, read_json, pr, files, allowlist, limit, chars, notes
+        )
         return excerpts
+    setup = shared_setup(allowed, changed)
+    setup.sort(key=lambda path: path not in direct)
+    excerpts = []
+    stats["reads"] = 0
     # One request per path. A single file may provide several disjoint definitions.
-    queue = [(path, "test" if TEST.search(path) else "dependency") for path in direct]
-    queue.extend((path, kind) for _, path, kind in ranked if path not in direct)
-    remaining = dict(source=caps[0], test=caps[1])
+    queue = [(path, "test") for path in setup]
+    # Resolve workflows after setup so even a busy workflow cannot exhaust the
+    # read window or serialized evidence allowance before the fixtures.
+    queue.append((None, "workflow"))
+    fixtures = set(setup)
+    queue.extend(
+        (path, "test" if TEST.search(path) else "dependency")
+        for path in direct
+        if path not in fixtures
+    )
+    queue.extend(
+        (path, kind) for _, path, kind in ranked if path not in direct and not setup_path(path)
+    )
+    remaining = {"source": caps[0], "test": caps[1]}
     for path, kind in queue:
+        if kind == "workflow":
+            results, spent = workflows(
+                get,
+                read_json,
+                pr,
+                files,
+                allowlist,
+                limit - stats["reads"],
+                chars - size(excerpts) if excerpts else chars,
+                notes,
+            )
+            stats["reads"] += spent
+            excerpts.extend(results)
+            continue
         group = "test" if kind == "test" else "source"
         if kind != "doc" and not remaining[group]:
             notes.add("Related file selection limited")
@@ -137,14 +194,15 @@ def discover(
             break
         stats["reads"] += 1
         source = read_source(get, path, sha)
+        fixture = path in fixtures
         safe = safe_source(path, source) if len(source) <= 200_000 else None
         if not safe:
-            notes.add("Related source unavailable")
+            notes.add(UnsafeSetup.reason if setup_path(path) else "Related source unavailable")
             continue
         lines = safe.splitlines()
         spans = definitions(path, source, direct[path]) if path in direct else []
-        exact = bool(spans)
-        if path in direct and not exact:
+        exact = len(spans)
+        if path in direct and not spans:
             # Reuse this read. A mention can provide context but cannot establish a definition.
             notes.add("Referenced definition unavailable")
             names = direct[path]
@@ -158,6 +216,9 @@ def discover(
             )
             if hit is not None:
                 spans = [(hit, hit + 50)]
+        if fixture:
+            # Spend the first available slot on a requested definition.
+            spans.append((0, 100))
         if not spans:
             hit = next(
                 (n for n, line in enumerate(lines) if any(term in line for term in symbols)), None
@@ -171,14 +232,18 @@ def discover(
         if len(direct) > 1 and len(spans) > 2:
             notes.add("Related file selection limited")
             spans = spans[:2]
-        for start, end in spans:
-            if start in used or (kind != "doc" and not remaining[group]):
+        for index, (start, end) in enumerate(spans):
+            while start in used and start < end:
+                start += 1
+            if start >= end or (kind != "doc" and not remaining[group]):
                 continue
             stop = min(end, start + 100, len(lines))
             item = {"path": path, "kind": kind, "start": start + 1, "text": ""}
-            if exact:
+            if fixture:
+                item["setup"] = True
+            if index < exact:
                 item["direct"] = True
-            cap = min(6500 if exact else 4000, chars - size(excerpts) - size(item) - 2)
+            cap = min(6500 if item.get("direct") else 4000, chars - size(excerpts) - size(item) - 2)
             # Spend space on the requested declaration first. Spare space can
             # include adjacent helpers without following another import.
             for n in range(start, stop):
@@ -190,7 +255,7 @@ def discover(
                 cap -= cost
             if stop <= start:
                 continue
-            if path in direct and path.endswith(".py"):
+            if not fixture and path in direct and path.endswith(".py"):
                 for n in range(start - 1, max(-1, start - 31), -1):
                     cost = size(lines[n])
                     if n in used or cost > cap:

@@ -27,6 +27,14 @@ With `auto` the host chooses a minimum mode from changed paths and patch content
 
 **Timing and failures.** All passes share a 600-second deadline by default. Analysis and publication jobs retain separate 25-minute and three-minute limits. Before each paid request, the reviewer checks that the PR is still open, ready and on the same head and base. A change or an unavailable freshness check stops the review without publishing. A model error stops the sequence. Partial reviews are never published. The usual incomplete diagnostic cannot replace a completed review of the same commits. Each eligible rerun can incur another charge.
 
+## Unchanged reviews
+
+Analysis compares a keyed fingerprint of the full comparison, live target branch and SHA, comparison merge base, trusted reviewer SHA, model settings, selected evidence (including ticket excerpts) and sampled check names and outcomes. A matching completed review without material gaps skips paid requests and publication. The summary names the previously reviewed head. An empty commit can qualify. The existing comment and CI snapshot still refer to the original commit. A skip makes no claim about the new head.
+
+Any base movement triggers review because a change outside the PR diff can affect a dependency. New authorized dismissals, a missing or invalid marker, incomplete command scans, material gaps and provider failures also prevent reuse. A published diagnostic retains earlier finding history bound to its original evidence, while the failed attempt remains ineligible for a skip. A complete assessment of a deletion can qualify for reuse even though the deleted file has no head blob. The reviewer runs again when the input budget omits a criterion or changes whether the model sees sampled checks. Evidence reads still run.
+
+Set `force_review: true` for a fresh assessment. This preserves applicable dismissals. Preview takes precedence and needs no history or inference key. Live history hints consume at most 6,000 additional bytes from remaining input space in the final pass. The summary reports their size separately.
+
 ## Keeping AI review costs under control
 
 Start with [budget preview](automation.md#preview-without-inference) to see which changes fit. For a hard spending limit, configure controls at your provider. Check actual usage in the Actions summary and your provider’s billing dashboard.
@@ -45,6 +53,7 @@ Start with [budget preview](automation.md#preview-without-inference) to see whic
 | `max_output_tokens` | `0` | A positive value requests a provider-enforced output cap |
 | `model_timeout_seconds` | `600` | Shared model deadline, 1–1,200 seconds |
 | `budget_preview` | `false` | When enabled, skip inference and comment publication |
+| `force_review` | `false` | Request fresh inference even on a fingerprint match |
 
 ## Three caller configurations
 

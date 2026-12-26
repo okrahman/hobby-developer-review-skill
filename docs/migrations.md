@@ -4,6 +4,12 @@
 
 Check the revision in the calling workflow before upgrading. The [current settings](costs.md) describe this checkout. Each section below describes a specific version transition.
 
+## Adopting finding history and unchanged-review skips
+
+The first review on this revision initializes history. Existing callers need no new secrets, permissions or outputs. The [examples](../examples/pr-review.yml) still call v2.3.0. After pinning a reviewed revision that supports the new input, add `force_review: true` under the reusable job's `with` block to run every time. For an on-demand override, add a boolean `force_review` dispatch input defaulting to false and pass `force_review: ${{ inputs.force_review || false }}`. Earlier versions reject that workflow input. Preview always skips inference and publication.
+
+Read the [security model](../SECURITY.md#review-history) before upgrading. Analysis now reads PR conversation comments and may check dismissal permissions. With expanded context enabled, [shared test setup](context.md#shared-test-setup) can replace other related evidence within existing limits.
+
 ## Upgrading an opt-in C3D caller
 
 Keep the four existing caller permissions, including `issues: read`. Check that the pinned reviewer shares the caller's owner and that `/usr/bin/python3` on the trusted worker image can import PyYAML. When switching pins, run the startup watcher in the launcher and pass its validated deadline as `c3d_startup_deadline`. An otherwise eligible C3D call without a deadline fails with a configuration error before disposable runner assignment. Use a fresh workflow run for retries. If the caller follows a moving tag such as `@advisory-stable` and already runs C3D without a deadline, pin its working revision before the tag advances. Then switch the reviewer pin, the `c3d_startup_deadline` input and the launcher watcher in one change. The older workflow rejects the new input and the new workflow rejects a C3D call that omits it, so changing only one side stops draft reviews. See the [C3D setup guide](automation.md#disposable-c3d-runners).

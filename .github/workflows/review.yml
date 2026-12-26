@@ -64,6 +64,10 @@ on:
         description: Calculate coverage without inference or publication
         type: boolean
         default: false
+      force_review:
+        description: Review even when the last completed review has identical evidence
+        type: boolean
+        default: false
       max_input_tokens:
         description: Estimated total input tokens before the 10% margin. Zero disables the caller limit.
         type: number
@@ -212,6 +216,8 @@ jobs:
           REVIEW_MODE: ${{ inputs.review_mode }}
           ADAPTIVE_BUDGETS: ${{ inputs.adaptive_budgets }}
           BUDGET_PREVIEW: ${{ inputs.budget_preview }}
+          FORCE_REVIEW: ${{ inputs.force_review }}
+          REVIEWER_REVISION: ${{ job.workflow_sha }}
           MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens }}
           CONTEXT_WINDOW_TOKENS: ${{ inputs.context_window_tokens }}
           RESERVED_OUTPUT_TOKENS: ${{ inputs.reserved_output_tokens }}

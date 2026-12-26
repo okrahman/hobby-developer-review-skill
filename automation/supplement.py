@@ -36,8 +36,6 @@ Use exactly Satisfied, Partially satisfied, Missing, or Unverified. Cite an adde
 line of a supplied patch or a numbered line in a supplied related code/test
 excerpt. Use Unverified if evidence is insufficient. Report demonstrated defects
 separately in findings. Never copy ticket text or identifiers into findings or gaps.
-Also include one "category" in each finding, chosen from retry, state, validation,
-compatibility, access, requirement, other.
 """
 
 
@@ -201,6 +199,8 @@ def collect(
         )
         # fit() drops from the end. Preserve exact definitions and tests first.
         rank = {"test": 1, "workflow": 2, "dependency": 3, "caller": 4, "doc": 5}
-        extra.related.sort(key=lambda item: 0 if item.get("direct") else rank[item["kind"]])
+        extra.related.sort(key=lambda item: (
+            not item.get("setup"), 0 if item.get("direct") else rank[item["kind"]]
+        ))
         extra.stats["selected"] = len(extra.related)
     return extra

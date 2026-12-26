@@ -28,6 +28,14 @@ with:
 
 This repository uses `max_input_tokens: 80000` for a target of 72,000 estimated input tokens after the margin. Use [preview](automation.md#preview-without-inference) to compare the evidence and input estimate before a live review.
 
+## Shared test setup
+
+With expanded context enabled, Python test changes prioritize ancestor `conftest.py` files. JavaScript and TypeScript tests prioritize conventional setup names such as `setupTests.ts`, `jest.setup.js`, `vitest.setup.ts` and `test/setup.ts` in ancestor and nearby test roots. Selection uses filenames, so custom runner configuration can escape detection. Changed setup files already use the patch path.
+
+Setup excerpts come first within the existing four test slots, shared read and character limits, deadline and input budget. The reviewer takes up to the first 100 redacted lines, reducing to complete lines when space is tight. If a changed test imports a helper from the same file, the reviewer uses that read to prioritize its definition even below line 100, then includes non-overlapping setup lines as space permits. Unavailable or unsafe sources, links and private paths remain excluded. No runner configuration is executed.
+
+The reviewer withholds the entire setup file and reports the omission if it mentions `password`, `passwd`, `key`, `token`, `secret` or `authorization` anywhere, regardless of case. This includes comments, setters, direct imports and harmless identifiers such as `monkeypatch`. Changed setup patches are checked too. Modified setup files share the 64-read snapshot limit with YAML so a mention outside the patch can also prevent disclosure. If the snapshot is unavailable or a patch must be withheld, the changed file leaves a coverage gap. Omission of an optional unchanged fixture alone does not change the verdict.
+
 ## Reusable workflow evidence
 
 With `expanded_context: true`, changed GitHub Actions workflows are read from the reviewed head. Direct job-level `uses` calls to local workflows resolve at that SHA. External reads are off by default. To allow specific public repositories, add the following to your caller.
