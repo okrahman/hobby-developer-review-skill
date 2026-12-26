@@ -136,6 +136,39 @@ class StaticEvidence(unittest.TestCase):
         self.assertLessEqual(tickets.size(items), 180)
         self.assertTrue(notes)
 
+    def test_multiline_setup_credentials_never_reach_provider(self):
+        for path, source in (
+            ("web/jest.setup.cjs", "process.env.API_KEY ||= `\nfixture-hidden\n`;"),
+            ("web/jest.setup.mjs", "const API_KEY = `\nfixture-hidden\n`;"),
+            ("web/vitest.setup.ts", "const API_KEY: string = `prefix\nfixture-hidden`;"),
+            ("web/jest.setup.js", "process.env.TOKEN =\n `\nfixture-hidden\n`;"),
+            ("pkg/tests/conftest.py", 'password = r"""\nfixture-hidden\n"""'),
+            ("pkg/tests/conftest.py", 'os.environ["API_KEY"] = (\n    "fixture-hidden"\n)'),
+        ):
+            with self.subTest(path=path):
+                self.tree = [path]
+
+                def fetch(request, path=path, source=source):
+                    if request == f"/contents/{path}?ref={HEAD}":
+                        return {
+                            "type": "file",
+                            "encoding": "base64",
+                            "content": base64.b64encode(source.encode()).decode(),
+                        }
+                    return self.fetch(request)
+
+                with (
+                    patch.object(review, "provider", return_value=completion()) as provider,
+                    patch.object(review, "summary") as summary,
+                ):
+                    body = review.analyze(fetch, dict(PR, changed_files=2), CONFIG)
+                provider.assert_called_once()
+                self.assertNotIn(
+                    "fixture-hidden", str(provider.call_args) + body + str(summary.call_args_list)
+                )
+                self.assertIn("**CLEAR**", body)
+                self.assertIn("Related source unavailable", body)
+
     def test_setup_conventions_and_scope(self):
         for name in ("jest.setup.ts", "test/setup.ts", "setup-tests.mjs", "vitest.setup.tsx"):
             self.assertEqual(

@@ -95,12 +95,14 @@ def github(path, **kwargs):
     )
 
 
-def pages(get, path, limit):
+def pages(get, path, limit, *, require_complete=False):
     for page in range(1, limit + 1):
         items = get(f"{path}?per_page=100&page={page}")
         yield from items
         if len(items) < 100:
             return
+    if require_complete:
+        raise ValueError("comment scan limit reached")
 
 
 def eligible(pr, repo, allow_draft=False, expected_base_ref=""):
@@ -675,11 +677,16 @@ def analyze(get, pr, config):
             memory = Memory(config, pr)
             try:
                 memory.load(
-                    pages(get, f"/issues/{pr['number']}/comments", 10), get, request, config, pr
+                    pages(get, f"/issues/{pr['number']}/comments", 10, require_complete=True),
+                    get,
+                    request,
+                    config,
+                    pr,
                 )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                memory.last = ""
-                summary("- Review history unavailable. Reviewing afresh.")
+                memory.scan_incomplete = True
+            if memory.scan_incomplete:
+                summary("- Dismissal scan incomplete. Reviewing afresh without unverified dismissals.")
         category = "DIFF_UNAVAILABLE"
         files, count, merge_base = review_files(get, pr)
         risks = risk_paths(files)
@@ -813,7 +820,11 @@ def analyze(get, pr, config):
             return None
         history = ""
         if memory:
-            if memory.unchanged(config, pr, merge_base, files, prompt, data, checks) and not gaps:
+            if (
+                not gaps
+                and not (supplement and supplement.omitted)
+                and memory.unchanged(config, pr, merge_base, files, prompt, data, checks)
+            ):
                 summary(
                     f"- Skipped inference. Evidence matches the review of {memory.last_head[:12]}. "
                     "The comment remains scoped to its original revision."

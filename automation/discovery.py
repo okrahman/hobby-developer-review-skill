@@ -203,12 +203,12 @@ def discover(
             break
         stats["reads"] += 1
         source = read_source(get, path, sha)
-        safe = safe_source(path, source) if len(source) <= 200_000 else None
+        fixture = path in fixtures
+        safe = safe_source(path, source, setup=fixture) if len(source) <= 200_000 else None
         if not safe:
             notes.add("Related source unavailable")
             continue
         lines = safe.splitlines()
-        fixture = path in fixtures
         spans = [(0, 100)] if fixture else []
         if path in direct and not fixture:
             spans = definitions(path, source, direct[path])

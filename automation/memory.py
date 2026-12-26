@@ -53,25 +53,34 @@ def encoded(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
 
 
-def authorized(get, send, config, pr, comment):
-    """The author of a comment need not be its last editor. Require an original command."""
-    user = comment["user"]
-    author = pr["user"]["id"]
-    if (
-        type(author) is not int
-        or type(user["id"]) is not int
-        or user["id"] == author
-        or user["type"] != "User"
-        or not re.fullmatch(r"[\w-]+", user["login"], re.ASCII)
-        or comment["updated_at"] != comment["created_at"]
-    ):
-        return False
+def eligible_command(pr, comment, since):
+    """Reject locally unverifiable commands before spending a permission lookup."""
+    user = comment.get("user") or {}
+    author = (pr.get("user") or {}).get("id")
+    created = comment.get("created_at")
+    return (
+        type(author) is int
+        and type(user.get("id")) is int
+        and user["id"] != author
+        and user.get("type") == "User"
+        and re.fullmatch(r"[\w-]+", user.get("login") or "", re.ASCII)
+        and isinstance(created, str)
+        and created > since
+        and comment.get("updated_at") == created
+        and bool(comment.get("node_id"))
+    )
+
+
+def maintainer(get, user):
     permission = get(f"/collaborators/{user['login']}/permission")
-    if permission["user"]["id"] != user["id"] or permission.get("role_name") not in (
+    return permission["user"]["id"] == user["id"] and permission.get("role_name") in (
         "maintain",
         "admin",
-    ):
-        return False
+    )
+
+
+def unedited(send, config, comment):
+    """The author of a comment need not be its last editor. Require an original command."""
     # REST timestamps have second resolution. Check GitHub's edit metadata too.
     response = send(
         GITHUB_GRAPHQL,
@@ -83,24 +92,45 @@ def authorized(get, send, config, pr, comment):
         timeout=6,
         max_bytes=16_000,
     )
+    if response.get("errors"):
+        raise ValueError("unavailable edit metadata")
     node = response["data"]["node"]
-    return (
-        not response.get("errors")
-        and node["lastEditedAt"] is None
-        and node["body"] == comment["body"]
-    )
+    return node["lastEditedAt"] is None and node["body"] == comment["body"]
 
 
-def additions(patch):
-    line = None
-    for row in patch.split("\n"):
-        if row.startswith("@@"):
-            match = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", row)
-            line = int(match[1]) if match else None
-        elif line is not None and row.startswith((" ", "+")):
+def additions(path, patch, digest):
+    """Track a row independently from the local evidence needed to dismiss it."""
+    python = path.endswith(".py")
+    for hunk in re.split(r"\n(?=@@ )", patch):
+        header, _, body = hunk.partition("\n")
+        match = re.fullmatch(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)", header)
+        if not match:
+            continue
+        line = int(match[1])
+        rows = body.split("\n")
+        # Ignore hunk coordinates. Keep its section, surrounding context, removed
+        # code and added blocks. Independent Python module statements can shift
+        # the citation without changing its enclosing function.
+        context = []
+        for row in rows:
             if row.startswith("+"):
-                yield line, row
-            line += 1
+                code = row[1:].rstrip()
+                if not code or code.startswith("#" if python else "//"):
+                    continue
+                if (
+                    python
+                    and not code[0].isspace()
+                    and not code.startswith(("@", "def ", "class ", "async "))
+                    and not code.endswith((":", "(", "[", "{", "\\"))
+                ):
+                    continue
+            context.append(row)
+        scope = digest("scope", match[2], context)[:32]
+        for row in rows:
+            if row.startswith("+"):
+                yield line, row, scope
+            if row.startswith((" ", "+")):
+                line += 1
 
 
 class Memory:
@@ -117,6 +147,8 @@ class Memory:
         self.last = self.fingerprint = ""
         self.records = {}
         self.changes = {}
+        self.scopes = {}
+        self.scan_incomplete = False
 
     def digest(self, *fields):
         return hmac.digest(self.key, encoded(fields), "sha256").hex()
@@ -138,6 +170,8 @@ class Memory:
                 return
         self.previous = {item["id"]: item for item in state["findings"]}
         self.last = state["fingerprint"]
+        if any("scope" not in item or "confidence" not in item for item in self.previous.values()):
+            self.last = ""
         self.last_head = state["head"]
 
     def load(self, comments, get, send, config, pr):
@@ -153,21 +187,34 @@ class Memory:
         for key in active:
             self.previous[key].setdefault("since", existing["updated_at"])
         attempts = 0
+        permissions = {}
         for item in comments:
             match = DISMISS.fullmatch((item.get("body") or "").strip())
             if not match or match[1] not in active or not any(c.isalnum() for c in match[2]):
                 continue
-            # Old commands must not automatically dismiss a later reintroduction.
-            if item.get("created_at", "") <= self.previous[match[1]]["since"]:
+            if not eligible_command(pr, item, self.previous[match[1]]["since"]):
+                continue
+            user = item["user"]
+            identity = user["id"]
+            if permissions.get(identity) is False:
                 continue
             if attempts >= 20:
+                self.scan_incomplete = True
                 break
             attempts += 1
             try:
-                if authorized(get, send, config, pr, item):
+                if identity not in permissions:
+                    # Cache denials and failed permission reads too. One commenter
+                    # cannot spend the whole scan on repeated denied commands.
+                    permissions[identity] = False
+                    permissions[identity] = maintainer(get, user)
+                if permissions[identity] and unedited(send, config, item):
                     self.dismiss.add(match[1])
+                    active.remove(match[1])
+                    if not active:
+                        return
             except UNAVAILABLE:
-                continue
+                self.scan_incomplete = True
 
     def unchanged(self, config, pr, merge_base, files, prompt, data, checks):
         # Ignore head-specific URLs and commit IDs, but compare observed CI outcomes.
@@ -175,7 +222,10 @@ class Memory:
         if isinstance(checks, dict):
             sample = (checks["truncated"], sorted((c["name"], c["result"]) for c in checks["runs"]))
         evidence = json.loads(data)
-        evidence.pop("checks", None)
+        # A null sample means CI was withheld or unavailable. Keep it distinct
+        # from an actual sample and from draft mode, which omits this field.
+        if isinstance(evidence.get("checks"), dict):
+            evidence["checks"] = sample
         diff = [
             {
                 k: f.get(k)
@@ -198,6 +248,7 @@ class Memory:
             re.fullmatch("[0-9a-f]{40}", config.get("REVIEWER_REVISION") or "")
             and re.fullmatch("[0-9a-f]{40}", merge_base or "")
             and self.last == self.fingerprint
+            and not self.scan_incomplete
             and not self.dismiss
             and not enabled(config, "FORCE_REVIEW")
         )
@@ -207,7 +258,7 @@ class Memory:
         paths = {}
         prior = {item["file"] for item in self.previous.values()}
         self.present = {}
-        tracked = {item["anchor"] for item in self.previous.values()}
+        tracked = {(item["anchor"], item.get("scope")) for item in self.previous.values()}
         for file in files:
             path = file["filename"]
             if path not in locations:
@@ -218,7 +269,7 @@ class Memory:
                 paths[identity] = path
                 for line in locations[path] or {0}:
                     anchor = self.anchor(path, line)
-                    if anchor in tracked:
+                    if (anchor, self.scopes.get((path, line))) in tracked:
                         self.present[anchor] = line
 
         prefix = (
@@ -238,7 +289,7 @@ class Memory:
                         "current_line": line,
                         "category": record["category"],
                         "severity": record["severity"],
-                        "state": record["state"],
+                        "state": record["state"] if line is not None else "changed",
                     }
                 ).decode()
                 if len(hint) + 1 <= remaining:
@@ -249,12 +300,16 @@ class Memory:
     def anchor(self, path, line):
         change = self.changes[path]
         if isinstance(change, str):
-            rows = dict(additions(change))
+            rows = {}
+            for number, row, scope in additions(path, change, self.digest):
+                rows[number] = row
+                self.scopes[path, number] = scope
             change = self.changes[path] = (
                 rows,
                 Counter(rows.values()),
                 self.digest("patch", change),
             )
+            self.scopes[path, 0] = change[2][:32]
         rows, counts, patch = change
         row = rows.get(line)
         # Deletions and repeated lines need a stronger identity than row text.
@@ -278,16 +333,23 @@ class Memory:
                 "id": key,
                 "file": self.digest("file", path)[:24],
                 "anchor": anchor,
+                "scope": self.scopes[path, item["line"]],
                 "category": category,
                 "severity": item["severity"],
+                "confidence": item["confidence"],
                 "line": item["line"],
                 "state": "active",
             }
             old = self.previous.get(key)
-            if old and (old["state"] == "dismissed" or key in self.dismiss):
-                record["state"] = "dismissed"
-            elif old and old["state"] == "active" and "since" in old:
-                record["since"] = old["since"]
+            # A matching ID alone cannot authorize suppressing a new assessment.
+            # Also reset the command time boundary when the finding reopens.
+            if old and all(
+                old.get(k) == record[k] for k in ("scope", "severity", "confidence", "category")
+            ):
+                if old["state"] == "dismissed" or key in self.dismiss:
+                    record["state"] = "dismissed"
+                elif old["state"] == "active" and "since" in old:
+                    record["since"] = old["since"]
             self.records[key] = record
             candidates.append(record)
         for key, old in self.previous.items():
@@ -301,7 +363,7 @@ class Memory:
             elif complete:
                 record["state"] = "resolved"
             self.records[key] = record
-        if not complete:
+        if not complete or self.scan_incomplete:
             self.fingerprint = ""
         return candidates
 

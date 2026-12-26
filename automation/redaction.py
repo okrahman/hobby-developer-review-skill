@@ -163,8 +163,24 @@ def redact_yaml(source):
     return redact("".join(parts)).replace("\x00", "[REDACTED]")
 
 
-def safe_source(path, source):
+# Setup scripts can be included without an explicit import. A line redactor
+# cannot prove where an expression, template literal or triple-quoted value ends.
+SETUP_ASSIGNMENT = re.compile(
+    FIELD + r"""['"]?(?:\s*\])?\s*(?::|(?:\?\?|\|\||&&|\+)?=)""", re.IGNORECASE
+)
+INLINE_SETUP_VALUE = re.compile(
+    ASSIGNMENT + r"""(?:'[^'\\\r\n]*'|"[^"\\\r\n]*"|[a-z0-9_.-]+)(?:[ \t]*[,;])?[ \t]*\r?$""",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def safe_source(path, source, *, setup=False):
     if not source or KEY.search(source) or "\x00" in source:
+        return None
+    if setup and any(
+        not INLINE_SETUP_VALUE.match(source, match.start())
+        for match in SETUP_ASSIGNMENT.finditer(source)
+    ):
         return None
     if not path.lower().endswith((".yaml", ".yml")):
         return redact(source)

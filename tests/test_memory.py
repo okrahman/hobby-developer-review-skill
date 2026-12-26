@@ -42,13 +42,17 @@ class RoundTrip(unittest.TestCase):
         self.edited = None
         self.pr = PR
         self.check = "success"
+        self.check_link = {}
         self.merge_base = "a" * 40
+        self.permission_reads = 0
 
     def fetch(self, path, **kwargs):
         head, base = self.pr["head"]["sha"], self.pr["base"]["sha"]
         if path.startswith("/issues/7/comments?"):
-            return self.comments
+            start = (int(path.rsplit("=", 1)[1]) - 1) * 100
+            return self.comments[start : start + 100]
         if path.startswith("/collaborators/"):
+            self.permission_reads += 1
             return self.permission
         if path == "/pulls/7":
             return self.pr
@@ -61,7 +65,11 @@ class RoundTrip(unittest.TestCase):
                 "merge_base_commit": {"sha": self.merge_base},
             }
         if "/check-runs" in path:
-            return {"check_runs": [{"head_sha": head, "name": "unit", "conclusion": self.check}]}
+            return {
+                "check_runs": [
+                    {"head_sha": head, "name": "unit", "conclusion": self.check, **self.check_link}
+                ]
+            }
         if kwargs:
             self.assertIn(path, ("/issues/7/comments", "/issues/comments/42"))
             self.comments[:1] = [
@@ -70,8 +78,10 @@ class RoundTrip(unittest.TestCase):
             return {}
         return get(path)
 
-    def analyze(self, findings=(HIGH,), gaps=(), **config):
-        result = completion({"findings": list(findings), "gaps": list(gaps)})
+    def analyze(self, findings=(HIGH,), gaps=(), assessments=(), **config):
+        result = completion(
+            {"findings": list(findings), "gaps": list(gaps), "assessments": list(assessments)}
+        )
         self.provider = Mock(return_value=result)
 
         def send(url, token, body, **kw):
@@ -202,6 +212,153 @@ class RoundTrip(unittest.TestCase):
                 body = self.analyze(FORCE_REVIEW="true")
                 self.assertIn("**BLOCK**", body)
                 self.assertIn(key, body)
+
+    def test_move_and_escalation_each_reopen_the_same_id(self):
+        def handler(name, prefix=""):
+            rows = (prefix + f"def {name}():\n    return accept()").splitlines()
+            self.files = [
+                dict(
+                    file(),
+                    status="added",
+                    changes=len(rows),
+                    patch=f"@@ -0,0 +1,{len(rows)} @@\n+" + "\n+".join(rows),
+                )
+            ]
+
+        handler("offline_preview")
+        medium = dict(HIGH, severity="Medium", line=2)
+        body = self.analyze([medium])
+        key = state(body)["findings"][0]["id"]
+        self.publish(body)
+        self.comments.append(command(key))
+        dismissed = self.analyze([medium])
+        self.assertIn("**CLEAR**", dismissed)
+        self.publish(dismissed, 2)
+        self.comments.pop()
+        self.pr = dict(PR, head=dict(PR["head"], sha="d" * 40))
+        handler("offline_preview", "# note\n")
+        self.assertIn("1 dismissed", self.analyze([dict(medium, line=3)]))
+        for name, severity in (("admin", "Medium"), ("offline_preview", "High"), ("admin", "High")):
+            with self.subTest(name=name, severity=severity):
+                handler(name)
+                item = dict(
+                    medium, severity=severity, impact="Elevated access", fix="Reject stale sessions"
+                )
+                body = self.analyze([item], REVIEW_TURNS="3", FORCE_REVIEW="true")
+                self.assertEqual(self.provider.call_count, 3)
+                self.assertIn("**BLOCK**" if severity == "High" else "**FIX RECOMMENDED**", body)
+                (record,) = state(body)["findings"]
+                self.assertEqual((record["id"], record["state"]), (key, "active"))
+
+    def test_new_omitted_criterion_prevents_reuse_even_with_identical_messages(self):
+        config = {
+            "MAX_INPUT_TOKENS": "4900",
+            "MAX_OUTPUT_TOKENS": "900",
+            "REVIEW_GITHUB_ISSUES_ENABLED": "true",
+        }
+        answer = {"id": "G1.1", "path": "fmt.py", "line": 1, "status": "Satisfied"}
+        criteria = {"G1.1": "One criterion"}
+
+        def run():
+            ticket = {"id": "G1", "criteria": criteria.copy(), "description": "detail " * 800}
+            supplement = Supplement(tickets=[ticket])
+            with patch.object(review, "collect", return_value=supplement):
+                body = self.analyze([], assessments=[answer], **config)
+            return supplement, body
+
+        initial, body = run()
+        self.assertIn("**CLEAR**", body)
+        self.assertFalse(initial.omitted)
+        before = self.provider.call_args.args[1:3]
+        self.publish(body)
+        criteria["G1.2"] = "additional criterion " * 50
+        updated, body = run()
+        self.assertEqual(updated.omitted, {"G1.2"})
+        self.provider.assert_called_once()
+        self.assertEqual(before, self.provider.call_args.args[1:3])
+        self.assertIn("**INCOMPLETE**", body)
+        self.assertIn("Unverified", body)
+        self.assertFalse(state(body)["fingerprint"])
+
+    def test_model_visible_ci_change_at_budget_boundary(self):
+        self.check = "failure"
+        self.analyze([])
+        prompt, data = self.provider.call_args.args[1:3]
+        maximum = str((len(prompt.encode()) + len(data.encode()) + 10) * 10 // 27)
+        self.check_link = {"id": 101, "html_url": "https://github.com/example/project/runs/101"}
+        body = self.analyze([], MAX_INPUT_TOKENS=maximum)
+        self.assertIsNone(json.loads(self.provider.call_args.args[2])["checks"])
+        self.publish(body)
+        self.check_link = {}
+        self.pr = dict(PR, head=dict(PR["head"], sha="d" * 40))
+        self.analyze([], MAX_INPUT_TOKENS=maximum)
+        self.provider.assert_called_once()
+        checks = json.loads(self.provider.call_args.args[2])["checks"]
+        self.assertEqual(checks["runs"][0]["result"], "failure")
+
+    def test_hunk_section_change_invalidates_a_pending_command(self):
+        def section(name):
+            self.files = [
+                dict(file(), patch=f"@@ -1 +1 @@ def {name}():\n-    return 1\n+    return 2")
+            ]
+
+        section("offline_preview")
+        key = self.first()
+        self.comments.append(command(key))
+        section("admin")
+        body = self.analyze()
+        self.assertIn("**BLOCK**", body)
+        self.assertEqual(state(body)["findings"][0]["id"], key)
+        self.assertNotIn("since", state(body)["findings"][0])
+        self.publish(body, 2)
+        self.comments[0]["updated_at"] = "2026-01-03"
+        self.assertIn("**BLOCK**", self.analyze(FORCE_REVIEW="true"))
+
+    def test_ineligible_commands_cannot_starve_a_maintainer(self):
+        key = self.first()
+        self.comments.extend(
+            [
+                command(key, user=10),
+                dict(command(key), updated_at="later"),
+                dict(command(key), user={"type": "Bot", "id": 30, "login": "bot"}),
+            ]
+            * 20
+        )
+        self.comments.append(command(key))
+        body = self.analyze()
+        self.provider.assert_called_once()
+        self.assertIn("1 dismissed", body)
+        self.assertEqual(self.permission_reads, 1)
+
+    def test_repeated_denied_commands_cost_one_lookup(self):
+        key = self.first()
+        self.comments.extend(command(key, user=30) for _ in range(100))
+        self.comments.append(command(key))
+        body = self.analyze()
+        self.provider.assert_called_once()
+        self.assertIn("1 dismissed", body)
+        self.assertEqual(self.permission_reads, 2)
+
+    def test_incomplete_comment_pagination_cannot_reuse_or_seed_a_skip(self):
+        key = self.first()
+        self.comments.extend(command(key, user=10) for _ in range(999))
+        self.comments.append(command(key))
+        body = self.analyze()
+        self.provider.assert_called_once()
+        self.assertIn("**BLOCK**", body)
+        self.assertFalse(state(body)["fingerprint"])
+        self.assertIn("Dismissal scan incomplete", str(self.summary.call_args_list))
+
+    def test_bounded_command_scan_reports_uncertainty_and_does_not_skip(self):
+        key = self.first()
+        self.comments.extend(command(key, user=i) for i in range(100, 121))
+        self.comments.append(command(key))
+        body = self.analyze()
+        self.provider.assert_called_once()
+        self.assertIn("**BLOCK**", body)
+        self.assertIn("Dismissal scan incomplete", str(self.summary.call_args_list))
+        self.assertEqual(self.permission_reads, 20)
+        self.assertFalse(state(body)["fingerprint"])
 
     def test_author_cannot_dismiss_even_with_admin_role(self):
         key = self.first()
