@@ -355,7 +355,7 @@ def read_source(get, path, sha):
         return ""
 
 
-def extra_context(get, pr, locations, *, expanded=False, sources=None):
+def extra_context(get, pr, locations, *, expanded=False, sources=None, snapshots=None):
     """Keep complete, numbered windows. Give each eligible file a turn before revisiting it."""
     result = {}
     guide = read_source(get, "AGENTS.md", pr["base"]["sha"])
@@ -371,7 +371,11 @@ def extra_context(get, pr, locations, *, expanded=False, sources=None):
         if not count:
             break
         count -= 1
-        source = read_source(get, path, pr["head"]["sha"])
+        source = (
+            snapshots[path]
+            if snapshots and path in snapshots
+            else read_source(get, path, pr["head"]["sha"])
+        )
         safe = safe_source(path, source)
         if not safe:
             continue

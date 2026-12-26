@@ -99,7 +99,7 @@ class StaticEvidence(unittest.TestCase):
             }
         if path.startswith("/contents/") and unquote(path[10:].split("?")[0]) in self.tree:
             self.assertTrue(path.endswith("?ref=" + HEAD))
-            source = b"token = 'must-not-cross';\nshared_setup()\n"
+            source = b"email = 'must-not-cross@example.com';\nshared_setup()\n"
             return {
                 "type": "file",
                 "encoding": "base64",
@@ -136,8 +136,14 @@ class StaticEvidence(unittest.TestCase):
         self.assertLessEqual(tickets.size(items), 180)
         self.assertTrue(notes)
 
-    def test_multiline_setup_credentials_never_reach_provider(self):
+    def test_any_credential_mention_withholds_the_entire_setup_file(self):
         for path, source in (
+            ("pkg/tests/conftest.py", 'os.putenv("PASSWORD", "fixture-hidden")'),
+            ("web/jest.setup.ts", "const API_KEY /* local */ = 'fixture-hidden';"),
+            ("web/jest.setup.ts", "const token = 'fixture-hidden';"),
+            ("pkg/tests/conftest.py", "# Secret mentioned only in a comment"),
+            ("web/vitest.setup.ts", "\n" * 120 + "// signingKey"),
+            ("pkg/tests/conftest.py", "monkeypatch.setenv('MODE', 'test')"),
             ("web/jest.setup.mjs", "const API_KEY = process.env.API_KEY\n  ?? 'fixture-hidden';"),
             (
                 "web/jest.setup.mjs",
@@ -205,6 +211,78 @@ class StaticEvidence(unittest.TestCase):
         )
         self.assertEqual(items, [])
         self.assertIn("Shared test setup withheld", str(notes))
+
+    def test_shared_setup_and_late_imported_definition_share_one_read(self):
+        self.tree = ["conftest.py"]
+        source = "configure()\n" + "# filler\n" * 125 + "def helper():\n    return 42\n"
+        client = "from conftest import helper\nassert helper() == 42"
+
+        def fetch(request):
+            if request == f"/contents/conftest.py?ref={HEAD}":
+                return {
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(source.encode()).decode(),
+                }
+            return self.fetch(request)
+
+        for slots in (1, 2):
+            with self.subTest(slots=slots):
+                get_file = Mock(side_effect=fetch)
+                items = discovery.discover(
+                    get_file,
+                    PR,
+                    [file("test_app.py")],
+                    [],
+                    {},
+                    1,
+                    4000,
+                    set(),
+                    sources={"test_app.py": (client, {2})},
+                    caps=(1, slots),
+                )
+                self.assertEqual(get_file.call_count, 2)
+                self.assertLessEqual(tickets.size(items), 4000)
+                self.assertEqual(len(items), slots)
+                self.assertTrue(items[0].get("direct"))
+                self.assertIn("return 42", items[0]["text"])
+                self.assertTrue(all(item["setup"] for item in items))
+                if slots == 2:
+                    self.assertIn("configure()", items[1]["text"])
+                    self.assertLessEqual(len(items[1]["text"].splitlines()), items[0]["start"] - 1)
+
+    def test_clean_modified_setup_snapshot_is_reused_for_nearby_context(self):
+        self.files = [file("conftest.py", "shared_setup()")]
+        fetch = Mock(side_effect=self.fetch)
+        with patch.object(review, "provider", return_value=completion()) as provider:
+            body = review.analyze(fetch, PR, CONFIG)
+        self.assertIn("**CLEAR**", body)
+        self.assertIn("shared_setup()", str(provider.call_args_list))
+        self.assertEqual(
+            sum("/contents/conftest.py?" in c.args[0] for c in fetch.call_args_list), 1
+        )
+
+    def test_setup_mention_outside_a_modified_patch_withholds_it(self):
+        self.files = [file("test_app.py"), file("conftest.py", "send_fixture()")]
+        self.tree = ["conftest.py"]
+
+        def fetch(request):
+            if request == f"/contents/conftest.py?ref={HEAD}":
+                return {
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(
+                        b"send_fixture()\n" + b"\n" * 120 + b"# SECRET"
+                    ).decode(),
+                }
+            return self.fetch(request)
+
+        with patch.object(review, "provider", return_value=completion()) as provider:
+            body = review.analyze(fetch, dict(PR, changed_files=2), CONFIG)
+        provider.assert_called_once()
+        self.assertNotIn("send_fixture()", str(provider.call_args_list))
+        self.assertIn("**INCOMPLETE**", body)
+        self.assertIn("Shared test setup withheld", body)
 
     def test_changed_setup_with_unsafe_assignment_is_a_coverage_gap(self):
         unsafe = dict(

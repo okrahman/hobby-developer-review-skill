@@ -29,7 +29,7 @@ from .context import (
     select,
 )
 from .diagnostics import ReviewFailure, parse_chat, provider_error, warn
-from .memory import MARKER, RUN_MARKER, Memory, own_comment
+from .memory import MARKER, RUN_MARKER, Memory, normalized_failure, own_comment
 from .redaction import YamlReadLimit, redact
 from .supplement import CATEGORIES, CONTRACT, collect, expanded_context
 from .tickets import LINEAR_GRAPHQL, TICKET
@@ -433,6 +433,7 @@ def cited(item, locations):
         and type(line) is int
         and path in locations
         and line in (locations[path] or {0})
+        and bool(normalized_failure(item))
     )
 
 
@@ -474,7 +475,9 @@ def render(
     rows, valid = [], []
     for item in findings:
         if not cited(item, locations):
-            missing.append("A finding had an unverifiable citation or severity")
+            missing.append(
+                "A finding had an unverifiable citation, severity or failure description"
+            )
             continue
         valid.append(item)
     records = memory.reconcile(valid, not missing) if memory and assessed else [None] * len(valid)
@@ -705,11 +708,11 @@ def analyze(get, pr, config):
             config.get("REVIEW_MODE", "deep"),
             str(config.get("ADAPTIVE_BUDGETS", "true")).lower() == "true",
         )
-        # Reconstruct YAML fragments with missing context or potential anchors.
+        # Check whole setup files and reconstruct ambiguous YAML fragments.
         # Cache failures too, so re-selection for token limits cannot double the reads.
         snapshots = {}
 
-        def yaml_head(path):
+        def snapshot(path):
             if path not in snapshots:
                 if len(snapshots) >= 64:
                     raise YamlReadLimit
@@ -717,7 +720,7 @@ def analyze(get, pr, config):
                 snapshots[path] = source if len(source) <= 200_000 else ""
             return snapshots[path]
 
-        budget = select(*selection, yaml_head=yaml_head)
+        budget = select(*selection, yaml_head=snapshot)
         mode, gaps = budget.mode, budget.gaps
         category = "UNKNOWN_ERROR"
         if not budget.patches:
@@ -738,6 +741,7 @@ def analyze(get, pr, config):
             budget.locations,
             expanded=expanded_context(config),
             sources=sources,
+            snapshots=snapshots,
         )
         guidance = profile(config["GITHUB_REPOSITORY"])
         if guidance:
@@ -789,7 +793,7 @@ def analyze(get, pr, config):
             extra,
             checks,
             supplement,
-            lambda remaining: select(*selection, patch_bytes=remaining, yaml_head=yaml_head),
+            lambda remaining: select(*selection, patch_bytes=remaining, yaml_head=snapshot),
             synthesis_bytes=len(SYNTHESIS.encode()) + len("[[],[]]") if turns == 3 else 0,
         )
         gaps = budget.gaps

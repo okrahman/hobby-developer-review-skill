@@ -255,6 +255,86 @@ class RoundTrip(unittest.TestCase):
         self.comments.append(command(key))
         self.assertIn("**BLOCK**", self.analyze())
 
+    def test_pending_and_retained_dismissals_require_equivalent_evidence(self):
+        self.pr = dict(PR, changed_files=2)
+        self.files.append(dict(file("route.py", "internal()"), sha="2" * 40))
+        key = self.first()
+        self.comments.append(command(key, reason="Internal destination only"))
+        pending = self.comments.copy()
+        self.publish(self.analyze(), 2)
+        dismissed = self.comments[:1]
+        self.pr = dict(self.pr, head=dict(PR["head"], sha="d" * 40))
+        for comments in [pending, dismissed]:
+            self.comments = comments
+            with self.subTest(pending=len(comments) == 2):
+                self.assertIn("1 dismissed", self.analyze(FORCE_REVIEW="true"))
+                self.files[1] = dict(file("route.py", "external()"), sha="3" * 40)
+                body = self.analyze()
+                self.assertIn("**BLOCK**", body)
+                self.assertIn('"state":"changed"', self.provider.call_args.args[3])
+                self.assertNotIn("since", state(body)["findings"][0])
+                self.files[1] = dict(file("route.py", "internal()"), sha="2" * 40)
+                self.merge_base = "b" * 40
+                self.assertIn("**BLOCK**", self.analyze())
+                self.merge_base = "a" * 40
+                self.pr = dict(self.pr, base=dict(PR["base"], sha="b" * 40))
+                self.assertIn("**BLOCK**", self.analyze())
+                self.pr = dict(self.pr, base=PR["base"])
+                self.check = "failure"
+                self.assertIn("**BLOCK**", self.analyze())
+                self.check = "success"
+                self.assertIn(
+                    "**BLOCK**",
+                    self.analyze([dict(HIGH, impact="Public disclosure")], FORCE_REVIEW="true"),
+                )
+
+    def test_removed_file_can_skip_but_cannot_be_dismissed(self):
+        self.files = [dict(file(), status="removed", changes=1, patch="@@ -1 +0,0 @@\n-return 1")]
+        deletion = dict(HIGH, line=0)
+        body = self.analyze([deletion])
+        self.assertIn("**BLOCK**", body)
+        self.publish(body)
+        self.assertIsNone(self.analyze([deletion]))
+        self.provider.assert_not_called()
+        self.comments.append(command(state(body)["findings"][0]["id"]))
+        self.assertIn("**BLOCK**", self.analyze([deletion]))
+
+    def test_empty_normalized_failure_does_not_hide_another_finding(self):
+        bad = dict(HIGH, failure=" ... ")
+        for turns in ("1", "3"):
+            for findings, verdict in [([bad, HIGH], "BLOCK"), ([bad], "INCOMPLETE")]:
+                with self.subTest(turns=turns, verdict=verdict):
+                    body = self.analyze(findings, REVIEW_TURNS=turns)
+                    self.assertFalse(body.endswith(review.FALLBACK))
+                    self.assertIn(f"**{verdict}**", body)
+                    self.assertIn("failure description", body)
+                    self.assertFalse(state(body)["fingerprint"])
+                    self.assertEqual(len(state(body)["findings"]), len(findings) - 1)
+                    if verdict == "BLOCK":
+                        self.assertIn(HIGH["failure"], body)
+                    if turns == "3":
+                        self.assertNotIn(" ... ", self.provider.call_args.args[3])
+
+    def test_published_provider_failure_preserves_original_history_only(self):
+        key = self.first()
+        self.comments.append(command(key))
+        self.publish(self.analyze(), 2)
+        self.comments.pop()
+        self.pr = dict(PR, head=dict(PR["head"], sha="d" * 40))
+        with patch.object(review, "provider", side_effect=TimeoutError()):
+            diagnostic = review.analyze(self.fetch, self.pr, dict(CONFIG, FORCE_REVIEW="true"))
+        self.publish(diagnostic, 3)
+        posted = self.comments[0]["body"]
+        self.assertNotIn(review.FALLBACK, posted)
+        self.assertIn("<!-- hobby-failure:", posted)
+        self.assertFalse(state(posted)["fingerprint"])
+        body = self.analyze()
+        self.provider.assert_called_once()
+        self.assertIn("1 dismissed", body)
+        self.assertEqual(state(body)["findings"][0]["id"], key)
+        self.merge_base = "b" * 40
+        self.assertIn("**BLOCK**", self.analyze())
+
     def test_untrusted_dismissals_dont_suppress(self):
         key = self.first()
         for item, role, editor in (

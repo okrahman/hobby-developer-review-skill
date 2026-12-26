@@ -29,11 +29,11 @@ The advisory comment displays an ID beside each active finding. A repository mai
 /hobby-dismiss 1234567890abcdef12345678 Offline mode intentionally accepts this format.
 ```
 
-The next eligible run checks permissions and applies the command. Posting it does not trigger a workflow. Dismissed findings stay out of the verdict even on forced reviews. A change to the cited code reopens the issue if reported again. A complete review marks missing active findings resolved for one cycle. A coverage gap alone cannot establish a resolution.
+The next eligible run checks permissions and applies the command. Posting it does not trigger a workflow. A complete review marks missing active findings resolved for one cycle. A coverage gap alone cannot establish a resolution.
 
 The tracking ID uses the file, exact added row and normalized failure text. It can survive a line shift. Repeated rows and deletions require an unchanged patch and coordinate. A substantially reworded failure can appear as a new issue so that separate defects on one line remain reportable.
 
-Both pending commands and existing dismissals require a byte-identical cited file, verified by its Git blob ID. Even a comment edit or a change outside the supplied patch requires a fresh dismissal. Removed files, missing or invalid blob IDs and older records without this evidence cannot suppress findings. The location, severity, confidence and category must still match.
+Pending commands and existing dismissals require the same [review evidence](costs.md#unchanged-reviews), including the entire change, target branch and comparison base. An edit in another file, a change to sampled checks or a new reviewer version requires a fresh dismissal. An empty commit or forced review with equivalent evidence can preserve one. The citation, failure identity, impact text, severity, confidence and category must still match. A rephrased impact can therefore reopen a finding. Removed files and unverifiable comparisons cannot authorize dismissals.
 
 The host sends prior locations, severity, category and status for selected paths to synthesis or the single pass when space permits. It never replays old prose or dismissal reasons.
 

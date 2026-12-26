@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 
 from .context import priority, read_source
 from .dependencies import definitions, references
-from .redaction import JS_SETUP, private_path, safe_source, setup_path
+from .redaction import JS_SETUP, UnsafeSetup, private_path, safe_source, setup_path
 from .tickets import UNAVAILABLE, size
 from .workflows import workflows
 
@@ -149,6 +149,7 @@ def discover(
         )
         return excerpts
     setup = shared_setup(allowed, changed)
+    setup.sort(key=lambda path: path not in direct)
     excerpts = []
     stats["reads"] = 0
     # One request per path. A single file may provide several disjoint definitions.
@@ -196,17 +197,11 @@ def discover(
         fixture = path in fixtures
         safe = safe_source(path, source) if len(source) <= 200_000 else None
         if not safe:
-            notes.add(
-                "Shared test setup withheld · source unavailable or unsafe to redact"
-                if setup_path(path)
-                else "Related source unavailable"
-            )
+            notes.add(UnsafeSetup.reason if setup_path(path) else "Related source unavailable")
             continue
         lines = safe.splitlines()
-        spans = [(0, 100)] if fixture else []
-        if path in direct and not fixture:
-            spans = definitions(path, source, direct[path])
-        exact = bool(spans) and not fixture
+        spans = definitions(path, source, direct[path]) if path in direct else []
+        exact = len(spans)
         if path in direct and not spans:
             # Reuse this read. A mention can provide context but cannot establish a definition.
             notes.add("Referenced definition unavailable")
@@ -221,6 +216,9 @@ def discover(
             )
             if hit is not None:
                 spans = [(hit, hit + 50)]
+        if fixture:
+            # Spend the first available slot on a requested definition.
+            spans.append((0, 100))
         if not spans:
             hit = next(
                 (n for n, line in enumerate(lines) if any(term in line for term in symbols)), None
@@ -234,16 +232,18 @@ def discover(
         if len(direct) > 1 and len(spans) > 2:
             notes.add("Related file selection limited")
             spans = spans[:2]
-        for start, end in spans:
-            if start in used or (kind != "doc" and not remaining[group]):
+        for index, (start, end) in enumerate(spans):
+            while start in used and start < end:
+                start += 1
+            if start >= end or (kind != "doc" and not remaining[group]):
                 continue
             stop = min(end, start + 100, len(lines))
             item = {"path": path, "kind": kind, "start": start + 1, "text": ""}
             if fixture:
                 item["setup"] = True
-            if exact:
+            if index < exact:
                 item["direct"] = True
-            cap = min(6500 if exact else 4000, chars - size(excerpts) - size(item) - 2)
+            cap = min(6500 if item.get("direct") else 4000, chars - size(excerpts) - size(item) - 2)
             # Spend space on the requested declaration first. Spare space can
             # include adjacent helpers without following another import.
             for n in range(start, stop):
@@ -255,7 +255,7 @@ def discover(
                 cap -= cost
             if stop <= start:
                 continue
-            if path in direct and path.endswith(".py"):
+            if not fixture and path in direct and path.endswith(".py"):
                 for n in range(start - 1, max(-1, start - 31), -1):
                     cost = size(lines[n])
                     if n in used or cost > cap:

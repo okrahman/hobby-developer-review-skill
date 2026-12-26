@@ -99,7 +99,7 @@ def unedited(send, config, comment):
 
 
 def additions(patch):
-    """Added rows provide tracking IDs only. Dismissals require the entire blob."""
+    """Added rows provide tracking IDs only. Dismissals require equivalent evidence."""
     line = None
     for row in patch.split("\n"):
         if row.startswith("@@"):
@@ -109,6 +109,15 @@ def additions(patch):
             if row.startswith("+"):
                 yield line, row
             line += 1
+
+
+def normalized_failure(item):
+    value = item.get("failure")
+    return " ".join(value.casefold().split()).rstrip(". ") if isinstance(value, str) else ""
+
+
+def known_sha(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) and value != "0" * 40
 
 
 class Memory:
@@ -122,10 +131,9 @@ class Memory:
         self.head = pr["head"]["sha"]
         self.previous = {}
         self.dismiss = set()
-        self.last = self.fingerprint = ""
+        self.last = self.history_evidence = self.fingerprint = ""
         self.records = {}
         self.changes = {}
-        self.blobs = {}
         self.scan_incomplete = False
 
     def digest(self, *fields):
@@ -148,8 +156,9 @@ class Memory:
                 return
         self.previous = {item["id"]: item for item in state["findings"]}
         self.last = state["fingerprint"]
-        if any(not item.get("blob") for item in self.previous.values()):
-            self.last = ""
+        # A diagnostic carries the original evidence for history only. It can
+        # never establish a successful assessment of the failed attempt.
+        self.history_evidence = state.get("history_evidence", "")
         self.last_head = state["head"]
 
     def load(self, comments, get, send, config, pr):
@@ -195,6 +204,12 @@ class Memory:
                 self.scan_incomplete = True
 
     def unchanged(self, config, pr, merge_base, files, prompt, data, checks):
+        if not (
+            known_sha(config.get("REVIEWER_REVISION"))
+            and known_sha(merge_base)
+            and all(f["status"] == "removed" or known_sha(f.get("sha")) for f in files)
+        ):
+            return False
         # Ignore head-specific URLs and commit IDs, but compare observed CI outcomes.
         sample = None
         if isinstance(checks, dict):
@@ -205,14 +220,11 @@ class Memory:
         if isinstance(evidence.get("checks"), dict):
             evidence["checks"] = sample
         diff = [
-            {
-                k: f.get(k)
-                for k in ("filename", "previous_filename", "status", "sha", "changes", "patch")
-            }
+            {k: v for k, v in f.items() if k not in ("blob_url", "raw_url", "contents_url")}
             for f in sorted(files, key=lambda f: f["filename"])
         ]
         self.fingerprint = self.digest(
-            "evidence",
+            "evidence:v2",
             pr["base"]["sha"],
             pr["base"]["ref"],
             merge_base,
@@ -223,9 +235,7 @@ class Memory:
             sample,
         )
         return (
-            re.fullmatch("[0-9a-f]{40}", config.get("REVIEWER_REVISION") or "")
-            and re.fullmatch("[0-9a-f]{40}", merge_base or "")
-            and self.last == self.fingerprint
+            self.last == self.fingerprint
             and not self.scan_incomplete
             and not self.dismiss
             and not enabled(config, "FORCE_REVIEW")
@@ -234,23 +244,14 @@ class Memory:
     def prepare(self, files, locations, limit):
         """Map signed anchors back to a supplied path. Never import comment prose."""
         paths = {}
+        equivalent = self.fingerprint and self.fingerprint == self.history_evidence
         self.present = set()
         for file in files:
             path = file["filename"]
             if path not in locations:
                 continue
             self.changes[path] = file["patch"]
-            paths[self.digest("file", path)[:24]] = path
-            # GitHub's comparison identifies the entire head blob, including
-            # bytes outside the diff. A removed file has no head blob.
-            sha = file.get("sha")
-            if (
-                file["status"] != "removed"
-                and isinstance(sha, str)
-                and re.fullmatch("[0-9a-f]{40}", sha)
-                and sha != "0" * 40
-            ):
-                self.blobs[path] = self.digest("blob", sha)[:32]
+            paths[self.digest("file", path)[:24]] = file
 
         prefix = (
             "\nRecheck these prior finding locations independently. Report all supported defects, "
@@ -259,15 +260,11 @@ class Memory:
         remaining = min(limit, 6000) - len(prefix) - 2
         hints = []
         for record in self.previous.values():
-            path = paths.get(record["file"])
-            if path:
+            file = paths.get(record["file"])
+            if file:
+                path = file["filename"]
                 line = record["line"]
-                if (
-                    path in self.blobs
-                    and self.blobs[path] == record.get("blob")
-                    and line in (locations[path] or {0})
-                    and self.anchor(path, line) == record["anchor"]
-                ):
+                if equivalent and file["status"] != "removed" and line in (locations[path] or {0}):
                     self.present.add(record["id"])
                 else:
                     line = None
@@ -310,15 +307,11 @@ class Memory:
             category = item.get("category")
             if not isinstance(category, str) or category not in CATEGORIES:
                 category = "other"
-            failure = " ".join(item["failure"].casefold().split()).rstrip(".")
-            if not failure:
-                raise ValueError("missing failure")
-            key = self.digest("finding", anchor, failure)[:24]
+            key = self.digest("finding", anchor, normalized_failure(item))[:24]
             record = {
                 "id": key,
                 "file": self.digest("file", path)[:24],
-                "anchor": anchor,
-                "blob": self.blobs.get(path),
+                "impact": self.digest("impact", item["impact"])[:32],
                 "category": category,
                 "severity": item["severity"],
                 "confidence": item["confidence"],
@@ -329,7 +322,7 @@ class Memory:
             # A matching ID alone cannot authorize suppressing a new assessment.
             # Also reset the command time boundary when the finding reopens.
             if key in self.present and all(
-                old.get(k) == record[k] for k in ("severity", "confidence", "category")
+                old.get(k) == record[k] for k in ("impact", "severity", "confidence", "category")
             ):
                 if old["state"] == "dismissed" or key in self.dismiss:
                     record["state"] = "dismissed"
@@ -365,6 +358,7 @@ class Memory:
                 {
                     "head": self.head,
                     "findings": rows,
+                    "history_evidence": self.history_evidence if failure else self.fingerprint,
                     "fingerprint": "" if failure or truncated else self.fingerprint,
                 }
             )
