@@ -413,6 +413,29 @@ def cited(item, locations):
     )
 
 
+def review_fields(result):
+    findings = result["findings"]
+    if not isinstance(findings, list) or not isinstance(result["gaps"], list):
+        raise ValueError("invalid review")
+    limitations = result.get("limitations", [])
+    if not isinstance(limitations, list) or not all(isinstance(item, str) for item in limitations):
+        raise ValueError("invalid limitations")
+    return findings, limitations
+
+
+def validate_final(result, locations, private, allow_private_prose):
+    """Check final output before saving completion, without mutating comment history."""
+    findings, limitations = review_fields(result)
+    if not private:
+        for fields in (result["gaps"], limitations):
+            for field in fields:
+                clean(field)
+    for item in findings:
+        if cited(item, locations) and (not private or allow_private_prose):
+            for key in ("failure", "impact", "fix"):
+                clean(TICKET.sub("[ticket]", item[key]) if private else item[key])
+
+
 def render(
     mode,
     sha,
@@ -429,12 +452,7 @@ def render(
     memory=None,
     risks=(),
 ):
-    findings = result["findings"]
-    if not isinstance(findings, list) or not isinstance(result["gaps"], list):
-        raise ValueError("invalid review")
-    limitations = result.get("limitations", [])
-    if not isinstance(limitations, list) or not all(isinstance(item, str) for item in limitations):
-        raise ValueError("invalid limitations")
+    findings, limitations = review_fields(result)
     missing = list(gaps)
     private = supplement and supplement.private
     if private and result["gaps"]:
@@ -872,12 +890,39 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                 [route.settings for route in routes], projects, turns, timeout, history,
                 prompt, data, limits.output_limit,
             )
-            duration = journal.start(identity, timeout)
+            shared_project = (
+                fallback and routes[0].endpoint == routes[1].endpoint and projects[0] == projects[1]
+            )
+            duration = journal.start(identity, timeout, shared_project=shared_project)
         inference = time.monotonic()
         deadline = inference + duration
 
         def fresh():
             return review_current(get, pr, config) and (turn > 1 or c3d_startup_open(config))
+
+        allow_private_prose = str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true"
+
+        def validate(route, response):
+            # A completion becomes recoverable only after decoding its assistant output.
+            if route is not routes[0]:
+                metrics.append("Fallback provider used")
+            if isinstance(response, dict):
+                metrics.append(
+                    models.usage_report(route.settings, response.get("usage"), summary, totals=totals)
+                )
+            result = route.parse(response, summary)
+            try:
+                if turn < turns:
+                    candidates.append(candidate_findings(result, budget.locations, gaps, capacity))
+                elif journal is not None:
+                    validate_final(
+                        result, budget.locations, supplement and supplement.private, allow_private_prose
+                    )
+            except (
+                ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, OverflowError
+            ):
+                raise ReviewFailure("INVALID_REVIEW_SCHEMA") from None
+            return result
 
         previous = signal.signal(signal.SIGALRM, deadline_expired)
         try:
@@ -900,22 +945,11 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                 generated = providers.generate(
                     routes, provider, provider_request, prompt, data, suffix, limits.output_limit,
                     deadline, turn, journal,
-                    fresh,
+                    fresh, validate,
                 )
                 if generated is None:
                     return None
-                route, response = generated
-                if route is not routes[0]:
-                    metrics.append("Fallback provider used")
-                if isinstance(response, dict):
-                    metrics.append(
-                        models.usage_report(
-                            route.settings, response.get("usage"), summary, totals=totals
-                        )
-                    )
-                result = route.parse(response, summary)
-                if turn < turns:
-                    candidates.append(candidate_findings(result, budget.locations, gaps, capacity))
+                _, result = generated
         except TimeoutError:
             raise ReviewFailure("REQUEST_TIMEOUT") from None
         finally:
@@ -942,7 +976,7 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
             checks,
             supplement,
             coverage=coverage,
-            allow_private_prose=str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true",
+            allow_private_prose=allow_private_prose,
             draft_advisory=draft_advisory,
             memory=memory,
             risks=risks,

@@ -41,6 +41,20 @@ def remaining(deadline: float) -> float:
     return seconds
 
 
+def wait_within_deadline(delay: float, deadline: float) -> None:
+    if delay >= remaining(deadline):
+        raise ReviewFailure("REQUEST_TIMEOUT")
+    if delay:
+        time.sleep(delay)
+        remaining(deadline)
+
+
+def checked_response(route, response):
+    """Preserve the raw return value for callers without a review-specific validator."""
+    route.parse(response, lambda _: None)
+    return response
+
+
 def rejected(exc: HTTPError) -> bool:
     """Require an unambiguous rate-limit error envelope from the primary."""
     try:
@@ -113,6 +127,11 @@ class Provider:
         return cls(
             base, model, key, fmt == "responses", background, int(config.get("REVIEW_TURNS", 3))
         )
+
+    @property
+    def endpoint(self) -> tuple[str | None, int, str]:
+        parts = urlsplit(self.base)
+        return parts.hostname, parts.port or 443, parts.path
 
     @property
     def settings(self) -> dict:
@@ -196,6 +215,7 @@ class Provider:
         journal: PassJournal | None,
         *,
         resume: bool,
+        validate=checked_response,
     ):
         """A persisted handle only opens the GET path, including after a restart."""
         delay = 0.0 if resume else 2.0
@@ -204,16 +224,16 @@ class Provider:
             failures, wait = journal.poll_state(turn)
             delay = max(delay, wait)
         for attempt in range(60):
-            if delay >= remaining(deadline):
-                raise ReviewFailure("REQUEST_TIMEOUT")
-            if delay:
-                time.sleep(delay)
+            wait_within_deadline(delay, deadline)
             delay = min(15.0, 2 ** min(4, attempt + 2) + random.uniform(0, 0.5))
             remaining(deadline)
             if journal:
                 journal.before_read(turn)
             try:
                 result, retry = self._poll_once(send, job, min(10, remaining(deadline)))
+                completed = result is not None and result["status"] == "completed"
+                if completed:
+                    parsed = validate(self, result)
             except ReviewFailure as exc:
                 # A known failure is not an interrupted read. Commit its fixed
                 # diagnostic without refunding the GET or resetting prior failures.
@@ -221,13 +241,12 @@ class Provider:
                     journal.after_read(turn, failures, 0, error=exc.category)
                 raise
             failures = failures + 1 if result is None else 0
-            completed = result is not None and result["status"] == "completed"
             delay = 0.0 if completed else max(delay, retry)
             if journal:
-                journal.after_read(turn, failures, delay, completed)
+                journal.after_read(turn, failures, delay, completed, retry)
             remaining(deadline)
             if completed:
-                return result
+                return parsed
             if failures >= 3:
                 raise ReviewFailure("PROVIDER_UNAVAILABLE")
         raise ReviewFailure("POLL_LIMIT")
@@ -302,16 +321,27 @@ def generate(
     turn: int,
     journal: PassJournal | None,
     fresh,
+    validate=checked_response,
 ):
+    if journal:
+        # Wait before creating an intent. An interrupted wait has spent nothing.
+        wait = journal.create_wait(turn)
+        if wait:
+            wait_within_deadline(wait, deadline)
+            if not fresh():
+                return None
     saved = journal.reserve(turn, (prompt, data, suffix, output_limit)) if journal else None
     if saved:
         index, job = saved
         route = routes[index]
-        return route, route.poll(send, job, deadline, turn, journal, resume=True)
+        return route, route.poll(send, job, deadline, turn, journal, resume=True, validate=validate)
 
     for index, route in enumerate(routes):
-        if index and not fresh():
-            return None
+        if index:
+            if journal:
+                wait_within_deadline(journal.route_wait(index), deadline)
+            if not fresh():
+                return None
         timeout = remaining(deadline)
         try:
             result = submit(route, prompt, data, suffix, output_limit, timeout)
@@ -319,6 +349,8 @@ def generate(
             # Only a rejected POST, never a GET or an accepted/ambiguous job.
             if exc.code == 429 and index == 0 and len(routes) == 2:
                 if rejected(exc):
+                    if journal and (retry := retry_after(exc)):
+                        journal.defer_primary(retry)
                     continue
                 raise ReviewFailure("RATE_LIMITED") from None
             raise ReviewFailure(provider_error(exc)) from None
@@ -326,17 +358,26 @@ def generate(
             raise ReviewFailure(provider_error(exc)) from None
         if route.responses:
             job = response_id(result.get("id") if isinstance(result, dict) else None)
-            completed = False
+            if journal:
+                journal.accepted(turn, index, job)
             try:
                 completed = route.check(result, job) == "completed"
-            finally:
-                # Even a malformed acknowledgement can carry an ID worth reconciling.
+                if completed:
+                    parsed = validate(route, result)
+            except ReviewFailure as exc:
                 if journal:
-                    journal.accepted(turn, index, job, completed)
+                    journal.finish_create(turn, exc.category)
+                raise
             if not completed:
                 if not route.background:
                     raise ReviewFailure("MISSING_RESPONSE")
-                result = route.poll(send, job, deadline, turn, journal, resume=False)
+                return route, route.poll(
+                    send, job, deadline, turn, journal, resume=False, validate=validate
+                )
+            if journal:
+                journal.finish_create(turn)
+        else:
+            parsed = validate(route, result)
         remaining(deadline)
-        return route, result
+        return route, parsed
     raise ReviewFailure("CONFIGURATION_ERROR")

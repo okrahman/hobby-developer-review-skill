@@ -72,26 +72,38 @@ def _initialize(db: sqlite3.Connection, resume: bool) -> None:
                 completed INTEGER NOT NULL DEFAULT 0, recovery_reads INTEGER NOT NULL DEFAULT 0,
                 read_error TEXT, UNIQUE(fallback, response_id)
             );
-            PRAGMA user_version = 3;
+            CREATE TABLE cooldowns (route INTEGER PRIMARY KEY, until REAL NOT NULL);
+            PRAGMA user_version = 4;
         """)
-    else:
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 2:
-            # Preserve the original expiry, charges, saved IDs and interrupted reads.
-            with db:
-                db.execute("BEGIN IMMEDIATE")
+        return
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version in (2, 3):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if version == 2:
                 db.execute("ALTER TABLE passes ADD COLUMN read_error TEXT")
-                db.execute("PRAGMA user_version = 3")
-        elif version != 3:
-            raise ReviewFailure("JOURNAL_VERSION")
+            db.execute("CREATE TABLE cooldowns (route INTEGER PRIMARY KEY, until REAL NOT NULL)")
+            # Old journals combined backoff and Retry-After. Conservatively honor
+            # outstanding error waits without spreading ordinary pending polls.
+            db.execute(
+                """INSERT INTO cooldowns
+                          SELECT fallback, max(retry_at) FROM passes
+                          WHERE failures>0 AND retry_at>? GROUP BY fallback""",
+                (time.time(),),
+            )
+            db.execute("PRAGMA user_version = 4")
+    elif version != 4:
+        raise ReviewFailure("JOURNAL_VERSION")
 
 
 class PassJournal:
     def __init__(self, db: sqlite3.Connection, resume: bool):
         self.db = db
         self.resume = resume
+        self.shared_project = False
 
-    def start(self, identity: object, timeout: int) -> float:
+    def start(self, identity: object, timeout: int, *, shared_project: bool = False) -> float:
+        self.shared_project = shared_project
         binding = digest(identity)
         with self.db:
             if not self.resume:
@@ -101,6 +113,11 @@ class PassJournal:
             row = self.db.execute("SELECT binding, expires FROM review WHERE id=1").fetchone()
             if not row or row[0] != binding:
                 raise ReviewFailure("REVIEW_MISMATCH")
+            # Later ambiguous submissions take precedence over earlier read budgets.
+            if self.db.execute(
+                "SELECT 1 FROM passes WHERE response_id IS NULL OR response_id=''"
+            ).fetchone():
+                raise ReviewFailure("UNKNOWN_SPEND")
             # Stop before replaying even an earlier pass if any cooldown is unknown.
             if self.db.execute("SELECT 1 FROM passes WHERE in_flight").fetchone():
                 raise ReviewFailure("UNRESOLVED_READ")
@@ -145,6 +162,44 @@ class PassJournal:
             if saved.rowcount != 1:
                 raise ReviewFailure("REVIEW_MISMATCH")
 
+    def finish_create(self, turn: int, error: str | None = None) -> None:
+        """An immediate reply already has a durable ID, even if validation fails."""
+        if error is not None and error not in READ_ERRORS:
+            raise ReviewFailure("JOURNAL_ERROR")
+        with self.db:
+            saved = self.db.execute(
+                """UPDATE passes SET completed=?, read_error=?
+                   WHERE turn=? AND response_id IS NOT NULL AND completed=0
+                     AND reads=0 AND read_error IS NULL""",
+                (error is None, error, turn),
+            )
+            if saved.rowcount != 1:
+                raise ReviewFailure("REVIEW_MISMATCH")
+
+    def _defer(self, route: int, seconds: float) -> None:
+        # Join the caller's transaction so the read marker and wait cannot diverge.
+        self.db.execute(
+            """INSERT INTO cooldowns VALUES (?, ?) ON CONFLICT(route)
+               DO UPDATE SET until=max(until, excluded.until)""",
+            (route, time.time() + seconds),
+        )
+
+    def defer_primary(self, seconds: float) -> None:
+        with self.db:
+            self._defer(0, seconds)
+
+    def route_wait(self, route: int) -> float:
+        # Route indices are bound to endpoint and project by the review identity.
+        (until,) = self.db.execute(
+            "SELECT max(until) FROM cooldowns WHERE route=? OR ?=1", (route, self.shared_project)
+        ).fetchone()
+        return max(0.0, (until or 0.0) - time.time())
+
+    def create_wait(self, turn: int) -> float:
+        if self.db.execute("SELECT 1 FROM passes WHERE turn=?", (turn,)).fetchone():
+            return 0.0  # A saved response uses its own route in poll_state.
+        return self.route_wait(0)
+
     def before_read(self, turn: int) -> None:
         """Charge the GET and commit its marker together, before any outbound read."""
         with self.db:
@@ -160,12 +215,12 @@ class PassJournal:
                 raise ReviewFailure("POLL_LIMIT")
 
     def poll_state(self, turn: int) -> tuple[int, float]:
-        failures, retry_at, in_flight = self.db.execute(
-            "SELECT failures, retry_at, in_flight FROM passes WHERE turn=?", (turn,)
+        failures, retry_at, in_flight, route = self.db.execute(
+            "SELECT failures, retry_at, in_flight, fallback FROM passes WHERE turn=?", (turn,)
         ).fetchone()
         if in_flight:
             raise ReviewFailure("UNRESOLVED_READ")
-        return failures, max(0.0, retry_at - time.time())
+        return failures, max(self.route_wait(route), retry_at - time.time())
 
     def after_read(
         self,
@@ -173,6 +228,7 @@ class PassJournal:
         failures: int,
         delay: float,
         completed: bool = False,
+        retry_after: float = 0.0,
         *,
         error: str | None = None,
     ) -> None:
@@ -187,3 +243,8 @@ class PassJournal:
             )
             if saved.rowcount != 1:
                 raise ReviewFailure("UNRESOLVED_READ")
+            if retry_after > 0:
+                (route,) = self.db.execute(
+                    "SELECT fallback FROM passes WHERE turn=?", (turn,)
+                ).fetchone()
+                self._defer(route, retry_after)
