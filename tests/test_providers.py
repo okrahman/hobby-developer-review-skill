@@ -88,6 +88,196 @@ class Providers(unittest.TestCase):
                 "SELECT turn, fallback, response_id FROM passes ORDER BY turn"
             ).fetchall()
 
+    def test_reuse_refused_before_get_in_hosted_background_and_immediate_modes(self):
+        for cfg, last in ((BG, QUEUED), (RESP, completed()), (BG, completed())):
+            with (
+                self.subTest(last=last["status"], cfg=cfg),
+                patch.object(
+                    review, "request", side_effect=[completed(), completed("b"), last, completed()]
+                ) as send,
+            ):
+                body = review.analyze(get, PR, dict(cfg, REVIEW_TURNS="3"))
+                self.assertEqual(send.call_count, 3)
+                self.assertIn("RESPONSE_MISMATCH", body)
+                self.assertTrue(body.endswith(review.FALLBACK))
+
+    def test_alternate_id_scope_is_endpoint_even_with_different_project_or_model(self):
+        for endpoint, project, shared in (
+            (CONFIG["API_BASE_URL"], "project-a", True),
+            ("https://EXAMPLE.com:443/api/v1/", "other", True),
+            ("https://other.example/v1", "project-a", False),
+        ):
+            cfg = dict(
+                BG,
+                **BACKUP,
+                FALLBACK_API_FORMAT="responses",
+                FALLBACK_BACKGROUND="true",
+                REVIEW_TURNS="3",
+            )
+            cfg.update(FALLBACK_API_BASE_URL=endpoint, FALLBACK_REVIEW_PROJECT_ID=project)
+            replies = [completed(), http(), completed(model="backup"), completed("c")]
+            with (
+                self.subTest(project=project, endpoint=endpoint),
+                patch.object(review, "request", side_effect=replies) as send,
+            ):
+                body = review.analyze(get, PR, cfg)
+                self.assertIn("RESPONSE_MISMATCH" if shared else "**CLEAR**", body)
+                self.assertEqual(send.call_count, 3 if shared else 4)
+
+    def test_existing_shared_endpoint_collision_stops_before_any_recovery(self):
+        cfg = dict(
+            BG,
+            **BACKUP,
+            FALLBACK_API_FORMAT="responses",
+            FALLBACK_BACKGROUND="true",
+            REVIEW_TURNS="3",
+        )
+        cfg["FALLBACK_API_BASE_URL"] = cfg["API_BASE_URL"]
+        script = [completed(), http(), completed("b", model="backup"), completed("c")]
+        with patch.object(review, "request", side_effect=script):
+            self.analyze(cfg)
+        # Earlier journals allowed an alternate on the same endpoint to reuse a primary ID.
+        with pass_journal(self.path, resume=True) as journal, journal.db:
+            journal.db.execute("UPDATE passes SET response_id='resp_1' WHERE turn=2")
+        self.assert_terminal(cfg, "RESPONSE_MISMATCH")
+
+    def test_ambiguous_rate_limit_shapes_never_authorize_another_post(self):
+        for extra in (
+            {"details": {"response_id": "a", "status": "queued"}},
+            {"details": [{"meta": {"job": "a"}}]},
+            {"accepted": True},
+            {"request_id": "a"},
+            {"message": {"id": "a"}},
+            {"type": "accepted"},
+            {"param": [{"output": []}]},
+        ):
+            error = {"code": "rate_limit_exceeded", **extra}
+            with (
+                self.subTest(extra=extra),
+                patch.object(
+                    review, "request", side_effect=[http(429, {"error": error}), completion()]
+                ) as send,
+            ):
+                body = review.analyze(get, PR, dict(BG, **BACKUP))
+                send.assert_called_once()
+                self.assertIn("RATE_LIMITED", body)
+
+    def test_explicit_final_only_and_legacy_unphased_output(self):
+        answer = completed(data={"findings": [finding("actual", severity="High")], "gaps": []})
+        message = answer["output"][1]
+        final = dict(message, phase="final_answer")
+        commentary = dict(completed()["output"][1], phase="commentary")
+        prose = dict(commentary, content=[{"type": "output_text", "text": "working"}])
+        for items, expected in (
+            ([prose, final], "**BLOCK**"),
+            ([commentary, final], "**BLOCK**"),
+            ([message], "**BLOCK**"),
+            ([dict(message, phase=None)], "**BLOCK**"),
+            ([commentary], "MISSING_RESPONSE"),
+            ([dict(message, phase="unknown")], "INVALID_REVIEW_SCHEMA"),
+            ([dict(message, phase=[])], "INVALID_REVIEW_SCHEMA"),
+            ([dict(message, phase={})], "INVALID_REVIEW_SCHEMA"),
+            ([message, dict(commentary, phase="final_answer")], "INVALID_REVIEW_SCHEMA"),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch.object(review, "request", return_value=dict(answer, output=items)),
+            ):
+                body = review.analyze(get, PR, BG)
+                self.assertIn(expected, body)
+                self.assertNotIn("**CLEAR**", body)
+
+    def test_final_render_failures_are_terminal_before_completion(self):
+        for polled in (True, False):
+            for category, gaps in (
+                ("INVALID_REVIEW_SCHEMA", ["\ud800"]),
+                ("OVERSIZED_REVIEW", ["x" * 1400] * 40),
+            ):
+                with self.subTest(polled=polled, category=category):
+                    self.path = self.path.with_name(f"{polled}-{category}.db")
+                    replies = [QUEUED] if polled else []
+                    replies.append(completed(data=dict(EMPTY, gaps=gaps)))
+                    with (
+                        patch.object(review, "request", side_effect=replies),
+                        self.assertRaisesRegex(ReviewFailure, category),
+                    ):
+                        self.analyze()
+                    with pass_journal(self.path, resume=True) as journal:
+                        self.assertEqual(
+                            journal.db.execute(
+                                "SELECT response_id,reads,in_flight,completed,read_error FROM passes"
+                            ).fetchone(),
+                            ("resp_1", int(polled), 0, 0, category),
+                        )
+                    self.assert_terminal(BG, category)
+
+    def test_rotating_credentials_cannot_skip_project_wait_or_extend_deadline(self):
+        for code in (401, 403):
+            with self.subTest(code=code):
+                self.path = self.path.with_name(f"{code}.db")
+                with (
+                    patch.object(
+                        review,
+                        "request",
+                        side_effect=[QUEUED, http(code, {}, {"Retry-After": "1200"})],
+                    ),
+                    self.assertRaisesRegex(ReviewFailure, "AUTHENTICATION_FAILED"),
+                ):
+                    self.analyze()
+                with (
+                    patch.object(review, "request", return_value=completed()) as send,
+                    self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"),
+                ):
+                    self.analyze(dict(BG, REVIEW_API_KEY="rotated"), resume=True)
+                send.assert_not_called()
+                with pass_journal(self.path, resume=True) as journal:
+                    self.assertEqual(
+                        journal.db.execute(
+                            "SELECT reads,in_flight,read_error FROM passes"
+                        ).fetchone(),
+                        (1, 0, "AUTHENTICATION_FAILED"),
+                    )
+                    self.assertGreater(journal.route_wait(0), 1190)
+
+    def test_authentication_wait_survives_restart_and_covers_previous_pass(self):
+        cfg = dict(BG, REVIEW_TURNS="3")
+        script = [completed(), dict(QUEUED, id="b"), http(403, {}, {"Retry-After": "90"})]
+        with (
+            patch("automation.pass_journal.time.time", return_value=100),
+            patch.object(review, "request", side_effect=script),
+            self.assertRaisesRegex(ReviewFailure, "AUTHENTICATION_FAILED"),
+        ):
+            self.analyze(cfg)
+        with (
+            patch("automation.pass_journal.time.time", return_value=120),
+            patch("automation.providers.time.sleep", side_effect=KeyboardInterrupt) as wait,
+            patch.object(review, "request") as send,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze(dict(cfg, REVIEW_API_KEY="rotated"), resume=True)
+        wait.assert_called_once_with(70)
+        send.assert_not_called()
+        with (
+            patch("automation.pass_journal.time.time", return_value=190),
+            patch.object(
+                review, "request", side_effect=[completed(), completed("b"), completed("c")]
+            ) as send,
+        ):
+            self.assertIn(
+                "**CLEAR**", self.analyze(dict(cfg, REVIEW_API_KEY="rotated"), resume=True)
+            )
+        self.assertEqual([len(c.args) for c in send.call_args_list], [2, 2, 3])
+
+    def test_exhausted_second_pass_stops_before_replaying_first(self):
+        cfg = dict(BG, REVIEW_TURNS="3")
+        replies = [completed(), dict(QUEUED, id="b"), http(503), http(503), http(503)]
+        with (
+            patch.object(review, "request", side_effect=replies),
+            self.assertRaisesRegex(ReviewFailure, "PROVIDER_UNAVAILABLE"),
+        ):
+            self.analyze(cfg)
+        self.assert_terminal(cfg, "POLL_LIMIT")
+
     def test_workflow_defaults_and_secret_scope(self):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/review.yml"
         spec = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)

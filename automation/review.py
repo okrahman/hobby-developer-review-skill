@@ -872,6 +872,8 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
         routes = [providers.Provider.read(config)]
         if fallback:
             routes.append(providers.Provider.read(config, "FALLBACK_"))
+        # Model and credential changes cannot disambiguate a reused provider job.
+        seen: set[providers.ResponseKey] = set()
         duration = float(timeout)
         if journal is not None:
             if not all(route.background for route in routes):
@@ -890,10 +892,12 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                 [route.settings for route in routes], projects, turns, timeout, history,
                 prompt, data, limits.output_limit,
             )
-            shared_project = (
-                fallback and routes[0].endpoint == routes[1].endpoint and projects[0] == projects[1]
+            shared_endpoint = fallback and routes[0].endpoint == routes[1].endpoint
+            duration = journal.start(
+                identity, timeout,
+                shared_endpoint=shared_endpoint,
+                shared_project=shared_endpoint and projects[0] == projects[1],
             )
-            duration = journal.start(identity, timeout, shared_project=shared_project)
         inference = time.monotonic()
         deadline = inference + duration
 
@@ -902,7 +906,49 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
 
         allow_private_prose = str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true"
 
+        metrics_done = False
+
+        def finish_metrics():
+            nonlocal coverage, metrics_done
+            if metrics_done:
+                return
+            metrics_done = True
+            elapsed = time.monotonic() - inference
+            label = "Model request" if turns == 1 else "Model stage"
+            summary(f"- {label}: {elapsed:.1f}s")
+            if metrics:
+                if metrics[-1].startswith("Pass "):
+                    metrics.append("Cost unavailable — provider usage not returned")
+                if turns > 1:
+                    metrics.append(totals.report(turns))
+                metrics.append(f"Timeout: {timeout}s · Duration: {elapsed:.1f}s")
+                for metric in metrics:
+                    summary("- " + metric)
+                coverage += "  \n" + "  \n".join(metrics)
+
+        def render_final(result):
+            decision, body = render(
+                mode,
+                pr["head"]["sha"],
+                result,
+                budget.locations,
+                gaps,
+                checks,
+                supplement,
+                coverage=coverage,
+                allow_private_prose=allow_private_prose,
+                draft_advisory=draft_advisory,
+                memory=memory,
+                risks=risks,
+            )
+            if len(body.encode()) > COMMENT_BYTES:
+                raise ReviewFailure("OVERSIZED_REVIEW")
+            return decision, body
+
+        rendered = None
+
         def validate(route, response):
+            nonlocal rendered
             # A completion becomes recoverable only after decoding its assistant output.
             if route is not routes[0]:
                 metrics.append("Fallback provider used")
@@ -918,6 +964,11 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                     validate_final(
                         result, budget.locations, supplement and supplement.private, allow_private_prose
                     )
+                    # Validate the actual UTF-8 comment and reuse it. Rendering updates history.
+                    finish_metrics()
+                    rendered = render_final(result)
+            except ReviewFailure:
+                raise
             except (
                 ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, OverflowError
             ):
@@ -945,7 +996,7 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                 generated = providers.generate(
                     routes, provider, provider_request, prompt, data, suffix, limits.output_limit,
                     deadline, turn, journal,
-                    fresh, validate,
+                    fresh, seen, validate,
                 )
                 if generated is None:
                     return None
@@ -955,34 +1006,8 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
-            elapsed = time.monotonic() - inference
-            label = "Model request" if turns == 1 else "Model stage"
-            summary(f"- {label}: {elapsed:.1f}s")
-            if metrics:
-                if metrics[-1].startswith("Pass "):
-                    metrics.append("Cost unavailable — provider usage not returned")
-                if turns > 1:
-                    metrics.append(totals.report(turns))
-                metrics.append(f"Timeout: {timeout}s · Duration: {elapsed:.1f}s")
-                for metric in metrics:
-                    summary("- " + metric)
-                coverage += "  \n" + "  \n".join(metrics)
-        decision, body = render(
-            mode,
-            pr["head"]["sha"],
-            result,
-            budget.locations,
-            gaps,
-            checks,
-            supplement,
-            coverage=coverage,
-            allow_private_prose=allow_private_prose,
-            draft_advisory=draft_advisory,
-            memory=memory,
-            risks=risks,
-        )
-        if len(body.encode()) > COMMENT_BYTES:
-            raise ReviewFailure("OVERSIZED_REVIEW")
+            finish_metrics()
+        decision, body = rendered if rendered is not None else render_final(result)
         if decision == "INCOMPLETE":
             warn("Review incomplete. Check coverage and acceptance criteria.", summary)
         summary("- Status: " + decision)

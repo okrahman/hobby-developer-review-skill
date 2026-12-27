@@ -1,5 +1,6 @@
 """One paid submission per pass. Only a primary POST rejection can switch routes."""
 
+import math
 import random
 import re
 import time
@@ -19,6 +20,9 @@ from .diagnostics import (
     strict_json,
 )
 from .pass_journal import PassJournal
+
+Endpoint = tuple[str | None, int, str]
+ResponseKey = tuple[Endpoint, str]
 
 
 def flag(config, name: str) -> bool:
@@ -63,13 +67,17 @@ def rejected(exc: HTTPError) -> bool:
         if len(raw) > 16_384 or (isinstance(missing, int) and missing > 0):
             return False
         body = strict_json(raw)
+        if not isinstance(body, dict) or set(body) != {"error"}:
+            return False
+        error = body["error"]
+        # Unknown extensions (including nested job details) cannot prove rejection.
         return (
-            isinstance(body, dict)
-            and set(body) == {"error"}
-            and error_code(body) == "rate_limit_exceeded"
-            and not {"id", "response_id", "response", "status", "output"}.intersection(
-                body["error"]
-            )
+            isinstance(error, dict)
+            and error.get("code") == "rate_limit_exceeded"
+            and error.keys() <= {"code", "message", "param", "type"}
+            and error.get("type")
+            in (None, "tokens", "requests", "rate_limit_exceeded", "rate_limit_error")
+            and all(value is None or isinstance(value, str) for value in error.values())
         )
     except (HTTPException, OSError, ValueError, TypeError, RecursionError):
         return False
@@ -82,7 +90,10 @@ def retry_after(exc: HTTPError) -> float:
     if not value:
         return 0
     if re.fullmatch("[0-9]+", value):
-        return float(value)
+        seconds = float(value)
+        if not math.isfinite(seconds):
+            raise ReviewFailure("INVALID_RETRY_AFTER")
+        return seconds
     try:
         return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
     except (ValueError, TypeError, OverflowError, OSError):
@@ -129,7 +140,7 @@ class Provider:
         )
 
     @property
-    def endpoint(self) -> tuple[str | None, int, str]:
+    def endpoint(self) -> Endpoint:
         parts = urlsplit(self.base)
         return parts.hostname, parts.port or 443, parts.path
 
@@ -238,7 +249,9 @@ class Provider:
                 # A known failure is not an interrupted read. Commit its fixed
                 # diagnostic without refunding the GET or resetting prior failures.
                 if journal:
-                    journal.after_read(turn, failures, 0, error=exc.category)
+                    journal.after_read(
+                        turn, failures, 0, retry_after=exc.retry_after, error=exc.category
+                    )
                 raise
             failures = failures + 1 if result is None else 0
             delay = 0.0 if completed else max(delay, retry)
@@ -261,10 +274,16 @@ class Provider:
                     return None, retry_after(exc)
                 finally:
                     exc.close()
-            if exc.code in (401, 403, 404, 410):
+            if exc.code in (401, 403):
+                try:
+                    raise ReviewFailure(
+                        "AUTHENTICATION_FAILED", retry_after=retry_after(exc)
+                    ) from None
+                finally:
+                    exc.close()
+            if exc.code in (404, 410):
                 exc.close()
-                category = "MISSING_RESPONSE" if exc.code in (404, 410) else "AUTHENTICATION_FAILED"
-                raise ReviewFailure(category) from None
+                raise ReviewFailure("MISSING_RESPONSE") from None
             raise ReviewFailure(provider_error(exc)) from None
         except (OSError, IncompleteRead):
             return None, 0.0
@@ -279,7 +298,9 @@ class Provider:
         if not isinstance(response, dict) or not isinstance(response.get("output"), list):
             raise ReviewFailure("INVALID_REVIEW_SCHEMA")
         record_usage(response.get("usage"), summary)
+        phased = False
         texts = []
+        final = []
         for item in response["output"]:
             if not isinstance(item, dict) or item.get("status", "completed") != "completed":
                 raise ReviewFailure("INVALID_REVIEW_SCHEMA")
@@ -293,6 +314,10 @@ class Provider:
                 or not item["content"]
             ):
                 raise ReviewFailure("INVALID_REVIEW_SCHEMA")
+            phase = item.get("phase")
+            if phase not in (None, "final_answer", "commentary"):
+                raise ReviewFailure("INVALID_REVIEW_SCHEMA")
+            phased |= phase is not None
             for part in item["content"]:
                 if not isinstance(part, dict):
                     raise ReviewFailure("INVALID_REVIEW_SCHEMA")
@@ -300,7 +325,14 @@ class Provider:
                     raise ReviewFailure("MODEL_REFUSAL")
                 if part.get("type") != "output_text" or not isinstance(part.get("text"), str):
                     raise ReviewFailure("INVALID_REVIEW_SCHEMA")
-                texts.append(part["text"])
+                if phase == "final_answer":
+                    final.append(part["text"])
+                elif phase is None:
+                    texts.append(part["text"])
+        if phased:
+            if texts:  # Unlabelled text could itself carry findings. Do not discard it.
+                raise ReviewFailure("INVALID_REVIEW_SCHEMA")
+            texts = final
         if not texts:
             raise ReviewFailure("MISSING_RESPONSE")
         try:
@@ -321,8 +353,16 @@ def generate(
     turn: int,
     journal: PassJournal | None,
     fresh,
+    seen: set[ResponseKey],
     validate=checked_response,
 ):
+    def claim(index: int, job: str) -> None:
+        # Reconstruct ownership on replay before polling or accepting any output.
+        key = (routes[index].endpoint, job)
+        if key in seen:
+            raise ReviewFailure("RESPONSE_MISMATCH")
+        seen.add(key)
+
     if journal:
         # Wait before creating an intent. An interrupted wait has spent nothing.
         wait = journal.create_wait(turn)
@@ -333,6 +373,7 @@ def generate(
     saved = journal.reserve(turn, (prompt, data, suffix, output_limit)) if journal else None
     if saved:
         index, job = saved
+        claim(index, job)
         route = routes[index]
         return route, route.poll(send, job, deadline, turn, journal, resume=True, validate=validate)
 
@@ -358,6 +399,7 @@ def generate(
             raise ReviewFailure(provider_error(exc)) from None
         if route.responses:
             job = response_id(result.get("id") if isinstance(result, dict) else None)
+            claim(index, job)
             if journal:
                 journal.accepted(turn, index, job)
             try:

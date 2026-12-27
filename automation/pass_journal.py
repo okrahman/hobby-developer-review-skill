@@ -24,6 +24,7 @@ READ_ERRORS = frozenset(
         "MISSING_RESPONSE",
         "MODEL_REFUSAL",
         "OUTPUT_TOKEN_LIMIT",
+        "OVERSIZED_REVIEW",
         "PROVIDER_TIMEOUT",
         "PROVIDER_UNAVAILABLE",
         "RATE_LIMITED",
@@ -96,13 +97,25 @@ def _initialize(db: sqlite3.Connection, resume: bool) -> None:
         raise ReviewFailure("JOURNAL_VERSION")
 
 
+# Use the same eligibility test at startup and when charging each read.
+READ_BUDGET = """failures<3 AND
+    ((completed=0 AND reads<60) OR (completed=1 AND recovery_reads<3))"""
+
+
 class PassJournal:
     def __init__(self, db: sqlite3.Connection, resume: bool):
         self.db = db
         self.resume = resume
         self.shared_project = False
 
-    def start(self, identity: object, timeout: int, *, shared_project: bool = False) -> float:
+    def start(
+        self,
+        identity: object,
+        timeout: int,
+        *,
+        shared_project: bool = False,
+        shared_endpoint: bool = False,
+    ) -> float:
         self.shared_project = shared_project
         binding = digest(identity)
         with self.db:
@@ -128,9 +141,19 @@ class PassJournal:
             ).fetchone()
             if terminal:
                 raise ReviewFailure(terminal[0] if terminal[0] in READ_ERRORS else "JOURNAL_ERROR")
+            # The existing unique index only separates primary from alternate.
+            if (
+                shared_endpoint
+                and self.db.execute(
+                    "SELECT 1 FROM passes GROUP BY response_id HAVING count(*)>1"
+                ).fetchone()
+            ):
+                raise ReviewFailure("RESPONSE_MISMATCH")
             remaining = row[1] - time.time()
             if not 0 < remaining <= timeout:
                 raise ReviewFailure("REQUEST_TIMEOUT")
+            if self.db.execute(f"SELECT 1 FROM passes WHERE NOT ({READ_BUDGET})").fetchone():
+                raise ReviewFailure("POLL_LIMIT")
             return remaining
 
     def reserve(self, turn: int, evidence: object) -> tuple[int, str] | None:
@@ -204,11 +227,11 @@ class PassJournal:
         """Charge the GET and commit its marker together, before any outbound read."""
         with self.db:
             saved = self.db.execute(
-                """UPDATE passes SET in_flight=1, reads=reads+(1-completed),
+                f"""UPDATE passes SET in_flight=1, reads=reads+(1-completed),
                           recovery_reads=recovery_reads+completed
-                   WHERE turn=? AND response_id IS NOT NULL AND in_flight=0 AND failures<3
+                   WHERE turn=? AND response_id IS NOT NULL AND in_flight=0
                      AND (read_error IS NULL OR read_error='AUTHENTICATION_FAILED')
-                     AND ((completed=0 AND reads<60) OR (completed=1 AND recovery_reads<3))""",
+                     AND {READ_BUDGET}""",
                 (turn,),
             )
             if saved.rowcount != 1:

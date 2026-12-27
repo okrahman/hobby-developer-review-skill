@@ -6,7 +6,8 @@ from urllib.error import HTTPError, URLError
 
 
 class ReviewFailure(ValueError):
-    def __init__(self, category):
+    def __init__(self, category, *, retry_after: float = 0.0):
+        self.retry_after = retry_after
         self.category = category
         super().__init__(category)
 

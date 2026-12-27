@@ -22,10 +22,6 @@ SETTINGS = [
     "API_FORMAT",
     "BACKGROUND",
     "FALLBACK_ENABLED",
-    "FALLBACK_API_BASE_URL",
-    "FALLBACK_MODEL",
-    "FALLBACK_API_FORMAT",
-    "FALLBACK_BACKGROUND",
     "REVIEW_MODE",
     "REVIEW_TURNS",
     "REVIEW_GITHUB_ISSUES_ENABLED",
@@ -43,6 +39,13 @@ SETTINGS = [
     "MAX_OUTPUT_TOKENS",
     "DRAFT_ADVISORY_ENABLED",
     "DRAFT_ADVISORY_EXPECTED_BASE_REF",
+]
+ALTERNATE = [
+    "FALLBACK_API_BASE_URL",
+    "FALLBACK_MODEL",
+    "FALLBACK_API_FORMAT",
+    "FALLBACK_BACKGROUND",
+    "FALLBACK_REVIEW_PROJECT_ID",
 ]
 MAX_RECORDS = 48
 
@@ -230,13 +233,17 @@ class Memory:
             {k: v for k, v in f.items() if k not in ("blob_url", "raw_url", "contents_url")}
             for f in sorted(files, key=lambda f: f["filename"])
         ]
+        settings = {k: config.get(k) for k in SETTINGS}
+        settings["FALLBACK_ENABLED"] = enabled(config, "FALLBACK_ENABLED")
+        if settings["FALLBACK_ENABLED"]:
+            settings.update({k: config.get(k) for k in ALTERNATE})
         self.fingerprint = self.digest(
             "evidence:v2",
             pr["base"]["sha"],
             pr["base"]["ref"],
             merge_base,
             diff,
-            {k: config.get(k) for k in SETTINGS},
+            settings,
             prompt,
             evidence,
             sample,

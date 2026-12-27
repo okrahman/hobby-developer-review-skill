@@ -133,6 +133,42 @@ class RoundTrip(unittest.TestCase):
         self.assertIn(HEAD[:12], original)
         self.assertEqual(original, self.comments[0]["body"])
 
+    def test_inactive_fallback_keeps_dismissal_and_active_changes_invalidate(self):
+        self.comments.append(command(self.first()))
+        self.publish(self.analyze(), 2)
+        self.comments.pop()
+        alternate = {
+            "FALLBACK_MODEL": "other",
+            "FALLBACK_API_FORMAT": "responses",
+            "FALLBACK_API_BASE_URL": "https://alternate.example/v1",
+            "FALLBACK_BACKGROUND": "true",
+            "FALLBACK_REVIEW_API_KEY": "alternate",
+        }
+        self.assertIsNone(self.analyze(**alternate))
+        self.provider.assert_not_called()
+        self.assertIn("1 dismissed", self.analyze(FORCE_REVIEW="true", **alternate))
+        alternate["FALLBACK_ENABLED"] = "true"
+        changed = self.analyze(**alternate)
+        self.assertIn("**BLOCK**", changed)
+        self.publish(changed, 3)
+        self.assertIsNone(self.analyze(**alternate))
+        self.assertIn("**BLOCK**", self.analyze(**dict(alternate, FALLBACK_MODEL="new")))
+
+    def test_reused_synthesis_job_preserves_published_block(self):
+        from test_providers import completed
+
+        self.first()
+        previous = self.comments[0]["body"]
+        cfg = dict(CONFIG, REVIEW_TURNS="3", API_FORMAT="responses", BACKGROUND="true")
+        replies = [completed("a"), completed("b", {"findings": [HIGH], "gaps": []}), completed("a")]
+        with patch.object(review, "request", side_effect=replies) as send:
+            body = review.analyze(self.fetch, self.pr, cfg)
+        self.assertEqual(send.call_count, 3)
+        self.assertIn(HIGH["failure"], str(send.call_args.args[2]))
+        self.publish(body, 2)
+        self.assertEqual(self.comments[0]["body"], previous)
+        self.assertTrue(body.endswith(review.FALLBACK))
+
     def test_cost_invalidation(self):
         self.first()
         for inputs in (
