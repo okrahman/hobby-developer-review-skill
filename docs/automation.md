@@ -29,6 +29,63 @@ Use `auto`, `quick`, `risk`, `release`, or `deep`. Classification uses simple pa
 
 For a direct OpenAI API key, set `api_base_url: https://api.openai.com/v1` **before** configuring the key, and use an OpenAI Chat Completions model ID as `REVIEW_MODEL`. Otherwise the default destination is OpenRouter. The workflow validates findings, calculates the verdict, and posts or updates the bot's comment. Provider errors and malformed responses produce an INCOMPLETE diagnostic when there is no completed review for those commits.
 
+### Responses and background polling
+
+After pinning a reviewed revision with these inputs, add the following settings to the review job. Existing callers default to synchronous Chat Completions. With `api_format: responses` alone the reviewer waits for a synchronous Responses result.
+
+```yaml
+with:
+  api_base_url: https://api.openai.com/v1
+  model: gpt-6.2-sol
+  api_format: responses
+  background: true
+secrets:
+  REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+```
+
+Background mode requires Responses. Each pass needs a distinct response ID on its API endpoint, even for immediate results or alternate routes using another model or key. Different endpoints may issue the same ID. The reviewer polls outbound while the status is `queued` or `in_progress`. Reads start after two seconds and back off to 15 seconds with jitter. A longer Retry-After takes precedence within the shared deadline. Each unfinished pass allows at most 60 polling reads, ten seconds each, with a stop after three consecutive transient read errors. A completed pass has a separate recovery allowance in journal mode. Only completed assistant text for the expected ID and exact configured model is accepted. When messages carry phases, only `final_answer` text is parsed. Commentary alone, unknown phases and mixtures of phased and unphased text fail the review. Providers that omit phases or return only null phases keep their existing behavior. The reviewer rejects duplicate keys and nonstandard numeric constants throughout successful provider responses, including nested fields and the assistant’s JSON. These values also invalidate any fallback authorization. GitHub and Linear responses keep their existing decoder. Qualify the returned model name before using an alias.
+
+The workflow waits on its original runner. A fresh Actions run has no previous journal and can incur new charges. No callback receiver or external queue is required. Responses requests use `store: false` and the default completion window. [OpenAI background processing](https://developers.openai.com/api/docs/guides/background) still uses temporary storage. Verify project retention, cache support and model access before sending private data.
+
+### Optional fallback
+
+Set `fallback_enabled: true` only if both destinations may receive all selected evidence, including private requirements and earlier candidate findings. Supply `fallback_api_base_url`, `fallback_model` and the separate named secret `FALLBACK_REVIEW_API_KEY`. The alternate defaults to synchronous Chat Completions. Select `fallback_api_format: responses` and optionally `fallback_background: true` to change it. Set common limits that fit both models. Preview projects only primary pricing.
+
+Only an HTTP 429 on the primary create with a complete, explicit `rate_limit_exceeded` error envelope permits one alternate create for that pass. The error may also include a plain message, parameter and recognized rate-limit type. Unexpected fields, nested objects or arrays, and duplicate JSON keys at any depth invalidate the envelope. The host rechecks freshness first. A timeout, connection failure, 5xx, malformed reply, accepted job, failed job or retrieval error never authorizes fallback. The next pass starts with the primary. Disabling fallback ignores alternate credentials and settings. Changing those inactive settings leaves prior dismissals and unchanged-review skips intact.
+
+### Durable service interface
+
+A trusted supervisor can run the same analysis on a Unix main thread with a private SQLite file per authorized review generation. Pass the same live PR snapshot, pinned reviewer revision, configuration, project and evidence on restart. Use background Responses for every enabled route. The path must be stable, outside the checkout and chosen by the supervisor.
+
+For journaled runs, supply `REVIEW_PROJECT_ID` in `config` and, when fallback is enabled, `FALLBACK_REVIEW_PROJECT_ID`. Each is a stable non-secret provider project identifier (1–256 ASCII letters, digits, dots, underscores, colons or hyphens). The supervisor must obtain each ID from the trusted configuration for its credential. The reviewer cannot infer a key's project. Keys may rotate within a project if the review inputs remain identical. Hosted runs without a journal need neither ID.
+
+Generation creation binds both enabled routes, the fixed prompt, selected evidence and output cap before the first submission intent. Each pass also binds its own suffix, including synthesis candidates. Stop older workers before upgrading. Opening a version 2, 3 or 4 journal upgrades it to version 5 in one transaction. This preserves saved IDs, expiry, counters, error categories and interrupted reads. Versions 2 and 3 combined provider waits with local backoff. The upgrade conservatively applies any unexpired error wait to the same provider project. Version 1 cannot prove the last read outcome, and unversioned journals also lack project and generation evidence binding. Resume refuses both older formats with `JOURNAL_VERSION` and leaves the data intact. Reconcile the saved IDs and any outstanding intents before authorizing a new generation.
+
+```python
+from automation.pass_journal import pass_journal
+from automation.review import analyze
+
+def run_generation(get, pr, config, path, *, resume):
+    with pass_journal(path, resume=resume) as journal:
+        return analyze(get, pr, config, journal=journal)
+```
+
+Use a `pathlib.Path` in a private directory. Start once with `resume=False`. On interruption use `resume=True` for that exact file. Each pass commits intent before submission and saves its provider index and response ID before parsing or polling, even for immediate completion. Recovery re-reads previously submitted passes by ID, reconstructs validated candidates and submits only passes without a prior intent. The original expiry and per-pass read limits survive restart. Use a local filesystem with Unix file locking. One process holds the journal lock from opening the file through startup, all submissions, recovery reads and database close. A competing resume exits with `POLL_BUSY` before inspecting any in-flight marker. Try again after the active owner exits.
+
+Each pass saves a SHA-256 digest of the complete decoded assistant answer in the same transaction as successful validation. It covers gaps and findings even when a citation falls outside the patch. JSON key order, whitespace between tokens, usage statistics and rendering time do not affect the digest. Recovery checks the digest before using the answer or submitting another pass. A change records a terminal `REVIEW_MISMATCH`. Keep the published verdict and reconcile the saved ID. Further restarts make no requests.
+
+Versions 2 through 4 have no answer digests. If any pass already completed, startup refuses recovery with `JOURNAL_VERSION` unless a prior error or limit already stops it. Never use a new retrieval to establish the old answer. An unfinished pass with a saved ID can still complete by retrieval under the original limits.
+
+Startup checks every submission intent before retrieving any response. An intent without an ID stops the whole generation with `UNKNOWN_SPEND`. Reconcile it before authorizing more work. Startup also stops before replay if any pass has exhausted its polling or recovery allowance. The reviewer validates completed assistant output and checks the final rendered comment for UTF-8 encoding and byte size before recording success. Invalid output or a refusal keeps its diagnostic across restarts, including when the initial submission completes immediately. The journal retains the ID and any read charge. Recovery skips all requests for that generation.
+
+Within one journal, an explicit `Retry-After` applies across passes using the same API endpoint and project ID, including fallback routes with a different model. The reviewer waits before charging a recovery read or starting a new submission. A wait that cannot fit in the original deadline stops the run. Ordinary polling backoff stays local to each pass.
+
+Each GET commits a read charge and an in-flight marker before the request. The outcome clears the marker in the same transaction as its failure count, cooldown or completion. A known nonretryable error stops this run and saves its category with the marker cleared. A 404 or 410 keeps the terminal `MISSING_RESPONSE` diagnostic across restarts. After a 401 or 403, correct the credential for the same project and resume to retrieve the saved ID. An explicit `Retry-After` on that error still applies across passes and credential changes within the original deadline. The failed GET still counts against the original limits. An interrupted read with no durable outcome holds the generation with `UNRESOLVED_READ`. Reconcile it before any further work.
+
+A confirmed completion permits at most three additional GETs in total for reconstruction across restarts, even if completion used poll 60. Recovery never extends the original deadline. Truncated GET bodies and disconnects before headers count against the transient failure and read limits. A truncated submission response never triggers another submission. A missing ledger, missing ID after intent, expired result or changed evidence requires operator reconciliation. Never replace the ledger to retry an uncertain submission.
+
+Journal mode raises on failure and returns `None` on skip. Neither outcome authorizes publication. Treat IDs and digests as private. Keep credentials, prompts and results out of the ledger. Supervisors with their own storage can use `Provider.read(config)`, `submit(send, prompt, data, suffix, output_limit, timeout)` and `retrieve(send, job, timeout)` in [providers.py](../automation/providers.py) for individual requests. They own the same write-ahead and validation rules. Admission, spend reservations, pause and cancellation, final freshness checks, publication and retention belong to the integrating service.
+
 ## Reruns and restricted callers
 
 In v2.2.0, automatic first attempts for the same PR and caller workflow ref can cancel superseded work. When migrating existing callers, include `github.workflow_ref` alongside the PR number in the automatic group. This separates workflows with identical display names. For a restricted caller, remove outer concurrency so the actor check runs before cancellation in the reusable workflow. Manual dispatches and reruns use distinct run and attempt IDs. If you have your own PR-number concurrency group, copy the caller pattern from [the basic example](../examples/pr-review.yml) or remove the outer group. The caller and reusable workflow need distinct group prefixes. The publisher [queues writes per PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) and verifies the live PR head and base before posting. For the same caller and commit pair, a completed review from a higher-numbered run takes precedence.

@@ -25,6 +25,30 @@ on:
       api_base_url:
         type: string
         default: https://openrouter.ai/api/v1
+      api_format:
+        description: chat_completions or responses
+        type: string
+        default: chat_completions
+      background:
+        description: Submit a background Responses request and poll its ID for each pass
+        type: boolean
+        default: false
+      fallback_enabled:
+        description: Allow one alternate provider after an explicit HTTP 429 rejection
+        type: boolean
+        default: false
+      fallback_api_base_url:
+        type: string
+        default: ""
+      fallback_model:
+        type: string
+        default: ""
+      fallback_api_format:
+        type: string
+        default: chat_completions
+      fallback_background:
+        type: boolean
+        default: false
       review_mode:
         type: string
         default: deep
@@ -110,6 +134,8 @@ on:
       LINEAR_API_KEY:
         required: false
       REVIEW_API_KEY:
+        required: false
+      FALLBACK_REVIEW_API_KEY:
         required: false
 
 permissions: {}
@@ -212,6 +238,14 @@ jobs:
           EXPANDED_CONTEXT: ${{ inputs.expanded_context }}
           MODEL: ${{ inputs.model }}
           API_BASE_URL: ${{ inputs.api_base_url }}
+          API_FORMAT: ${{ inputs.api_format }}
+          BACKGROUND: ${{ inputs.background }}
+          FALLBACK_ENABLED: ${{ inputs.fallback_enabled }}
+          FALLBACK_API_BASE_URL: ${{ inputs.fallback_api_base_url }}
+          FALLBACK_MODEL: ${{ inputs.fallback_model }}
+          FALLBACK_API_FORMAT: ${{ inputs.fallback_api_format }}
+          FALLBACK_BACKGROUND: ${{ inputs.fallback_background }}
+          FALLBACK_REVIEW_API_KEY: ${{ inputs.fallback_enabled && !inputs.budget_preview && secrets.FALLBACK_REVIEW_API_KEY || '' }}
           REVIEW_TURNS: ${{ inputs.review_turns }}
           REVIEW_MODE: ${{ inputs.review_mode }}
           ADAPTIVE_BUDGETS: ${{ inputs.adaptive_budgets }}
