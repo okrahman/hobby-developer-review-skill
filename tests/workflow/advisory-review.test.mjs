@@ -168,11 +168,11 @@ test('late ready and close events cannot cancel a new draft review on the same h
     assert.equal(groupKey(workflow.concurrency.group, current), `advisory-pr-7-${'a'.repeat(40)}`);
     const lateDirect = runContext('direct', late);
     const currentDirect = runContext('direct', current);
-    assert.equal(groupKey(pinned.concurrency.group, lateDirect, draftInputs),
+    assert.equal(groupKey(stable.concurrency.group, lateDirect, draftInputs),
       `hobby-review-${repository}-run-501-1`);
-    assert.notEqual(groupKey(pinned.concurrency.group, lateDirect, draftInputs),
-      groupKey(pinned.concurrency.group, currentDirect, draftInputs));
-    assert.equal(evaluate(pinned.jobs.analyze.if, { github: lateDirect, inputs: draftInputs }), 'false');
+    assert.notEqual(groupKey(stable.concurrency.group, lateDirect, draftInputs),
+      groupKey(stable.concurrency.group, currentDirect, draftInputs));
+    assert.equal(evaluate(stable.jobs.analyze.if, { github: lateDirect, inputs: draftInputs }), 'false');
   }
 });
 
@@ -297,9 +297,8 @@ test('force is opt-in and both analysis jobs bind history to the trusted reviewe
   assert.ok(!JSON.stringify(shared.jobs.publish).includes('REVIEW_API_KEY'));
 });
 
-const pin = review.uses.split('@').at(-1);
-assert.match(pin, /^[0-9a-f]{40}$/);
-const pinned = parse(execFileSync('git', ['show', `${pin}:.github/workflows/review.yml`], {
+const stableTag = 'advisory-stable';
+const stable = parse(execFileSync('git', ['show', `refs/tags/${stableTag}:.github/workflows/review.yml`], {
   cwd: fileURLToPath(new URL('../../', import.meta.url)), encoding: 'utf8',
 }));
 const draftInputs = { draft_advisory_enabled: true, draft_advisory_base_ref: 'main', budget_preview: false };
@@ -393,17 +392,17 @@ test('shared reviewer draft opt-in is off by default and gated', () => {
   assert.equal(review.with.draft_advisory_base_ref, 'main');
 });
 
-test('repository caller pins the immutable shared revision and passes only defined inputs', () => {
-  assert.equal(review.uses, `${repository}/.github/workflows/review.yml@${pin}`);
-  const defined = pinned.on.workflow_call.inputs;
+test('repository caller uses the stable tag and passes only defined inputs', () => {
+  assert.equal(review.uses, `${repository}/.github/workflows/review.yml@${stableTag}`);
+  const defined = stable.on.workflow_call.inputs;
   assert.equal(review.with.review_mode ?? defined.review_mode.default, 'deep');
   assert.equal(review.with.review_turns ?? defined.review_turns.default, 3);
-  assert.equal(pinned.jobs.analyze.outputs.base_ref_hash, '${{ steps.review.outputs.base_ref_hash }}');
-  assert.equal(pinned.jobs.publish.steps.at(-1).env.BASE_REF_HASH, '${{ needs.analyze.outputs.base_ref_hash }}');
+  assert.equal(stable.jobs.analyze.outputs.base_ref_hash, '${{ steps.review.outputs.base_ref_hash }}');
+  assert.equal(stable.jobs.publish.steps.at(-1).env.BASE_REF_HASH, '${{ needs.analyze.outputs.base_ref_hash }}');
   for (const key of Object.keys(review.with)) {
-    assert.ok(key in defined, `${key} is not defined by the pinned shared workflow at ${pin}`);
+    assert.ok(key in defined, `${key} is not defined by the stable shared workflow at ${stableTag}`);
   }
-  for (const job of [pinned.jobs.analyze, pinned.jobs.publish]) {
+  for (const job of [stable.jobs.analyze, stable.jobs.publish]) {
     const checkoutIndex = job.steps.findIndex(step => step.uses?.startsWith('actions/checkout@'));
     const checkout = job.steps[checkoutIndex];
     assert.equal(checkout.with.repository, '${{ job.workflow_repository }}');
@@ -415,12 +414,12 @@ test('repository caller pins the immutable shared revision and passes only defin
   }
 });
 
-test('out-of-order draft starts are head-scoped in the caller and pinned reviewer', () => {
+test('out-of-order draft starts are head-scoped in the caller and stable reviewer', () => {
   const older = githubContext({ action: 'synchronize', draft: true, headSha: 'b'.repeat(40) });
   const newer = githubContext({ action: 'synchronize', draft: true, runId: '502' });
   for (const [group, context] of [
     [workflow.concurrency.group, github => github],
-    [pinned.concurrency.group, github => runContext('advisory-review', github)],
+    [stable.concurrency.group, github => runContext('advisory-review', github)],
   ]) {
     const key = github => groupKey(group, context(github), draftInputs);
     assert.notEqual(key(older), key(newer));
@@ -428,17 +427,17 @@ test('out-of-order draft starts are head-scoped in the caller and pinned reviewe
   }
   for (const options of [{ headRepo: 'fork/project' }, { baseRef: 'other' }, { runAttempt: '2' }]) {
     const github = runContext('direct', githubContext({ draft: true, ...options }));
-    assert.equal(evaluate(pinned.jobs.analyze.if, { github, inputs: draftInputs }), 'false');
-    assert.equal(groupKey(pinned.concurrency.group, github, draftInputs),
+    assert.equal(evaluate(stable.jobs.analyze.if, { github, inputs: draftInputs }), 'false');
+    assert.equal(groupKey(stable.concurrency.group, github, draftInputs),
       `hobby-review-${repository}-run-501-${github.run_attempt}`);
   }
 });
 
-test('the pinned publisher rejects draft retries with retained analysis', () => {
+test('the stable publisher rejects draft retries with retained analysis', () => {
   const needs = { analyze: { outputs: { comment: 'retained output' } } };
   const github = runContext('direct', githubContext({ draft: true }));
   const publish = (ctx, inputs, outputs = needs) =>
-    evaluate(pinned.jobs.publish.if, { github: ctx, inputs, needs: outputs });
+    evaluate(stable.jobs.publish.if, { github: ctx, inputs, needs: outputs });
   assert.equal(publish(github, draftInputs), 'true');
   assert.equal(publish({ ...github, run_attempt: '2' }, draftInputs), 'false');
   assert.equal(publish(github, { ...draftInputs, budget_preview: true }), 'false');
@@ -449,7 +448,7 @@ test('the pinned publisher rejects draft retries with retained analysis', () => 
       event: { repository: { default_branch: 'main' }, pull_request: {} } }),
   ]) {
     const inputs = { budget_preview: false, pr_number: 7 };
-    assert.equal(evaluate(pinned.jobs.analyze.if, { github: ctx, inputs }), 'true');
+    assert.equal(evaluate(stable.jobs.analyze.if, { github: ctx, inputs }), 'true');
     assert.equal(publish(ctx, inputs), 'true');
   }
 });
