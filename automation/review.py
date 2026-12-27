@@ -942,8 +942,12 @@ def analyze(
             return result
 
         def fresh():
+            # The startup deadline admits new first submissions. An accepted windowed
+            # job outlives it, but still needs the live PR and ownership checks.
             return review_current(current_target, pr, config) and (
-                turn > 1 or c3d_startup_open(config)
+                turn > 1
+                or (windowed is not None and journal is not None and journal.has_response(1))
+                or c3d_startup_open(config)
             )
 
         allow_private_prose = str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true"

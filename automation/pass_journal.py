@@ -35,6 +35,10 @@ READ_ERRORS = frozenset(
     }
 )
 
+# A windowed intent that provably has no POST outstanding. Stored in read_error,
+# where older code still sees a missing ID and stops with UNKNOWN_SPEND.
+NOT_SUBMITTED = "NOT_SUBMITTED"
+
 
 def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -120,6 +124,8 @@ class PassJournal:
         self.shared_project = False
         self.binding: str | None = None
         self.window_seconds = 0
+        self.turns = 1
+        self.probe: tuple[int, int, str] | None = None
 
     def start(
         self,
@@ -136,6 +142,7 @@ class PassJournal:
         if window_seconds not in (0, 7200, 28800) or turns not in (1, 3):
             raise ReviewFailure("CONFIGURATION_ERROR")
         self.window_seconds = window_seconds
+        self.turns = turns
         lifetime = turns * (window_seconds + max(600, timeout)) if self.window_seconds else timeout
         self.shared_project = shared_project
         binding = digest(identity)
@@ -149,7 +156,8 @@ class PassJournal:
                 raise ReviewFailure("REVIEW_MISMATCH")
             # Later ambiguous submissions take precedence over earlier read budgets.
             if self.db.execute(
-                "SELECT 1 FROM passes WHERE response_id IS NULL OR response_id=''"
+                "SELECT 1 FROM passes WHERE response_id='' "
+                "OR (response_id IS NULL AND read_error IS NULL)"
             ).fetchone():
                 raise ReviewFailure("UNKNOWN_SPEND")
             # Stop before replaying even an earlier pass if any cooldown is unknown.
@@ -157,8 +165,9 @@ class PassJournal:
                 raise ReviewFailure("UNRESOLVED_READ")
             # Do not use recovery reads on earlier passes when a later result is gone.
             terminal = self.db.execute(
-                "SELECT read_error FROM passes WHERE read_error != 'AUTHENTICATION_FAILED' "
-                "ORDER BY turn LIMIT 1"
+                "SELECT read_error FROM passes WHERE read_error NOT IN "
+                "('AUTHENTICATION_FAILED', ?) ORDER BY turn LIMIT 1",
+                (NOT_SUBMITTED,),
             ).fetchone()
             if terminal:
                 raise ReviewFailure(terminal[0] if terminal[0] in READ_ERRORS else "JOURNAL_ERROR")
@@ -173,10 +182,14 @@ class PassJournal:
             remaining = row[1] - time.time()
             if not 0 < remaining <= lifetime:
                 raise ReviewFailure("REQUEST_TIMEOUT")
-            if self.db.execute(
-                f"SELECT 1 FROM passes WHERE NOT ({READ_BUDGET})", (self.window_seconds,)
-            ).fetchone():
-                raise ReviewFailure("POLL_LIMIT")
+            exhausted = self.db.execute(
+                f"SELECT turn, completed, failures FROM passes WHERE NOT ({READ_BUDGET})",
+                (self.window_seconds,),
+            ).fetchall()
+            if exhausted:
+                self.probe = self._later_job(exhausted)
+                if not self.probe:
+                    raise ReviewFailure("POLL_LIMIT")
             if self.db.execute(
                 "SELECT 1 FROM passes WHERE completed=1 AND answer_digest IS NULL"
             ).fetchone():
@@ -190,6 +203,42 @@ class PassJournal:
         self.binding = binding
         return duration
 
+    def _later_job(self, exhausted: list) -> tuple[int, int, str] | None:
+        """Find a saved job whose next charged poll restores one rebuild of each earlier pass."""
+        if not self.window_seconds or any(
+            not completed or failures >= 3 for _, completed, failures in exhausted
+        ):
+            return None
+        # The probe discards any answer. Leave one more read to accept it.
+        return self.db.execute(
+            """SELECT turn, fallback, response_id FROM passes
+               WHERE completed=0 AND response_id IS NOT NULL AND reads<59 AND failures<3
+                 AND turn>?""",
+            (max(turn for turn, _, _ in exhausted),),
+        ).fetchone()
+
+    def has_response(self, turn: int) -> bool:
+        return bool(
+            self.db.execute(
+                "SELECT 1 FROM passes WHERE turn=? AND response_id IS NOT NULL", (turn,)
+            ).fetchone()
+        )
+
+    def pending_delay(self, turn: int, delay: float) -> float:
+        """Shorten a paced poll that would miss the last useful read.
+
+        Later passes need a full window each, so an earlier pass must be read
+        before their admission cutoffs as well as the fixed expiry. The first
+        read leaves time for a restart. The second catches a late finish.
+        """
+        (expires,) = self.db.execute("SELECT expires FROM review WHERE id=1").fetchone()
+        for later in range(self.turns - turn, -1, -1):
+            for reserve in (120, 15):
+                left = expires - later * self.window_seconds - reserve - time.time()
+                if left > 2:
+                    return min(delay, left)
+        return delay
+
     def require_window(self, seconds: int) -> None:
         """Never buy a window that cannot fit. Accepted IDs remain retrievable."""
         if seconds:
@@ -198,29 +247,67 @@ class PassJournal:
                 raise ReviewFailure("REQUEST_TIMEOUT")
 
     def reserve(self, turn: int, evidence: object) -> tuple[int, str] | None:
-        """A committed intent without an ID is never permission to submit again."""
+        """A committed intent without an ID is never permission to submit again.
+
+        An empty ID means that no POST is outstanding. Continue at that route.
+        """
         fingerprint = digest(evidence)
         with self.db:
             row = self.db.execute(
-                "SELECT fingerprint, fallback, response_id FROM passes WHERE turn=?", (turn,)
+                "SELECT fingerprint, fallback, response_id, read_error FROM passes WHERE turn=?",
+                (turn,),
             ).fetchone()
             if row:
                 if row[0] != fingerprint or row[1] not in (0, 1):
                     raise ReviewFailure("REVIEW_MISMATCH")
+                if row[2] is None and row[3] == NOT_SUBMITTED:
+                    if row[1] == 0:
+                        self.require_window(self.window_seconds)
+                    return row[1], ""
                 if not row[2]:
                     raise ReviewFailure("UNKNOWN_SPEND")
                 return row[1], row[2]
             self.require_window(self.window_seconds)
             # A racing INSERT must fail before either caller can send a second POST.
             self.db.execute(
-                "INSERT INTO passes(turn, fingerprint) VALUES (?, ?)", (turn, fingerprint)
+                "INSERT INTO passes(turn, fingerprint, read_error) VALUES (?, ?, ?)",
+                (turn, fingerprint, NOT_SUBMITTED if self.window_seconds else None),
             )
         return None
+
+    def submitting(self, turn: int, route: int, seconds: int) -> None:
+        """Arm the durable intent. From here only a definite rejection can clear it."""
+        if not self.window_seconds:
+            return  # Ordinary reviews commit an armed intent in reserve.
+        with self.db:
+            self.require_window(seconds)
+            saved = self.db.execute(
+                """UPDATE passes SET read_error=NULL
+                   WHERE turn=? AND fallback=? AND response_id IS NULL AND read_error=?""",
+                (turn, route, NOT_SUBMITTED),
+            )
+            if saved.rowcount != 1:
+                raise ReviewFailure("REVIEW_MISMATCH")
+
+    def primary_rejected(self, turn: int, seconds: float, error: str | None = None) -> None:
+        """Commit a definite refusal with its wait. Only the alternate may be tried next."""
+        with self.db:
+            if self.window_seconds:
+                saved = self.db.execute(
+                    """UPDATE passes SET fallback=1, read_error=?
+                       WHERE turn=? AND fallback=0 AND response_id IS NULL AND read_error IS NULL""",
+                    (error or NOT_SUBMITTED, turn),
+                )
+                if saved.rowcount != 1:
+                    raise ReviewFailure("REVIEW_MISMATCH")
+            if seconds > 0:
+                self._defer(0, seconds)
 
     def accepted(self, turn: int, route: int, response_id: str) -> None:
         with self.db:
             saved = self.db.execute(
-                "UPDATE passes SET fallback=?, response_id=? WHERE turn=? AND response_id IS NULL",
+                """UPDATE passes SET fallback=?, response_id=?
+                   WHERE turn=? AND response_id IS NULL AND read_error IS NULL""",
                 (route, response_id, turn),
             )
             if saved.rowcount != 1:
@@ -265,10 +352,6 @@ class PassJournal:
             (route, time.time() + seconds),
         )
 
-    def defer_primary(self, seconds: float) -> None:
-        with self.db:
-            self._defer(0, seconds)
-
     def route_wait(self, route: int) -> float:
         # Route indices are bound to endpoint and project by the review identity.
         (until,) = self.db.execute(
@@ -277,8 +360,10 @@ class PassJournal:
         return max(0.0, (until or 0.0) - time.time())
 
     def create_wait(self, turn: int) -> float:
-        if self.db.execute("SELECT 1 FROM passes WHERE turn=?", (turn,)).fetchone():
-            return 0.0  # A saved response uses its own route in poll_state.
+        if self.db.execute(
+            "SELECT 1 FROM passes WHERE turn=? AND (response_id IS NOT NULL OR fallback)", (turn,)
+        ).fetchone():
+            return 0.0  # A saved response or refused primary waits on its own route.
         return self.route_wait(0)
 
     def before_read(self, turn: int) -> None:

@@ -313,8 +313,12 @@ class Provider:
         resume: bool,
         decode=None,
         validate=None,
+        probe=False,
     ):
-        """A persisted handle only opens the GET path, including after a restart."""
+        """A persisted handle only opens the GET path, including after a restart.
+
+        A probe charges one read and records its status. It never accepts an answer.
+        """
         delay = 0.0 if resume else 2.0
         failures = 0
         if journal:
@@ -329,7 +333,7 @@ class Provider:
             try:
                 result, retry = self._poll_once(send, job, min(10, remaining(deadline)))
                 completed = result is not None and result["status"] == "completed"
-                if completed:
+                if completed and not probe:
                     parsed, fingerprint = checked_response(
                         self, result, turn, journal, decode, validate
                     )
@@ -346,20 +350,27 @@ class Provider:
             # within the 60-read cap for the initial probe and transient errors.
             if result is not None and self.discounted:
                 delay = self.window_seconds / 48
+                if journal:
+                    delay = journal.pending_delay(turn, delay)
             delay = 0.0 if completed else max(delay, retry)
             if journal:
                 journal.after_read(
                     turn,
                     failures,
                     delay,
-                    answer_digest=fingerprint if completed else None,
+                    answer_digest=fingerprint if completed and not probe else None,
                     retry_after=retry,
                 )
             remaining(deadline)
-            if completed:
+            if completed and not probe:
                 return parsed
             if failures >= 3:
                 raise ReviewFailure("PROVIDER_UNAVAILABLE")
+            if probe:
+                # Keep the restored rebuild read when this session cannot use it.
+                if delay >= remaining(deadline):
+                    raise ReviewFailure("REQUEST_TIMEOUT")
+                return None
         raise ReviewFailure("POLL_LIMIT")
 
     def _poll_once(self, send, job: str, timeout: float):
@@ -470,7 +481,7 @@ def generate(
     elif any(route.completion_window is not None for route in routes):
         raise ReviewFailure("CONFIGURATION_ERROR")
 
-    def claim(index: int, job: str, *, resume: bool) -> None:
+    def owned(index: int, job: str, turn: int, *, resume: bool) -> ResponseKey:
         # Reconstruct ownership on replay before polling or accepting any output.
         key = (routes[index].endpoint, job)
         if key in seen:
@@ -479,7 +490,7 @@ def generate(
             owner = digest((journal.binding, turn, index))
             if windowed.claim_response(key, owner, resume) is not True:
                 raise ReviewFailure("RESPONSE_MISMATCH")
-        seen.add(key)
+        return key
 
     if journal:
         # Wait before creating an intent. An interrupted wait has spent nothing.
@@ -489,31 +500,51 @@ def generate(
             if not fresh():
                 return None
     saved = journal.reserve(turn, (prompt, data, suffix, output_limit)) if journal else None
-    if saved:
+    if journal and saved and saved[1]:
         index, job = saved
-        claim(index, job, resume=True)
+        seen.add(owned(index, job, turn, resume=True))
+        if journal.probe:
+            # Restarts spent the rebuild reads of an earlier pass. One charged read
+            # of the saved later job restores one. Its own turn accepts the answer
+            # after the earlier digests and its evidence fingerprint match.
+            later, other, waiting = journal.probe
+            if other not in range(len(routes)):
+                raise ReviewFailure("REVIEW_MISMATCH")
+            owned(other, waiting, later, resume=True)
+            routes[other].poll(send, waiting, deadline, later, journal, resume=True, probe=True)
+            journal.probe = None
         route = routes[index]
         return route, route.poll(
             send, job, deadline, turn, journal, resume=True, decode=decode, validate=validate
         )
 
+    first = saved[0] if saved else 0  # A refused primary is never posted again.
+    if first not in range(len(routes)):
+        raise ReviewFailure("REVIEW_MISMATCH")
     for index, route in enumerate(routes):
+        if index < first:
+            continue
         if index:
             if journal:
                 wait_within_deadline(journal.route_wait(index), deadline)
             if not fresh():
                 return None
-        if journal is not None and route.discounted:
-            journal.require_window(route.window_seconds)
         timeout = remaining(deadline)
+        if journal:
+            journal.submitting(turn, index, route.window_seconds)
         try:
             result = submit(route, prompt, data, suffix, output_limit, timeout)
         except HTTPError as exc:
             # Only a rejected POST, never a GET or an accepted/ambiguous job.
             if exc.code == 429 and index == 0 and len(routes) == 2:
                 if rejected(exc):
-                    if journal and (retry := retry_after(exc)):
-                        journal.defer_primary(retry)
+                    if journal:
+                        try:
+                            retry = retry_after(exc)
+                        except ReviewFailure as unknown:
+                            journal.primary_rejected(turn, 0, unknown.category)
+                            raise
+                        journal.primary_rejected(turn, retry)
                     continue
                 raise ReviewFailure("RATE_LIMITED") from None
             raise ReviewFailure(provider_error(exc)) from None
@@ -521,7 +552,7 @@ def generate(
             raise ReviewFailure(provider_error(exc)) from None
         if route.responses:
             job = response_id(result.get("id") if isinstance(result, dict) else None)
-            claim(index, job, resume=False)
+            seen.add(owned(index, job, turn, resume=False))
             if journal:
                 journal.accepted(turn, index, job)
             try:
