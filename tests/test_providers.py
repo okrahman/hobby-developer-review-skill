@@ -20,7 +20,7 @@ from test_three_pass import finding
 
 from automation import review
 from automation.diagnostics import ReviewFailure
-from automation.pass_journal import PassJournal, pass_journal
+from automation.pass_journal import PassJournal, digest, pass_journal
 
 RESP = dict(CONFIG, API_FORMAT="responses")
 BG = dict(RESP, BACKGROUND="true", REVIEW_PROJECT_ID="project-a")
@@ -715,8 +715,17 @@ class Providers(unittest.TestCase):
 
     def test_v3_upgrade_honors_outstanding_error_wait(self):
         cfg = dict(BG, REVIEW_TURNS="3")
-        self.interrupt_second_pass(cfg)
+        # A legacy unfinished pass can still wait and recover its first answer.
+        with (
+            patch.object(
+                review, "request", side_effect=[QUEUED, http(headers={"Retry-After": "35"})]
+            ),
+            patch("automation.providers.time.sleep", side_effect=[None, KeyboardInterrupt]),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze(cfg)
         with pass_journal(self.path, resume=True) as journal, journal.db:
+            journal.db.execute("ALTER TABLE passes DROP COLUMN answer_digest")
             journal.db.execute("DROP TABLE cooldowns")
             journal.db.execute("PRAGMA user_version = 3")
             original = journal.db.execute("SELECT * FROM passes ORDER BY turn").fetchall()
@@ -730,7 +739,8 @@ class Providers(unittest.TestCase):
         self.assertGreater(wait.call_args.args[0], 33)
         with pass_journal(self.path, resume=True) as journal:
             self.assertEqual(
-                journal.db.execute("SELECT * FROM passes ORDER BY turn").fetchall(), original
+                journal.db.execute("SELECT * FROM passes ORDER BY turn").fetchall(),
+                [(*row, None) for row in original],
             )
 
     def test_rejected_primary_wait_before_next_create_keeps_intent_absent(self):
@@ -960,7 +970,175 @@ class Providers(unittest.TestCase):
             self.assertRaisesRegex(ReviewFailure, "REVIEW_MISMATCH"),
         ):
             self.analyze(cfg, resume=True)
-        self.assertEqual([len(c.args) for c in reads.call_args_list], [2, 2])
+        self.assertEqual([len(c.args) for c in reads.call_args_list], [2])
+
+    def test_changed_gap_or_unverifiable_finding_stops_before_later_submission(self):
+        cfg = dict(BG, REVIEW_TURNS="3")
+        original = PassJournal.reserve
+
+        def stop_before_second(journal, turn, evidence):
+            if turn == 2:
+                raise KeyboardInterrupt
+            return original(journal, turn, evidence)
+
+        for label, data in (
+            ("gap", {"findings": [], "gaps": ["unseen coverage"]}),
+            ("citation", {"findings": [finding("outside patch", line=999)], "gaps": []}),
+        ):
+            with self.subTest(label=label):
+                self.path = self.path.with_name(label + ".db")
+                with (
+                    patch.object(PassJournal, "reserve", stop_before_second),
+                    patch.object(review, "request", return_value=completed(data=data)),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    self.analyze(cfg)
+                with (
+                    patch.object(
+                        review, "candidate_findings", wraps=review.candidate_findings
+                    ) as use,
+                    patch.object(
+                        review, "request", side_effect=[completed(), completed("b"), completed("c")]
+                    ) as send,
+                    self.assertRaisesRegex(ReviewFailure, "REVIEW_MISMATCH"),
+                ):
+                    self.analyze(cfg, resume=True)
+                use.assert_not_called()
+                self.assertEqual([len(c.args) for c in send.call_args_list], [2])
+                self.assertEqual(self.rows(), [(1, 0, "resp_1")])
+                with patch.object(review, "request") as restart:
+                    with self.assertRaisesRegex(ReviewFailure, "REVIEW_MISMATCH"):
+                        self.analyze(cfg, resume=True)
+                    restart.assert_not_called()
+
+    def test_changed_synthesis_cannot_replace_block_or_overwrite_original_digest(self):
+        cfg = dict(BG, REVIEW_TURNS="3")
+        answer = {"findings": [finding("private blocker", severity="High")], "gaps": []}
+        for polled in (False, True):
+            with self.subTest(polled=polled):
+                self.path = self.path.with_name(f"final-{polled}.db")
+                first = [completed(), completed("b")]
+                script = (
+                    first + ([dict(QUEUED, id="c")] if polled else []) + [completed("c", answer)]
+                )
+                with patch.object(review, "request", side_effect=script):
+                    self.assertIn("**BLOCK**", self.analyze(cfg))
+                self.assertNotIn(b"private blocker", self.path.read_bytes())
+                with (
+                    patch.object(review, "request", side_effect=first + [completed("c")]) as send,
+                    patch.object(review, "render", wraps=review.render) as render,
+                    self.assertRaisesRegex(ReviewFailure, "REVIEW_MISMATCH"),
+                ):
+                    self.analyze(cfg, resume=True)
+                render.assert_not_called()
+                self.assertEqual([len(c.args) for c in send.call_args_list], [2, 2, 2])
+                with pass_journal(self.path, resume=True) as journal:
+                    row = journal.db.execute(
+                        "SELECT completed, recovery_reads, in_flight, read_error, answer_digest "
+                        "FROM passes WHERE turn=3"
+                    ).fetchone()
+                self.assertEqual(row, (1, 1, 0, "REVIEW_MISMATCH", digest(answer)))
+                with patch.object(review, "request") as restart:
+                    with self.assertRaisesRegex(ReviewFailure, "REVIEW_MISMATCH"):
+                        self.analyze(cfg, resume=True)
+                    restart.assert_not_called()
+
+    def test_same_answer_recovers_despite_json_order_and_usage_changes(self):
+        data = {"findings": [], "gaps": ["private gap"]}
+        with patch.object(review, "request", return_value=completed(data=data)):
+            self.assertIn("**INCOMPLETE**", self.analyze())
+        reordered = completed(data=dict(reversed(list(data.items()))))
+        reordered["usage"]["input_tokens"] += 10
+        with patch.object(review, "request", return_value=reordered) as send:
+            for _ in range(3):
+                self.assertIn("**INCOMPLETE**", self.analyze(resume=True))
+            with self.assertRaisesRegex(ReviewFailure, "POLL_LIMIT"):
+                self.analyze(resume=True)
+        self.assertEqual([len(c.args) for c in send.call_args_list], [2, 2, 2])
+        self.assertNotIn(b"private gap", self.path.read_bytes())
+
+    def test_completion_digest_and_success_rollback_together(self):
+        for polled in (False, True):
+            with self.subTest(polled=polled):
+                self.path = self.path.with_name(f"rollback-{polled}.db")
+                with pass_journal(self.path, resume=False) as journal:
+                    journal.db.execute("""CREATE TRIGGER fail BEFORE UPDATE ON passes
+                        WHEN NEW.answer_digest IS NOT NULL
+                        BEGIN SELECT RAISE(ABORT,'write failed'); END""")
+                    replies = [QUEUED, completed()] if polled else [completed()]
+                    with (
+                        patch.object(review, "request", side_effect=replies),
+                        self.assertRaisesRegex(ReviewFailure, "JOURNAL_ERROR"),
+                    ):
+                        review.analyze(get, PR, BG, journal=journal)
+                with pass_journal(self.path, resume=True) as journal:
+                    row = journal.db.execute(
+                        "SELECT response_id,completed,answer_digest,in_flight FROM passes"
+                    ).fetchone()
+                    self.assertEqual(row, ("resp_1", 0, None, int(polled)))
+
+    def test_old_completion_without_digest_refuses_before_any_recovery(self):
+        for version in (2, 3, 4):
+            with self.subTest(version=version):
+                self.path = self.path.with_name(f"legacy-{version}.db")
+                with patch.object(review, "request", return_value=completed()):
+                    self.analyze()
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("ALTER TABLE passes DROP COLUMN answer_digest")
+                    if version < 4:
+                        db.execute("DROP TABLE cooldowns")
+                    if version == 2:
+                        db.execute("ALTER TABLE passes DROP COLUMN read_error")
+                    db.execute(f"PRAGMA user_version = {version}")
+                self.assert_terminal(BG, "JOURNAL_VERSION")
+                self.assertEqual(self.rows(), [(1, 0, "resp_1")])
+
+    def test_replayed_id_is_claimed_before_alternate_submission_on_same_endpoint(self):
+        cfg = dict(
+            BG,
+            **BACKUP,
+            FALLBACK_API_FORMAT="responses",
+            FALLBACK_BACKGROUND="true",
+            REVIEW_TURNS="3",
+        )
+        cfg["FALLBACK_API_BASE_URL"] = cfg["API_BASE_URL"]
+        with (
+            patch.object(review, "request", side_effect=[QUEUED]),
+            patch("automation.providers.time.sleep", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.analyze(cfg)
+        with (
+            patch.object(
+                review, "request", side_effect=[completed(), http(), completed(model="backup")]
+            ) as send,
+            self.assertRaisesRegex(ReviewFailure, "RESPONSE_MISMATCH"),
+        ):
+            self.analyze(cfg, resume=True)
+        self.assertEqual([len(c.args) for c in send.call_args_list], [2, 3, 3])
+        self.assert_terminal(cfg, "UNKNOWN_SPEND")
+
+    def test_infinite_auth_wait_does_not_erase_a_completed_answer(self):
+        with patch.object(review, "request", return_value=completed()):
+            self.analyze()
+        with (
+            patch.object(
+                review, "request", side_effect=http(401, headers={"Retry-After": "9" * 400})
+            ),
+            self.assertRaisesRegex(ReviewFailure, "INVALID_RETRY_AFTER"),
+        ):
+            self.analyze(resume=True)
+        with pass_journal(self.path, resume=True) as journal:
+            row = journal.db.execute(
+                "SELECT answer_digest, recovery_reads, in_flight, read_error FROM passes"
+            ).fetchone()
+            self.assertEqual(row, (digest(EMPTY), 1, 0, "INVALID_RETRY_AFTER"))
+        with (
+            patch.object(review, "request") as send,
+            self.assertRaisesRegex(ReviewFailure, "INVALID_RETRY_AFTER"),
+        ):
+            self.analyze(resume=True)
+        send.assert_not_called()
 
     def test_partial_gets_use_durable_read_budget(self):
         with (
@@ -1221,13 +1399,16 @@ else:
             journal.after_read(1, 1, 31)
             journal.before_read(1)
             journal.db.execute("DROP TABLE cooldowns")
+            journal.db.execute("ALTER TABLE passes DROP COLUMN answer_digest")
             journal.db.execute("ALTER TABLE passes DROP COLUMN read_error")
             journal.db.execute("PRAGMA user_version = 2")
             saved = journal.db.execute("SELECT * FROM passes").fetchone()
             review_row = journal.db.execute("SELECT * FROM review").fetchone()
         with pass_journal(self.path, resume=True) as journal:
-            self.assertEqual(journal.db.execute("PRAGMA user_version").fetchone(), (4,))
-            self.assertEqual(journal.db.execute("SELECT * FROM passes").fetchone(), (*saved, None))
+            self.assertEqual(journal.db.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(
+                journal.db.execute("SELECT * FROM passes").fetchone(), (*saved, None, None)
+            )
             self.assertEqual(journal.db.execute("SELECT * FROM review").fetchone(), review_row)
             with self.assertRaisesRegex(ReviewFailure, "UNRESOLVED_READ"):
                 journal.start("identity", 600)
@@ -1258,9 +1439,9 @@ else:
                 raise KeyboardInterrupt
 
         def compete(method):
-            def probe(journal, *args):
+            def probe(journal, *args, **kwargs):
                 subprocess.run([sys.executable, "-c", rival, str(self.path)], check=True, timeout=8)
-                return method(journal, *args)
+                return method(journal, *args, **kwargs)
 
             return probe
 
@@ -1484,7 +1665,7 @@ else:
         with pass_journal(self.path, resume=False) as journal:
             journal.start("identity", 600)
             journal.reserve(1, "evidence")
-            journal.accepted(1, 0, "resp_1", False)
+            journal.accepted(1, 0, "resp_1")
             journal.before_read(1)
             query = "SELECT reads, in_flight, failures, retry_at FROM passes"
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as other:

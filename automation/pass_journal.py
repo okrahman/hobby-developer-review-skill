@@ -30,6 +30,7 @@ READ_ERRORS = frozenset(
         "RATE_LIMITED",
         "REQUEST_TIMEOUT",
         "RESPONSE_MISMATCH",
+        "REVIEW_MISMATCH",
         "UNKNOWN_ERROR",
     }
 )
@@ -71,29 +72,34 @@ def _initialize(db: sqlite3.Connection, resume: bool) -> None:
                 response_id TEXT, reads INTEGER DEFAULT 0, failures INTEGER DEFAULT 0,
                 retry_at REAL DEFAULT 0, in_flight INTEGER NOT NULL DEFAULT 0,
                 completed INTEGER NOT NULL DEFAULT 0, recovery_reads INTEGER NOT NULL DEFAULT 0,
-                read_error TEXT, UNIQUE(fallback, response_id)
+                read_error TEXT, answer_digest TEXT, UNIQUE(fallback, response_id)
             );
             CREATE TABLE cooldowns (route INTEGER PRIMARY KEY, until REAL NOT NULL);
-            PRAGMA user_version = 4;
+            PRAGMA user_version = 5;
         """)
         return
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version in (2, 3):
+    if version in (2, 3, 4):
         with db:
             db.execute("BEGIN IMMEDIATE")
             if version == 2:
                 db.execute("ALTER TABLE passes ADD COLUMN read_error TEXT")
-            db.execute("CREATE TABLE cooldowns (route INTEGER PRIMARY KEY, until REAL NOT NULL)")
-            # Old journals combined backoff and Retry-After. Conservatively honor
-            # outstanding error waits without spreading ordinary pending polls.
-            db.execute(
-                """INSERT INTO cooldowns
-                          SELECT fallback, max(retry_at) FROM passes
-                          WHERE failures>0 AND retry_at>? GROUP BY fallback""",
-                (time.time(),),
-            )
-            db.execute("PRAGMA user_version = 4")
-    elif version != 4:
+            if version < 4:
+                db.execute(
+                    "CREATE TABLE cooldowns (route INTEGER PRIMARY KEY, until REAL NOT NULL)"
+                )
+                # Old journals combined backoff and Retry-After. Conservatively honor
+                # outstanding error waits without spreading ordinary pending polls.
+                db.execute(
+                    """INSERT INTO cooldowns
+                              SELECT fallback, max(retry_at) FROM passes
+                              WHERE failures>0 AND retry_at>? GROUP BY fallback""",
+                    (time.time(),),
+                )
+            # Never infer a previously validated answer from a new GET.
+            db.execute("ALTER TABLE passes ADD COLUMN answer_digest TEXT")
+            db.execute("PRAGMA user_version = 5")
+    elif version != 5:
         raise ReviewFailure("JOURNAL_VERSION")
 
 
@@ -154,6 +160,10 @@ class PassJournal:
                 raise ReviewFailure("REQUEST_TIMEOUT")
             if self.db.execute(f"SELECT 1 FROM passes WHERE NOT ({READ_BUDGET})").fetchone():
                 raise ReviewFailure("POLL_LIMIT")
+            if self.db.execute(
+                "SELECT 1 FROM passes WHERE completed=1 AND answer_digest IS NULL"
+            ).fetchone():
+                raise ReviewFailure("JOURNAL_VERSION")
             return remaining
 
     def reserve(self, turn: int, evidence: object) -> tuple[int, str] | None:
@@ -175,26 +185,42 @@ class PassJournal:
             )
         return None
 
-    def accepted(self, turn: int, route: int, response_id: str, completed: bool = False) -> None:
+    def accepted(self, turn: int, route: int, response_id: str) -> None:
         with self.db:
             saved = self.db.execute(
-                "UPDATE passes SET fallback=?, response_id=?, completed=? "
-                "WHERE turn=? AND response_id IS NULL",
-                (route, response_id, completed, turn),
+                "UPDATE passes SET fallback=?, response_id=? WHERE turn=? AND response_id IS NULL",
+                (route, response_id, turn),
             )
             if saved.rowcount != 1:
                 raise ReviewFailure("REVIEW_MISMATCH")
 
-    def finish_create(self, turn: int, error: str | None = None) -> None:
+    def check_answer(self, turn: int, answer: object) -> str:
+        """Bind the whole decoded assistant result before filtering findings or rendering."""
+        try:
+            fingerprint = digest(answer)
+        except (RecursionError, TypeError, ValueError):
+            raise ReviewFailure("INVALID_REVIEW_SCHEMA") from None
+        completed, saved = self.db.execute(
+            "SELECT completed, answer_digest FROM passes WHERE turn=?", (turn,)
+        ).fetchone()
+        if saved != (fingerprint if completed else None):
+            raise ReviewFailure("REVIEW_MISMATCH")
+        return fingerprint
+
+    def finish_create(
+        self, turn: int, error: str | None = None, *, answer_digest: str | None = None
+    ) -> None:
         """An immediate reply already has a durable ID, even if validation fails."""
-        if error is not None and error not in READ_ERRORS:
+        if (error is None) == (answer_digest is None) or (
+            error is not None and error not in READ_ERRORS
+        ):
             raise ReviewFailure("JOURNAL_ERROR")
         with self.db:
             saved = self.db.execute(
-                """UPDATE passes SET completed=?, read_error=?
+                """UPDATE passes SET completed=?, read_error=?, answer_digest=?
                    WHERE turn=? AND response_id IS NOT NULL AND completed=0
                      AND reads=0 AND read_error IS NULL""",
-                (error is None, error, turn),
+                (error is None, error, answer_digest, turn),
             )
             if saved.rowcount != 1:
                 raise ReviewFailure("REVIEW_MISMATCH")
@@ -250,19 +276,27 @@ class PassJournal:
         turn: int,
         failures: int,
         delay: float,
-        completed: bool = False,
-        retry_after: float = 0.0,
         *,
+        answer_digest: str | None = None,
+        retry_after: float = 0.0,
         error: str | None = None,
     ) -> None:
         """Commit the outcome before unlocking. Recovery can never reopen normal polling."""
-        if error is not None and error not in READ_ERRORS:
+        if error is not None and (error not in READ_ERRORS or answer_digest is not None):
             raise ReviewFailure("JOURNAL_ERROR")
         with self.db:
             saved = self.db.execute(
-                """UPDATE passes SET failures=?, retry_at=?, completed=max(completed, ?), read_error=?, in_flight=0
+                """UPDATE passes SET failures=?, retry_at=?, read_error=?, in_flight=0,
+                          completed=max(completed, ?), answer_digest=coalesce(answer_digest, ?)
                    WHERE turn=? AND in_flight=1""",
-                (failures, time.time() + delay, completed, error, turn),
+                (
+                    failures,
+                    time.time() + delay,
+                    error,
+                    answer_digest is not None,
+                    answer_digest,
+                    turn,
+                ),
             )
             if saved.rowcount != 1:
                 raise ReviewFailure("UNRESOLVED_READ")

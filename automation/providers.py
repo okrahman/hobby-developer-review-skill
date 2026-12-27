@@ -53,10 +53,14 @@ def wait_within_deadline(delay: float, deadline: float) -> None:
         remaining(deadline)
 
 
-def checked_response(route, response):
-    """Preserve the raw return value for callers without a review-specific validator."""
-    route.parse(response, lambda _: None)
-    return response
+def checked_response(route, response, turn: int, journal: PassJournal | None, decode, validate):
+    """Check identity before the review can consume findings, gaps or history."""
+    answer = decode(route, response) if decode else route.parse(response, lambda _: None)
+    fingerprint = journal.check_answer(turn, answer) if journal else None
+    if validate:
+        validate(answer)
+    # Standalone polling still returns the provider envelope.
+    return (answer if decode else response), fingerprint
 
 
 def rejected(exc: HTTPError) -> bool:
@@ -226,7 +230,8 @@ class Provider:
         journal: PassJournal | None,
         *,
         resume: bool,
-        validate=checked_response,
+        decode=None,
+        validate=None,
     ):
         """A persisted handle only opens the GET path, including after a restart."""
         delay = 0.0 if resume else 2.0
@@ -244,7 +249,9 @@ class Provider:
                 result, retry = self._poll_once(send, job, min(10, remaining(deadline)))
                 completed = result is not None and result["status"] == "completed"
                 if completed:
-                    parsed = validate(self, result)
+                    parsed, fingerprint = checked_response(
+                        self, result, turn, journal, decode, validate
+                    )
             except ReviewFailure as exc:
                 # A known failure is not an interrupted read. Commit its fixed
                 # diagnostic without refunding the GET or resetting prior failures.
@@ -256,7 +263,13 @@ class Provider:
             failures = failures + 1 if result is None else 0
             delay = 0.0 if completed else max(delay, retry)
             if journal:
-                journal.after_read(turn, failures, delay, completed, retry)
+                journal.after_read(
+                    turn,
+                    failures,
+                    delay,
+                    answer_digest=fingerprint if completed else None,
+                    retry_after=retry,
+                )
             remaining(deadline)
             if completed:
                 return parsed
@@ -354,7 +367,8 @@ def generate(
     journal: PassJournal | None,
     fresh,
     seen: set[ResponseKey],
-    validate=checked_response,
+    decode=None,
+    validate=None,
 ):
     def claim(index: int, job: str) -> None:
         # Reconstruct ownership on replay before polling or accepting any output.
@@ -375,7 +389,9 @@ def generate(
         index, job = saved
         claim(index, job)
         route = routes[index]
-        return route, route.poll(send, job, deadline, turn, journal, resume=True, validate=validate)
+        return route, route.poll(
+            send, job, deadline, turn, journal, resume=True, decode=decode, validate=validate
+        )
 
     for index, route in enumerate(routes):
         if index:
@@ -405,7 +421,9 @@ def generate(
             try:
                 completed = route.check(result, job) == "completed"
                 if completed:
-                    parsed = validate(route, result)
+                    parsed, fingerprint = checked_response(
+                        route, result, turn, journal, decode, validate
+                    )
             except ReviewFailure as exc:
                 if journal:
                     journal.finish_create(turn, exc.category)
@@ -414,12 +432,19 @@ def generate(
                 if not route.background:
                     raise ReviewFailure("MISSING_RESPONSE")
                 return route, route.poll(
-                    send, job, deadline, turn, journal, resume=False, validate=validate
+                    send,
+                    job,
+                    deadline,
+                    turn,
+                    journal,
+                    resume=False,
+                    decode=decode,
+                    validate=validate,
                 )
             if journal:
-                journal.finish_create(turn)
+                journal.finish_create(turn, answer_digest=fingerprint)
         else:
-            parsed = validate(route, result)
+            parsed, _ = checked_response(route, result, turn, journal, decode, validate)
         remaining(deadline)
         return route, parsed
     raise ReviewFailure("CONFIGURATION_ERROR")

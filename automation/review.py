@@ -947,16 +947,17 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
 
         rendered = None
 
-        def validate(route, response):
-            nonlocal rendered
-            # A completion becomes recoverable only after decoding its assistant output.
+        def decode(route, response):
             if route is not routes[0]:
                 metrics.append("Fallback provider used")
             if isinstance(response, dict):
                 metrics.append(
                     models.usage_report(route.settings, response.get("usage"), summary, totals=totals)
                 )
-            result = route.parse(response, summary)
+            return route.parse(response, summary)
+
+        def validate(result):
+            nonlocal rendered
             try:
                 if turn < turns:
                     candidates.append(candidate_findings(result, budget.locations, gaps, capacity))
@@ -973,7 +974,6 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                 ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, OverflowError
             ):
                 raise ReviewFailure("INVALID_REVIEW_SCHEMA") from None
-            return result
 
         previous = signal.signal(signal.SIGALRM, deadline_expired)
         try:
@@ -996,7 +996,7 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                 generated = providers.generate(
                     routes, provider, provider_request, prompt, data, suffix, limits.output_limit,
                     deadline, turn, journal,
-                    fresh, seen, validate,
+                    fresh, seen, decode, validate,
                 )
                 if generated is None:
                     return None
