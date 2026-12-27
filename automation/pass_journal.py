@@ -104,8 +104,13 @@ def _initialize(db: sqlite3.Connection, resume: bool) -> None:
 
 
 # Use the same eligibility test at startup and when charging each read.
+# A windowed restart reconstructs earlier answers before polling a later
+# pass. Allow one such reconstruction per charged later poll, never per
+# restart. The final pass and ordinary reviews retain the three-read cap.
 READ_BUDGET = """failures<3 AND
-    ((completed=0 AND reads<60) OR (completed=1 AND recovery_reads<3))"""
+    ((completed=0 AND reads<60) OR (completed=1 AND recovery_reads<3 +
+        CASE WHEN ? THEN (SELECT coalesce(sum(later.reads), 0) FROM passes AS later
+                           WHERE later.turn>passes.turn) ELSE 0 END))"""
 
 
 class PassJournal:
@@ -114,21 +119,30 @@ class PassJournal:
         self.resume = resume
         self.shared_project = False
         self.binding: str | None = None
+        self.window_seconds = 0
 
     def start(
         self,
         identity: object,
         timeout: int,
         *,
+        window_seconds: int = 0,
+        turns: int = 1,
         shared_project: bool = False,
         shared_endpoint: bool = False,
     ) -> float:
+        # Enabled routes and turn count are bound in identity. Only one
+        # route can accept each pass. Keep one scheduling margin per pass.
+        if window_seconds not in (0, 7200, 28800) or turns not in (1, 3):
+            raise ReviewFailure("CONFIGURATION_ERROR")
+        self.window_seconds = window_seconds
+        lifetime = turns * (window_seconds + max(600, timeout)) if self.window_seconds else timeout
         self.shared_project = shared_project
         binding = digest(identity)
         with self.db:
             if not self.resume:
                 self.db.execute(
-                    "INSERT INTO review VALUES (1, ?, ?)", (binding, time.time() + timeout)
+                    "INSERT INTO review VALUES (1, ?, ?)", (binding, time.time() + lifetime)
                 )
             row = self.db.execute("SELECT binding, expires FROM review WHERE id=1").fetchone()
             if not row or row[0] != binding:
@@ -157,16 +171,31 @@ class PassJournal:
             ):
                 raise ReviewFailure("RESPONSE_MISMATCH")
             remaining = row[1] - time.time()
-            if not 0 < remaining <= timeout:
+            if not 0 < remaining <= lifetime:
                 raise ReviewFailure("REQUEST_TIMEOUT")
-            if self.db.execute(f"SELECT 1 FROM passes WHERE NOT ({READ_BUDGET})").fetchone():
+            if self.db.execute(
+                f"SELECT 1 FROM passes WHERE NOT ({READ_BUDGET})", (self.window_seconds,)
+            ).fetchone():
                 raise ReviewFailure("POLL_LIMIT")
             if self.db.execute(
                 "SELECT 1 FROM passes WHERE completed=1 AND answer_digest IS NULL"
             ).fetchone():
                 raise ReviewFailure("JOURNAL_VERSION")
+            duration = min(timeout, remaining)
+            if self.window_seconds:
+                # An early wakeup must not exhaust earlier reconstruction reads.
+                for (turn,) in self.db.execute("SELECT turn FROM passes WHERE completed=0"):
+                    if self.poll_state(turn)[1] >= duration:
+                        raise ReviewFailure("REQUEST_TIMEOUT")
         self.binding = binding
-        return remaining
+        return duration
+
+    def require_window(self, seconds: int) -> None:
+        """Never buy a window that cannot fit. Accepted IDs remain retrievable."""
+        if seconds:
+            (expires,) = self.db.execute("SELECT expires FROM review WHERE id=1").fetchone()
+            if expires - time.time() <= seconds:
+                raise ReviewFailure("REQUEST_TIMEOUT")
 
     def reserve(self, turn: int, evidence: object) -> tuple[int, str] | None:
         """A committed intent without an ID is never permission to submit again."""
@@ -181,6 +210,7 @@ class PassJournal:
                 if not row[2]:
                     raise ReviewFailure("UNKNOWN_SPEND")
                 return row[1], row[2]
+            self.require_window(self.window_seconds)
             # A racing INSERT must fail before either caller can send a second POST.
             self.db.execute(
                 "INSERT INTO passes(turn, fingerprint) VALUES (?, ?)", (turn, fingerprint)
@@ -260,7 +290,7 @@ class PassJournal:
                    WHERE turn=? AND response_id IS NOT NULL AND in_flight=0
                      AND (read_error IS NULL OR read_error='AUTHENTICATION_FAILED')
                      AND {READ_BUDGET}""",
-                (turn,),
+                (turn, self.window_seconds),
             )
             if saved.rowcount != 1:
                 raise ReviewFailure("POLL_LIMIT")

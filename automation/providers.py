@@ -155,8 +155,12 @@ class Provider:
             raise ReviewFailure("CONFIGURATION_ERROR")
 
     @property
+    def window_seconds(self) -> int:
+        return {"2h": 7200, "8h": 28800}.get(self.completion_window or "", 0)
+
+    @property
     def discounted(self) -> bool:
-        return self.completion_window in ("2h", "8h")
+        return self.window_seconds > 0
 
     @classmethod
     def read(
@@ -338,6 +342,10 @@ class Provider:
                     )
                 raise
             failures = failures + 1 if result is None else 0
+            # Spread pending reads over the provider window. Leave headroom
+            # within the 60-read cap for the initial probe and transient errors.
+            if result is not None and self.discounted:
+                delay = self.window_seconds / 48
             delay = 0.0 if completed else max(delay, retry)
             if journal:
                 journal.after_read(
@@ -495,6 +503,8 @@ def generate(
                 wait_within_deadline(journal.route_wait(index), deadline)
             if not fresh():
                 return None
+        if journal is not None and route.discounted:
+            journal.require_window(route.window_seconds)
         timeout = remaining(deadline)
         try:
             result = submit(route, prompt, data, suffix, output_limit, timeout)

@@ -353,3 +353,151 @@ class Windows(unittest.TestCase):
             review.publish(github, publication)
         self.assertEqual(updates, prior_updates)
         self.assertEqual(writes, [8, 7])
+
+    def clock(self):
+        self.now = 100_000.0
+
+        def advance(seconds):
+            self.now += seconds
+
+        self.sleep.side_effect = advance
+        self.enterContext(patch("time.time", side_effect=lambda: self.now))
+        self.enterContext(patch("time.monotonic", side_effect=lambda: self.now))
+        self.enterContext(patch.object(review, "summary"))
+        return self.enterContext(patch("signal.setitimer"))
+
+    def expires(self, path="first"):
+        with pass_journal(self.root / path, resume=True) as journal:
+            return journal.db.execute("SELECT expires FROM review").fetchone()[0]
+
+    def test_short_session_late_recovery_and_fixed_expiry(self):
+        timer = self.clock()
+        for window, seconds in (("2h", 7200), ("8h", 28800)):
+            with self.subTest(window=window):
+                policy = self.policy if window == "2h" else replace(self.policy, primary=window)
+                start = self.now
+                self.send.reset_mock()
+                self.send.return_value = {"status": "queued", "id": window, "model": MODEL}
+                with self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"):
+                    self.run_pass(policy, path=window)
+                self.assertLessEqual(self.now - start, 600)
+                self.assertEqual(timer.call_args_list[-2].args[1], 600)
+                expiry = self.expires(window)
+                self.assertEqual(expiry, start + seconds + 600)
+                self.now = start + seconds + 15
+                self.send.return_value = completed(window, model=MODEL)
+                body = self.run_pass(policy, path=window, resume=True)
+                self.assertIn("CLEAR", body)
+                self.assertEqual(timer.call_args_list[-2].args[1], 585)
+                self.assertEqual(self.expires(window), expiry)
+                self.assertEqual(
+                    self.send.call_args.args, (OPENAI + "/responses/" + window, "fake")
+                )
+                self.assertEqual(sum(len(c.args) == 3 for c in self.send.call_args_list), 1)
+                self.send.reset_mock()
+                self.now = expiry
+                with self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"):
+                    self.run_pass(policy, path=window, resume=True)
+                self.send.assert_not_called()
+
+    def test_ordinary_background_and_soonest_keep_original_expiry(self):
+        self.clock()
+        for name, policy in (
+            ("legacy", None),
+            ("soonest", replace(self.policy, primary="soonest")),
+        ):
+            start = self.now
+            self.queue(name, policy, path=name, config=dict(CONFIG, MODEL_TIMEOUT_SECONDS="30"))
+            self.assertEqual(self.expires(name), start + 30)
+            self.now += 31
+            self.send.reset_mock()
+            with self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"):
+                self.run_pass(
+                    policy, config=dict(CONFIG, MODEL_TIMEOUT_SECONDS="30"), path=name, resume=True
+                )
+            self.send.assert_not_called()
+
+    def test_three_full_windows_with_regular_restarts_do_not_exhaust_recovery(self):
+        self.clock()
+        start = self.now
+        jobs = {}
+
+        def provider(url, key, *args, **kwargs):
+            if args:
+                job = f"job_{len(jobs) + 1}"
+                jobs[job] = self.now
+            else:
+                job = url.rsplit("/", 1)[1]
+                if self.now - jobs[job] >= 7200:
+                    return completed(job, model=MODEL)
+            return {"status": "queued", "model": MODEL, "id": job}
+
+        self.send.side_effect = provider
+        for invocation in range(50):
+            try:
+                body = self.run_pass(
+                    self.policy, config=dict(CONFIG, REVIEW_TURNS="3"), resume=invocation > 0
+                )
+            except ReviewFailure as exc:
+                self.assertEqual(exc.category, "REQUEST_TIMEOUT")
+                self.now += 150
+            else:
+                self.assertIn("CLEAR", body)
+                break
+        else:
+            self.fail("review never completed")
+        self.assertEqual(list(jobs), ["job_1", "job_2", "job_3"])
+        self.assertGreaterEqual(self.now - start, 3 * 7200)
+        self.assertEqual(self.expires(), start + 3 * 7800)
+        with pass_journal(self.root / "first", resume=True) as journal:
+            rows = journal.db.execute(
+                "SELECT reads, recovery_reads FROM passes ORDER BY turn"
+            ).fetchall()
+        self.assertTrue(all(0 < reads <= 60 for reads, _ in rows))
+        self.assertGreater(rows[0][1], 3)
+        self.assertEqual(rows[2][1], 0)
+
+    def test_longer_alternate_and_early_wakeup_use_only_accepted_route(self):
+        self.clock()
+        start = self.now
+        policy = replace(self.policy, fallback="8h")
+        config = dict(ALTERNATE, MODEL_TIMEOUT_SECONDS="20")
+        model = config["FALLBACK_MODEL"]
+        pending = {"status": "queued", "id": "alternate", "model": model}
+        self.send.side_effect = [http(), pending, pending]
+        with self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"):
+            self.run_pass(policy, config=config)
+        self.assertEqual(self.expires(), start + 28800 + 600)
+        self.send.reset_mock()
+        with self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"):
+            self.run_pass(policy, config=config, resume=True)
+        self.send.assert_not_called()
+        self.now = start + 28801
+        self.send.side_effect = [completed("alternate", model=model)]
+        self.assertIn("CLEAR", self.run_pass(policy, config=config, resume=True))
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_args.args, (OPENAI + "/responses/alternate", "other-key"))
+
+    def test_late_restart_can_read_but_cannot_buy_another_window(self):
+        self.clock()
+        config = dict(CONFIG, REVIEW_TURNS="3")
+        self.queue("first", self.policy, config=config)
+        self.now = self.expires() - 100
+        self.send.reset_mock()
+        self.send.return_value = completed("first", model=MODEL)
+        with self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"):
+            self.run_pass(self.policy, config=config, resume=True)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_args.args, (OPENAI + "/responses/first", "fake"))
+        with pass_journal(self.root / "first", resume=True) as journal:
+            self.assertEqual(journal.db.execute("SELECT turn FROM passes").fetchall(), [(1,)])
+
+    def test_extended_lifetime_never_retries_unknown_create(self):
+        self.clock()
+        self.send.side_effect = TimeoutError
+        with self.assertRaisesRegex(ReviewFailure, "REQUEST_TIMEOUT"):
+            self.run_pass(self.policy)
+        self.now += 3600
+        with self.assertRaisesRegex(ReviewFailure, "UNKNOWN_SPEND"):
+            self.run_pass(self.policy, resume=True)
+        self.assertEqual(self.send.call_count, 1)

@@ -928,6 +928,7 @@ def analyze(
             shared_endpoint = fallback and routes[0].endpoint == routes[1].endpoint
             duration = journal.start(
                 identity, timeout,
+                window_seconds=max(route.window_seconds for route in routes), turns=turns,
                 shared_endpoint=shared_endpoint,
                 shared_project=shared_endpoint and projects[0] == projects[1],
             )
