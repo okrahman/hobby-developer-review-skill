@@ -4,6 +4,7 @@ import math
 import random
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, IncompleteRead
@@ -19,10 +20,39 @@ from .diagnostics import (
     record_usage,
     strict_json,
 )
-from .pass_journal import PassJournal
+from .pass_journal import PassJournal, digest
 
 Endpoint = tuple[str | None, int, str]
 ResponseKey = tuple[Endpoint, str]
+
+
+# https://developers.openai.com/api/docs/guides/background
+DISCOUNT_MODELS = frozenset(
+    {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class WindowedReview:
+    """Trusted supervisor opt-in only. No environment or workflow switch.
+
+    Each enabled background route independently defaults to 2h on Standard.
+    The supervisor must atomically claim (endpoint, response ID) for the
+    supplied owner digest on create, and only verify existing ownership on
+    resume. Share the index across workers, generations and restarts.
+    """
+
+    repository_id: int
+    generation: int
+    claim_response: Callable[[ResponseKey, str, bool], bool] = field(repr=False)
+    primary: str = "2h"
+    fallback: str = "2h"
+
+    def __post_init__(self) -> None:
+        if any(
+            type(n) is not int or n <= 0 for n in (self.repository_id, self.generation)
+        ) or not callable(self.claim_response):
+            raise ReviewFailure("CONFIGURATION_ERROR")
 
 
 def flag(config, name: str) -> bool:
@@ -112,9 +142,30 @@ class Provider:
     responses: bool
     background: bool
     turns: int
+    completion_window: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.completion_window is not None and (
+            self.background is not True
+            or self.responses is not True
+            or self.base != "https://api.openai.com/v1"
+            or self.completion_window not in ("soonest", "2h", "8h")
+            or (self.discounted and self.model not in DISCOUNT_MODELS)
+        ):
+            raise ReviewFailure("CONFIGURATION_ERROR")
+
+    @property
+    def window_seconds(self) -> int:
+        return {"2h": 7200, "8h": 28800}.get(self.completion_window or "", 0)
+
+    @property
+    def discounted(self) -> bool:
+        return self.window_seconds > 0
 
     @classmethod
-    def read(cls, config, prefix: str = "") -> "Provider":
+    def read(
+        cls, config, prefix: str = "", *, windowed: WindowedReview | None = None
+    ) -> "Provider":
         base = config.get(prefix + "API_BASE_URL", "").rstrip("/")
         model = config.get(prefix + "MODEL", "")
         key = config.get(prefix + "REVIEW_API_KEY", "")
@@ -139,8 +190,28 @@ class Provider:
             or (background and fmt != "responses")
         ):
             raise ReviewFailure("CONFIGURATION_ERROR")
+        window = None
+        if windowed is not None:
+            window = windowed.fallback if prefix else windowed.primary
+            if (
+                prefix not in ("", "FALLBACK_")
+                or not isinstance(window, str)
+                or config.get(prefix + "COMPLETION_WINDOW", window) != window
+                or (
+                    prefix + "SERVICE_TIER" in config
+                    and (window == "soonest" or config[prefix + "SERVICE_TIER"] != "default")
+                )
+                or flag(config, prefix + "STREAM")
+            ):
+                raise ReviewFailure("CONFIGURATION_ERROR")
         return cls(
-            base, model, key, fmt == "responses", background, int(config.get("REVIEW_TURNS", 3))
+            base,
+            model,
+            key,
+            fmt == "responses",
+            background,
+            int(config.get("REVIEW_TURNS", 3)),
+            window,
         )
 
     @property
@@ -150,7 +221,12 @@ class Provider:
 
     @property
     def settings(self) -> dict:
-        return {"API_BASE_URL": self.base, "MODEL": self.model}
+        settings = {"API_BASE_URL": self.base, "MODEL": self.model}
+        if self.completion_window is not None:
+            settings["COMPLETION_WINDOW"] = self.completion_window
+            if self.discounted:
+                settings["SERVICE_TIER"] = "default"
+        return settings
 
     def submit(self, send, prompt: str, data: str, suffix: str, output_limit: int, timeout: float):
         messages: list[dict] = [{"role": "user", "content": data}]
@@ -175,6 +251,11 @@ class Provider:
             body.update(instructions=prompt, input=messages, store=False)
             if self.background:
                 body["background"] = True
+            if self.completion_window is not None:
+                body["background_options"] = {"completion_window": self.completion_window}
+                if self.discounted:
+                    body["service_tier"] = "default"
+                    body["stream"] = False
             field_name = "max_output_tokens"
         else:
             path = "/chat/completions"
@@ -232,8 +313,12 @@ class Provider:
         resume: bool,
         decode=None,
         validate=None,
+        probe=False,
     ):
-        """A persisted handle only opens the GET path, including after a restart."""
+        """A persisted handle only opens the GET path, including after a restart.
+
+        A probe charges one read and records its status. It never accepts an answer.
+        """
         delay = 0.0 if resume else 2.0
         failures = 0
         if journal:
@@ -248,7 +333,7 @@ class Provider:
             try:
                 result, retry = self._poll_once(send, job, min(10, remaining(deadline)))
                 completed = result is not None and result["status"] == "completed"
-                if completed:
+                if completed and not probe:
                     parsed, fingerprint = checked_response(
                         self, result, turn, journal, decode, validate
                     )
@@ -261,20 +346,31 @@ class Provider:
                     )
                 raise
             failures = failures + 1 if result is None else 0
+            # Spread pending reads over the provider window. Leave headroom
+            # within the 60-read cap for the initial probe and transient errors.
+            if result is not None and self.discounted:
+                delay = self.window_seconds / 48
+                if journal:
+                    delay = journal.pending_delay(turn, delay)
             delay = 0.0 if completed else max(delay, retry)
             if journal:
                 journal.after_read(
                     turn,
                     failures,
                     delay,
-                    answer_digest=fingerprint if completed else None,
+                    answer_digest=fingerprint if completed and not probe else None,
                     retry_after=retry,
                 )
             remaining(deadline)
-            if completed:
+            if completed and not probe:
                 return parsed
             if failures >= 3:
                 raise ReviewFailure("PROVIDER_UNAVAILABLE")
+            if probe:
+                # Keep the restored rebuild read when this session cannot use it.
+                if delay >= remaining(deadline):
+                    raise ReviewFailure("REQUEST_TIMEOUT")
+                return None
         raise ReviewFailure("POLL_LIMIT")
 
     def _poll_once(self, send, job: str, timeout: float):
@@ -369,13 +465,32 @@ def generate(
     seen: set[ResponseKey],
     decode=None,
     validate=None,
+    *,
+    windowed: WindowedReview | None = None,
 ):
-    def claim(index: int, job: str) -> None:
+    if windowed is not None:
+        if (
+            journal is None
+            or not journal.binding
+            or any(
+                route.completion_window != (windowed.fallback if index else windowed.primary)
+                for index, route in enumerate(routes)
+            )
+        ):
+            raise ReviewFailure("CONFIGURATION_ERROR")
+    elif any(route.completion_window is not None for route in routes):
+        raise ReviewFailure("CONFIGURATION_ERROR")
+
+    def owned(index: int, job: str, turn: int, *, resume: bool) -> ResponseKey:
         # Reconstruct ownership on replay before polling or accepting any output.
         key = (routes[index].endpoint, job)
         if key in seen:
             raise ReviewFailure("RESPONSE_MISMATCH")
-        seen.add(key)
+        if windowed is not None and journal is not None:
+            owner = digest((journal.binding, turn, index))
+            if windowed.claim_response(key, owner, resume) is not True:
+                raise ReviewFailure("RESPONSE_MISMATCH")
+        return key
 
     if journal:
         # Wait before creating an intent. An interrupted wait has spent nothing.
@@ -385,29 +500,51 @@ def generate(
             if not fresh():
                 return None
     saved = journal.reserve(turn, (prompt, data, suffix, output_limit)) if journal else None
-    if saved:
+    if journal and saved and saved[1]:
         index, job = saved
-        claim(index, job)
+        seen.add(owned(index, job, turn, resume=True))
+        if journal.probe:
+            # Restarts spent the rebuild reads of an earlier pass. One charged read
+            # of the saved later job restores one. Its own turn accepts the answer
+            # after the earlier digests and its evidence fingerprint match.
+            later, other, waiting = journal.probe
+            if other not in range(len(routes)):
+                raise ReviewFailure("REVIEW_MISMATCH")
+            owned(other, waiting, later, resume=True)
+            routes[other].poll(send, waiting, deadline, later, journal, resume=True, probe=True)
+            journal.probe = None
         route = routes[index]
         return route, route.poll(
             send, job, deadline, turn, journal, resume=True, decode=decode, validate=validate
         )
 
+    first = saved[0] if saved else 0  # A refused primary is never posted again.
+    if first not in range(len(routes)):
+        raise ReviewFailure("REVIEW_MISMATCH")
     for index, route in enumerate(routes):
+        if index < first:
+            continue
         if index:
             if journal:
                 wait_within_deadline(journal.route_wait(index), deadline)
             if not fresh():
                 return None
         timeout = remaining(deadline)
+        if journal:
+            journal.submitting(turn, index, route.window_seconds)
         try:
             result = submit(route, prompt, data, suffix, output_limit, timeout)
         except HTTPError as exc:
             # Only a rejected POST, never a GET or an accepted/ambiguous job.
             if exc.code == 429 and index == 0 and len(routes) == 2:
                 if rejected(exc):
-                    if journal and (retry := retry_after(exc)):
-                        journal.defer_primary(retry)
+                    if journal:
+                        try:
+                            retry = retry_after(exc)
+                        except ReviewFailure as unknown:
+                            journal.primary_rejected(turn, 0, unknown.category)
+                            raise
+                        journal.primary_rejected(turn, retry)
                     continue
                 raise ReviewFailure("RATE_LIMITED") from None
             raise ReviewFailure(provider_error(exc)) from None
@@ -415,7 +552,7 @@ def generate(
             raise ReviewFailure(provider_error(exc)) from None
         if route.responses:
             job = response_id(result.get("id") if isinstance(result, dict) else None)
-            claim(index, job)
+            seen.add(owned(index, job, turn, resume=False))
             if journal:
                 journal.accepted(turn, index, job)
             try:

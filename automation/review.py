@@ -676,7 +676,35 @@ def review_current(get, pr, config):
     return current
 
 
-def analyze(get, pr, config, *, journal: PassJournal | None = None):
+def check_window_target(pr, config, repository_id: int) -> None:
+    """A repository name can be reused. Check both ends against trusted enrollment."""
+    if (
+        type(pr["number"]) is not int
+        or pr["number"] <= 0
+        or str(pr["number"]) != config.get("PR_NUMBER")
+        or any(
+            type(pr[side]["repo"].get("id")) is not int
+            or pr[side]["repo"]["id"] != repository_id
+            or pr[side]["repo"]["full_name"] != config["GITHUB_REPOSITORY"]
+            or not re.fullmatch("[a-f0-9]{40}", pr[side]["sha"])
+            for side in ("head", "base")
+        )
+    ):
+        raise ReviewFailure("REVIEW_MISMATCH")
+
+
+def analyze(
+    get,
+    pr,
+    config,
+    *,
+    journal: PassJournal | None = None,
+    windowed: providers.WindowedReview | None = None,
+):
+    if windowed is not None and (
+        journal is None or not isinstance(windowed, providers.WindowedReview)
+    ):
+        raise ReviewFailure("CONFIGURATION_ERROR")
     started = time.monotonic()
     preview = str(config.get("BUDGET_PREVIEW", "false")).lower() == "true"
     mode, gaps, checks, supplement = "auto", [], None, None
@@ -685,6 +713,9 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
     memory, risks = None, ()
     category = "UNKNOWN_ERROR"
     try:
+        if windowed is not None:
+            category = "REVIEW_MISMATCH"
+            check_window_target(pr, config, windowed.repository_id)
         if draft_advisory and not preview:
             _pause(DRAFT_QUIET_SECONDS)
             if not draft_current(get, pr, config, "after the quiet period"):
@@ -869,9 +900,9 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
         candidates: list[str] = []
         totals = models.UsageTotals()
         timeout = int(config.get("MODEL_TIMEOUT_SECONDS", 600))
-        routes = [providers.Provider.read(config)]
+        routes = [providers.Provider.read(config, windowed=windowed)]
         if fallback:
-            routes.append(providers.Provider.read(config, "FALLBACK_"))
+            routes.append(providers.Provider.read(config, "FALLBACK_", windowed=windowed))
         # Model and credential changes cannot disambiguate a reused provider job.
         seen: set[providers.ResponseKey] = set()
         duration = float(timeout)
@@ -886,23 +917,38 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                 for p in projects
             ):
                 raise ReviewFailure("CONFIGURATION_ERROR")
-            identity = (
+            identity: tuple[object, ...] = (
                 config["GITHUB_REPOSITORY"], pr["number"], pr["head"]["sha"],
                 pr["base"]["sha"], pr["base"]["ref"], config.get("REVIEWER_REVISION"),
                 [route.settings for route in routes], projects, turns, timeout, history,
                 prompt, data, limits.output_limit,
             )
+            if windowed is not None:
+                identity += (windowed.repository_id, windowed.generation)
             shared_endpoint = fallback and routes[0].endpoint == routes[1].endpoint
             duration = journal.start(
                 identity, timeout,
+                window_seconds=max(route.window_seconds for route in routes), turns=turns,
                 shared_endpoint=shared_endpoint,
                 shared_project=shared_endpoint and projects[0] == projects[1],
             )
         inference = time.monotonic()
         deadline = inference + duration
 
+        def current_target(path):
+            result = get(path)
+            if windowed is not None and path == f"/pulls/{pr['number']}":
+                check_window_target(result, config, windowed.repository_id)
+            return result
+
         def fresh():
-            return review_current(get, pr, config) and (turn > 1 or c3d_startup_open(config))
+            # The startup deadline admits new first submissions. An accepted 2h or 8h
+            # job outlives it, but still needs the live PR and ownership checks.
+            return review_current(current_target, pr, config) and (
+                turn > 1
+                or (journal is not None and journal.window_seconds and journal.has_response(1))
+                or c3d_startup_open(config)
+            )
 
         allow_private_prose = str(config.get("ALLOW_PRIVATE_PROSE", "true")).lower() == "true"
 
@@ -950,6 +996,10 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
         def decode(route, response):
             if route is not routes[0]:
                 metrics.append("Fallback provider used")
+            if route.discounted:
+                metrics.append(
+                    f"{route.completion_window} background · Estimates use undiscounted Standard rates"
+                )
             if isinstance(response, dict):
                 metrics.append(
                     models.usage_report(route.settings, response.get("usage"), summary, totals=totals)
@@ -996,7 +1046,7 @@ def analyze(get, pr, config, *, journal: PassJournal | None = None):
                 generated = providers.generate(
                     routes, provider, provider_request, prompt, data, suffix, limits.output_limit,
                     deadline, turn, journal,
-                    fresh, seen, decode, validate,
+                    fresh, seen, decode, validate, windowed=windowed,
                 )
                 if generated is None:
                     return None
