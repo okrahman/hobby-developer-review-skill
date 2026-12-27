@@ -4,6 +4,7 @@ import math
 import random
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, IncompleteRead
@@ -19,10 +20,39 @@ from .diagnostics import (
     record_usage,
     strict_json,
 )
-from .pass_journal import PassJournal
+from .pass_journal import PassJournal, digest
 
 Endpoint = tuple[str | None, int, str]
 ResponseKey = tuple[Endpoint, str]
+
+
+# https://developers.openai.com/api/docs/guides/background
+DISCOUNT_MODELS = frozenset(
+    {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class WindowedReview:
+    """Trusted supervisor opt-in only. No environment or workflow switch.
+
+    Each enabled background route independently defaults to 2h on Standard.
+    The supervisor must atomically claim (endpoint, response ID) for the
+    supplied owner digest on create, and only verify existing ownership on
+    resume. Share the index across workers, generations and restarts.
+    """
+
+    repository_id: int
+    generation: int
+    claim_response: Callable[[ResponseKey, str, bool], bool] = field(repr=False)
+    primary: str = "2h"
+    fallback: str = "2h"
+
+    def __post_init__(self) -> None:
+        if any(
+            type(n) is not int or n <= 0 for n in (self.repository_id, self.generation)
+        ) or not callable(self.claim_response):
+            raise ReviewFailure("CONFIGURATION_ERROR")
 
 
 def flag(config, name: str) -> bool:
@@ -112,9 +142,26 @@ class Provider:
     responses: bool
     background: bool
     turns: int
+    completion_window: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.completion_window is not None and (
+            self.background is not True
+            or self.responses is not True
+            or self.base != "https://api.openai.com/v1"
+            or self.completion_window not in ("soonest", "2h", "8h")
+            or (self.discounted and self.model not in DISCOUNT_MODELS)
+        ):
+            raise ReviewFailure("CONFIGURATION_ERROR")
+
+    @property
+    def discounted(self) -> bool:
+        return self.completion_window in ("2h", "8h")
 
     @classmethod
-    def read(cls, config, prefix: str = "") -> "Provider":
+    def read(
+        cls, config, prefix: str = "", *, windowed: WindowedReview | None = None
+    ) -> "Provider":
         base = config.get(prefix + "API_BASE_URL", "").rstrip("/")
         model = config.get(prefix + "MODEL", "")
         key = config.get(prefix + "REVIEW_API_KEY", "")
@@ -139,8 +186,28 @@ class Provider:
             or (background and fmt != "responses")
         ):
             raise ReviewFailure("CONFIGURATION_ERROR")
+        window = None
+        if windowed is not None:
+            window = windowed.fallback if prefix else windowed.primary
+            if (
+                prefix not in ("", "FALLBACK_")
+                or not isinstance(window, str)
+                or config.get(prefix + "COMPLETION_WINDOW", window) != window
+                or (
+                    prefix + "SERVICE_TIER" in config
+                    and (window == "soonest" or config[prefix + "SERVICE_TIER"] != "default")
+                )
+                or flag(config, prefix + "STREAM")
+            ):
+                raise ReviewFailure("CONFIGURATION_ERROR")
         return cls(
-            base, model, key, fmt == "responses", background, int(config.get("REVIEW_TURNS", 3))
+            base,
+            model,
+            key,
+            fmt == "responses",
+            background,
+            int(config.get("REVIEW_TURNS", 3)),
+            window,
         )
 
     @property
@@ -150,7 +217,12 @@ class Provider:
 
     @property
     def settings(self) -> dict:
-        return {"API_BASE_URL": self.base, "MODEL": self.model}
+        settings = {"API_BASE_URL": self.base, "MODEL": self.model}
+        if self.completion_window is not None:
+            settings["COMPLETION_WINDOW"] = self.completion_window
+            if self.discounted:
+                settings["SERVICE_TIER"] = "default"
+        return settings
 
     def submit(self, send, prompt: str, data: str, suffix: str, output_limit: int, timeout: float):
         messages: list[dict] = [{"role": "user", "content": data}]
@@ -175,6 +247,11 @@ class Provider:
             body.update(instructions=prompt, input=messages, store=False)
             if self.background:
                 body["background"] = True
+            if self.completion_window is not None:
+                body["background_options"] = {"completion_window": self.completion_window}
+                if self.discounted:
+                    body["service_tier"] = "default"
+                    body["stream"] = False
             field_name = "max_output_tokens"
         else:
             path = "/chat/completions"
@@ -369,12 +446,31 @@ def generate(
     seen: set[ResponseKey],
     decode=None,
     validate=None,
+    *,
+    windowed: WindowedReview | None = None,
 ):
-    def claim(index: int, job: str) -> None:
+    if windowed is not None:
+        if (
+            journal is None
+            or not journal.binding
+            or any(
+                route.completion_window != (windowed.fallback if index else windowed.primary)
+                for index, route in enumerate(routes)
+            )
+        ):
+            raise ReviewFailure("CONFIGURATION_ERROR")
+    elif any(route.completion_window is not None for route in routes):
+        raise ReviewFailure("CONFIGURATION_ERROR")
+
+    def claim(index: int, job: str, *, resume: bool) -> None:
         # Reconstruct ownership on replay before polling or accepting any output.
         key = (routes[index].endpoint, job)
         if key in seen:
             raise ReviewFailure("RESPONSE_MISMATCH")
+        if windowed is not None and journal is not None:
+            owner = digest((journal.binding, turn, index))
+            if windowed.claim_response(key, owner, resume) is not True:
+                raise ReviewFailure("RESPONSE_MISMATCH")
         seen.add(key)
 
     if journal:
@@ -387,7 +483,7 @@ def generate(
     saved = journal.reserve(turn, (prompt, data, suffix, output_limit)) if journal else None
     if saved:
         index, job = saved
-        claim(index, job)
+        claim(index, job, resume=True)
         route = routes[index]
         return route, route.poll(
             send, job, deadline, turn, journal, resume=True, decode=decode, validate=validate
@@ -415,7 +511,7 @@ def generate(
             raise ReviewFailure(provider_error(exc)) from None
         if route.responses:
             job = response_id(result.get("id") if isinstance(result, dict) else None)
-            claim(index, job)
+            claim(index, job, resume=False)
             if journal:
                 journal.accepted(turn, index, job)
             try:

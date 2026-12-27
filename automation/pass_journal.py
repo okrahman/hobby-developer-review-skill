@@ -113,6 +113,7 @@ class PassJournal:
         self.db = db
         self.resume = resume
         self.shared_project = False
+        self.binding: str | None = None
 
     def start(
         self,
@@ -164,7 +165,8 @@ class PassJournal:
                 "SELECT 1 FROM passes WHERE completed=1 AND answer_digest IS NULL"
             ).fetchone():
                 raise ReviewFailure("JOURNAL_VERSION")
-            return remaining
+        self.binding = binding
+        return remaining
 
     def reserve(self, turn: int, evidence: object) -> tuple[int, str] | None:
         """A committed intent without an ID is never permission to submit again."""
