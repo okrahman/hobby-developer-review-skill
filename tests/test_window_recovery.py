@@ -463,11 +463,16 @@ class WindowRecovery(unittest.TestCase):
         self.assertIsNone(self.run_pass(self.policy, path="second", resume=True, **run))
         self.assertEqual(self.calls(), [(None, MODEL)])
 
-    def test_startup_deadline_is_unchanged_without_the_opt_in(self):
+    def test_startup_deadline_is_unchanged_without_a_discounted_window(self):
         self.real_dates()
-        run = self.c3d(300, dict(CONFIG, MODEL_TIMEOUT_SECONDS="1200"))
-        self.queue("job", None, **run)
-        self.assertEqual(self.calls(), [(None, MODEL)])
-        self.now += 301
-        self.assertIsNone(self.run_pass(None, resume=True, **run))
-        self.assertEqual(self.calls(), [])
+        soonest = replace(self.policy, primary="soonest", fallback="soonest")
+        for name, policy in (("ordinary", None), ("soonest", soonest)):
+            with self.subTest(name=name):
+                run = self.c3d(300, dict(CONFIG, MODEL_TIMEOUT_SECONDS="1200"))
+                self.queue(name, policy, path=name, **run)
+                self.assertEqual(self.calls(), [(None, MODEL)])
+                self.now += 301
+                self.send.side_effect = [completed(name, model=MODEL)]
+                self.assertIsNone(self.run_pass(policy, path=name, resume=True, **run))
+                self.assertEqual(self.calls(), [])
+                self.send.side_effect = None

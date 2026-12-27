@@ -942,11 +942,11 @@ def analyze(
             return result
 
         def fresh():
-            # The startup deadline admits new first submissions. An accepted windowed
+            # The startup deadline admits new first submissions. An accepted 2h or 8h
             # job outlives it, but still needs the live PR and ownership checks.
             return review_current(current_target, pr, config) and (
                 turn > 1
-                or (windowed is not None and journal is not None and journal.has_response(1))
+                or (journal is not None and journal.window_seconds and journal.has_response(1))
                 or c3d_startup_open(config)
             )
 
